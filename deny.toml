@@ -21,6 +21,13 @@ ignore = [
     # the compile-time DAITA pool. Removing this ignore requires maybenot to
     # migrate off bincode upstream.
     "RUSTSEC-2025-0141",
+    # curve25519-dalek 4.1.3 (AVX-512 backend miscomputes a scalar
+    # multiplication on an attacker-chosen point; patched in 5.1.0, behind an
+    # ed25519-dalek major). On 4.x that backend exists only in a nightly
+    # build, selected at runtime on an AVX-512 CPU. The engine and its
+    # consumers build on pinned stable toolchains, which compile the serial or
+    # AVX2 backend, both unaffected. Leaves with ed25519-dalek 3.
+    "RUSTSEC-2026-0620",
 ]
 
 [bans]

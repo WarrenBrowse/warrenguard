@@ -156,7 +156,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - run: cargo audit
+      # `--deny warnings` as in warren-core: an unmaintained or yanked crate
+      # fails here too, unless `.cargo/audit.toml` names it with a reason.
+      - run: cargo audit --deny warnings
 
   deny:
     name: cargo deny

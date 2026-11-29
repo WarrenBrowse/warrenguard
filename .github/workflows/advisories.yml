@@ -1,0 +1,45 @@
+name: Advisories
+
+# A new RUSTSEC advisory against a crate in Cargo.lock lands without any push
+# to this repo, and the CI scans only run on a push: the lock every client and
+# exit builds from can carry a known flaw for weeks while main stays green.
+# This runs the same two scans every day on main, with the ignore sets the CI
+# uses (`.cargo/audit.toml`, `deny.toml`), so a red here is a new advisory, not
+# a configuration drift. GitHub mails a failed scheduled run to the user who
+# last changed the cron line.
+
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo audit (scheduled)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit --deny warnings
+
+  deny-advisories:
+    name: cargo deny advisories (scheduled)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check advisories
