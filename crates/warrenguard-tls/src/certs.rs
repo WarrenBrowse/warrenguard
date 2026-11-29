@@ -6,12 +6,13 @@
 //! `fullchain.pem` + `privkey.pem`) on the server, and the client must
 //! validate that chain against a trust store: the bundled Mozilla CA
 //! program for public-ACME certificates ([`mozilla_root_store`]), or a
-//! self-hosted CA via [`root_store_from_pem`]. These helpers keep the
-//! rustls-pemfile glue in one reusable place so every consumer (the CLI,
+//! self-hosted CA via [`root_store_from_pem`]. These helpers keep the PEM
+//! glue in one reusable place so every consumer (the CLI,
 //! exit binaries, SDKs) loads cert material the same way instead of
 //! reimplementing it.
 
 use rustls::RootCertStore;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
 
@@ -19,9 +20,9 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CertLoadError {
-    /// The PEM input could not be read or contained malformed PEM blocks.
+    /// The PEM input contained a malformed PEM block.
     #[error("reading PEM: {0}")]
-    Pem(#[source] std::io::Error),
+    Pem(#[source] pem::Error),
     /// The PEM input contained no `CERTIFICATE` block.
     #[error("PEM contained no certificate")]
     NoCertificate,
@@ -42,8 +43,7 @@ pub enum CertLoadError {
 /// - [`CertLoadError::Pem`] if a PEM block is malformed.
 /// - [`CertLoadError::NoCertificate`] if no `CERTIFICATE` block is present.
 pub fn load_cert_chain_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, CertLoadError> {
-    let mut reader = std::io::BufReader::new(pem);
-    let chain = rustls_pemfile::certs(&mut reader)
+    let chain = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(CertLoadError::Pem)?;
     if chain.is_empty() {
@@ -59,10 +59,10 @@ pub fn load_cert_chain_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, C
 /// - [`CertLoadError::Pem`] if a PEM block is malformed.
 /// - [`CertLoadError::NoPrivateKey`] if no private-key block is present.
 pub fn load_private_key_pem(pem: &[u8]) -> Result<PrivateKeyDer<'static>, CertLoadError> {
-    let mut reader = std::io::BufReader::new(pem);
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(CertLoadError::Pem)?
-        .ok_or(CertLoadError::NoPrivateKey)
+    PrivateKeyDer::from_pem_slice(pem).map_err(|e| match e {
+        pem::Error::NoItemsFound => CertLoadError::NoPrivateKey,
+        other => CertLoadError::Pem(other),
+    })
 }
 
 /// Builds a [`RootCertStore`] from a PEM bundle of CA certificates, for a
@@ -134,6 +134,47 @@ mod tests {
         let err =
             load_cert_chain_pem(key_pem.as_bytes()).expect_err("a key-only PEM has no certificate");
         assert!(matches!(err, CertLoadError::NoCertificate), "got {err:?}");
+    }
+
+    #[test]
+    fn load_cert_chain_pem_keeps_the_leaf_first_order_of_a_full_chain() {
+        let (leaf_pem, _) = self_signed_pem("cover.example.com");
+        let (ca_pem, _) = self_signed_pem("ca.example.com");
+        let expected: Vec<Vec<u8>> = [&leaf_pem, &ca_pem]
+            .iter()
+            .map(|pem| load_cert_chain_pem(pem.as_bytes()).expect("one cert")[0].to_vec())
+            .collect();
+
+        let chain = load_cert_chain_pem(format!("{leaf_pem}{ca_pem}").as_bytes()).expect("chain");
+
+        let got: Vec<Vec<u8>> = chain.iter().map(|c| c.to_vec()).collect();
+        assert_eq!(
+            got, expected,
+            "a fullchain.pem must come out leaf first, as rustls presents it"
+        );
+    }
+
+    #[test]
+    fn load_cert_chain_pem_rejects_a_certificate_block_that_is_not_base64() {
+        let pem = b"-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n";
+        let err = load_cert_chain_pem(pem).expect_err("a corrupt block must not be skipped");
+        assert!(matches!(err, CertLoadError::Pem(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn load_private_key_pem_finds_the_key_after_the_certificates() {
+        let (cert_pem, key_pem) = self_signed_pem("cover.example.com");
+        let bundle = format!("{cert_pem}{key_pem}");
+        let key = load_private_key_pem(bundle.as_bytes()).expect("key in a combined bundle");
+        let alone = load_private_key_pem(key_pem.as_bytes()).expect("key alone");
+        assert_eq!(key.secret_der(), alone.secret_der());
+    }
+
+    #[test]
+    fn load_private_key_pem_rejects_a_key_block_that_is_not_base64() {
+        let pem = b"-----BEGIN PRIVATE KEY-----\n!!!not base64!!!\n-----END PRIVATE KEY-----\n";
+        let err = load_private_key_pem(pem).expect_err("a corrupt key block is an error");
+        assert!(matches!(err, CertLoadError::Pem(_)), "got {err:?}");
     }
 
     #[test]

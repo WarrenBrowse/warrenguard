@@ -21,10 +21,6 @@ ignore = [
     # the compile-time DAITA pool. Removing this ignore requires maybenot to
     # migrate off bincode upstream.
     "RUSTSEC-2025-0141",
-    # rustls-pemfile: unmaintained (folded into rustls itself). It only parses
-    # local PEM cert/key material at config/startup time, never
-    # attacker-controlled bytes at runtime, so there is no reachable surface.
-    "RUSTSEC-2025-0134",
     # rsa 0.10.0-rc.18 (Marvin timing side channel, no patched release). The
     # engine's only private-key use is the RFC 9474 blind-signing issuer: raw
     # RSA on client-chosen input, with no padding, blinded by a fresh OS-RNG

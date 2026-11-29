@@ -23,7 +23,6 @@ pq = ["rustls/aws_lc_rs"]
 warrenguard-wire = { path = "../warrenguard-wire" }
 ed25519-dalek = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 webpki-root-certs = { workspace = true }
 quinn = { workspace = true }
 data-encoding = { workspace = true }
