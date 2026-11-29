@@ -8,7 +8,7 @@ use rand::rngs::SysRng;
 use rand::{CryptoRng, TryCryptoRng};
 use rsa::hazmat::rsa_encrypt;
 use rsa::traits::PublicKeyParts;
-use rsa::{BoxedUint, RsaPublicKey};
+use rsa::{BoxedUint, PublicKey};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -134,7 +134,7 @@ impl IssuerPublicKey {
     /// request comes from the client, the signature goes back to it), so the
     /// check needs no constant-time care.
     fn blind_signature_matches(&self, blinded_request: &[u8], blind_sig: &[u8]) -> bool {
-        let key: &RsaPublicKey = self.inner.as_ref();
+        let key: &PublicKey = self.inner.as_ref();
         let bits = key.n_bits_precision();
         let (Ok(request), Ok(sig)) = (
             BoxedUint::from_be_slice(blinded_request, bits),
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn a_non_canonical_blind_signature_is_never_released() {
         let (sk, _) = issuer_and_request();
-        let key: &RsaPublicKey = sk.public.inner.as_ref();
+        let key: &PublicKey = sk.public.inner.as_ref();
         let bits = key.n_bits_precision();
         // The request whose signature is 2, so that `2 + n` still fits in the
         // modulus width.

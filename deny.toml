@@ -21,15 +21,6 @@ ignore = [
     # the compile-time DAITA pool. Removing this ignore requires maybenot to
     # migrate off bincode upstream.
     "RUSTSEC-2025-0141",
-    # rsa 0.10.0-rc.18 (Marvin timing side channel, no patched release). The
-    # engine's only private-key use is the RFC 9474 blind-signing issuer: raw
-    # RSA on client-chosen input, with no padding, blinded by a fresh OS-RNG
-    # factor per signature, computed on crypto-bigint's constant-time
-    # arithmetic, and re-verified before release. The open upstream items
-    # (PKCS#1 v1.5 unpadding, implicit rejection, unblinded default decryption)
-    # are not on that path. Analysis, residual risk and when to revisit:
-    # docs/97-BLIND-RSA-ISSUER-TIMING.md. Kept in sync with .cargo/audit.toml.
-    "RUSTSEC-2023-0071",
 ]
 
 [bans]

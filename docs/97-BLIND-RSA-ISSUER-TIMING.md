@@ -1,9 +1,12 @@
 # Blind-RSA issuer: timing side channels and RUSTSEC-2023-0071
 
 Status: analysis of the token issuer's private-key path against the RSA Marvin
-advisory, with the hardening it led to. Versions analysed are the ones locked on
-2026-09-23: `blind-rsa-signatures` 0.17.2, `rsa` 0.10.0-rc.18, `crypto-bigint`
-0.7.5, `rand` 0.10.1. The upstream state was checked the same day.
+advisory, with the hardening it led to. The analysis below was made on the
+versions locked on 2026-09-23: `blind-rsa-signatures` 0.17.2, `rsa`
+0.10.0-rc.18, `crypto-bigint` 0.7.5, `rand` 0.10.1. On 2026-11-29 the engine
+moved to `blind-rsa-signatures` 0.19.0, `rsa` 0.10.0, `crypto-bigint` 0.7.11
+and `crypto-primes` 0.7.2, the first `rsa` release the advisory marks patched;
+the section "The move to rsa 0.10.0" records what changed on the path.
 
 ## Conclusion
 
@@ -39,8 +42,9 @@ likes). The issuer answers `m^d mod n`.
 
 RUSTSEC-2023-0071 (CVE-2023-49092) reports that the `rsa` crate leaks
 information about the private key through timing, originally because it
-computed with the variable-time `num-bigint-dig`. The advisory lists no patched
-version. Its current text says the move to `crypto-bigint` (RustCrypto/RSA#394)
+computed with the variable-time `num-bigint-dig`. Until 2026-11-08 the advisory
+listed no patched version; it now reads `patched = [">= 0.10.0"]`. Its text of
+2026-09-23 said the move to `crypto-bigint` (RustCrypto/RSA#394)
 did not close it, and tracks the remainder in three places, all open on
 2026-09-23:
 
@@ -147,7 +151,33 @@ exponentiated by the public exponent.
 They run once per key load, on the issuer's own schedule, so a client cannot
 repeat or time them.
 
-## Upstream releases
+## The move to rsa 0.10.0
+
+Read in the sources of the locked releases on 2026-11-29.
+
+- `rsa_decrypt` (`rsa` 0.10.0 `src/algorithms/rsa.rs`) keeps the base blinding
+  described above and, whenever it is given an RNG, adds two layers from
+  `src/algorithms/blinding.rs`: `blind_exponent` replaces `dP` and `dQ` by
+  `dP + b * (p - 1)` and `dQ + b' * (q - 1)` for fresh 128-bit `b`, `b'`, and
+  `pow_mod_blinded` exponentiates modulo `p * g` and `q * g'` for fresh odd
+  128-bit `g`, `g'`, reducing back to `p` and `q` before the CRT
+  recombination. The exponent bits and the modulus the exponentiation runs
+  under therefore change on every signature as well as the base.
+- `blind-rsa-signatures` 0.19.0 still calls
+  `rsa::hazmat::rsa_decrypt_and_check(key, Some(rng), m)`, so the issuer's
+  `SysRng` drives all three layers and the CRT check stays.
+- `crypto-bigint` 0.7.11 carries the fixes of RUSTSEC-2026-0387 (branches in
+  subtraction, division and Montgomery multiplication on some compilers and
+  targets, patched in 0.7.6), which the 0.7.5 analysed above predates.
+- Key generation is unchanged for a seeded RNG: the seed-to-key-id vector of a
+  deployer that derives its issuer keys from a ChaCha20 stream (the Warren
+  backend's `token_issuer::tests::seed_to_epoch_key_id_is_frozen`) gives the
+  same four key ids under 0.10.0 as under 0.10.0-rc.18, so no issued credential
+  is invalidated by the move.
+- `tests/privacy_pass.rs` `blind_signature_over_a_fixed_request_is_frozen`
+  passes unchanged: the signature bytes on the wire are the same.
+
+## Upstream releases (2026-09-23)
 
 Checked on crates.io and in RustCrypto/RSA on 2026-09-23:
 
@@ -201,8 +231,8 @@ In `crates/warrenguard-token`:
 
 ## Advisory handling
 
-RUSTSEC-2023-0071 stays ignored in `deny.toml` and `.cargo/audit.toml`, with a
-justification pointing here, and the workspace pins `rsa` to exactly the
-analysed release. Revisit it when an `rsa` release is marked patched, when
-either crate is upgraded, or if the engine ever adds RSA decryption with
-padding.
+Since the move to `rsa` 0.10.0 the engine no longer ignores RUSTSEC-2023-0071:
+`deny.toml` and `.cargo/audit.toml` carry no entry for it, so the scans fail if
+the lock ever resolves an affected release again. The workspace still pins
+`rsa` to exactly the analysed release. Revisit this analysis when either crate
+is upgraded, or if the engine ever adds RSA decryption with padding.
