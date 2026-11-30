@@ -24,7 +24,7 @@ pub mod server;
 pub mod stub_backend;
 
 use std::future::Future;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 /// Transport protocol requested by a NAT-PMP client.
@@ -140,6 +140,34 @@ pub trait PortForwardingBackend: Send + Sync {
         suggested_external_port: u16,
         lifetime: Duration,
     ) -> impl Future<Output = Result<Allocation, NatPmpError>> + Send;
+
+    /// [`Self::allocate`] for a Map request that arrived from `requester`,
+    /// the source address and port of the request datagram. A backend may
+    /// read the source port as a signal (one that rewrites the source of a
+    /// mapped socket treats `requester.port() == internal_port` as the
+    /// requester holding that socket); the server always calls this one.
+    /// Defaults to [`Self::allocate`], so a backend that has no use for the
+    /// requester's port implements nothing new.
+    ///
+    /// # Errors
+    ///
+    /// See [`NatPmpError`].
+    fn allocate_from(
+        &self,
+        requester: SocketAddrV4,
+        proto: Proto,
+        internal_port: u16,
+        suggested_external_port: u16,
+        lifetime: Duration,
+    ) -> impl Future<Output = Result<Allocation, NatPmpError>> + Send {
+        self.allocate(
+            *requester.ip(),
+            proto,
+            internal_port,
+            suggested_external_port,
+            lifetime,
+        )
+    }
 
     /// Releases an allocation, removing the corresponding DNAT rule.
     ///

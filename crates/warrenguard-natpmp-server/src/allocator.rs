@@ -1393,6 +1393,24 @@ impl Allocator {
         kept
     }
 
+    /// Removes every mapping expired at `now` and returns them, so a caller
+    /// that tears down backend rules on a timer does not wait for the next
+    /// request to sweep them lazily. Arms the same anti-inheritance cooldown
+    /// as the lazy sweep, and the release observer hears them alike.
+    pub fn sweep_expired(&self) -> Vec<Allocation> {
+        self.sweep_expired_at(Instant::now())
+    }
+
+    /// [`Self::sweep_expired`] with an injectable `now`.
+    pub fn sweep_expired_at(&self, now: Instant) -> Vec<Allocation> {
+        let mut evicted = Vec::new();
+        self.inner
+            .lock()
+            .sweep_expired(now, self.cooldown, &mut evicted);
+        self.report_released(&evicted);
+        evicted
+    }
+
     /// Pure read of every currently active mapping. Consumed by the
     /// Exit -> API sync push that mirrors allocations into the admin
     /// view. Does NOT lazy-sweep expired entries; that happens on the

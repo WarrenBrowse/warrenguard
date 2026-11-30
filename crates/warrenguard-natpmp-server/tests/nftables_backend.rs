@@ -564,3 +564,54 @@ async fn restore_drops_entry_when_kernel_reinject_fails() {
         "no phantom allocator entry without a kernel rule"
     );
 }
+
+/// Fails every script after the setup the way `nft` does: the reason, with the
+/// failing statement's position, on the first line, and the statement echoed
+/// on the next ones.
+#[derive(Default)]
+struct EchoingNft {
+    calls: Mutex<usize>,
+}
+
+impl NftExecutor for EchoingNft {
+    fn run_script(
+        &self,
+        script: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let first = {
+            let mut calls = self.calls.lock();
+            *calls += 1;
+            *calls == 1
+        };
+        let result = if first {
+            Ok(())
+        } else {
+            let statement = script.lines().next().unwrap_or_default().to_string();
+            Err(format!(
+                "nft exited with exit status: 1: /dev/stdin:1:1-{}: Error: Could not process rule: File exists\n{statement}\n^^^^^^^^",
+                statement.len()
+            ))
+        };
+        async move { result }
+    }
+}
+
+#[tokio::test]
+async fn an_nft_failure_reports_no_address_nor_port_without_the_feature() {
+    let backend = NftablesBackend::new(Arc::new(EchoingNft::default()))
+        .await
+        .expect("setup");
+    let err = backend
+        .allocate(ALICE, Proto::Udp, 40_001, 60_001, Duration::from_secs(600))
+        .await
+        .expect_err("the add fails");
+    let shown = err.to_string();
+    assert!(
+        !shown.contains("10.66") && !shown.contains("60001") && !shown.contains("40001"),
+        "an nft error names no tunnel address and no port in any mode, got {shown}"
+    );
+    assert!(
+        shown.contains("Could not process rule"),
+        "the reason still travels: {shown}"
+    );
+}

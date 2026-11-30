@@ -15,7 +15,8 @@
 //!      - `Map { lifetime>0 }` → the deployer's [`CredentialAuthority`], when
 //!        one is wired, decides on the presented credential (or on its
 //!        absence) whether the request is served; a refusal answers
-//!        `NotAuthorized`. Then `backend.allocate(...)`, and a granted
+//!        `NotAuthorized`. Then `backend.allocate_from(...)` with the
+//!        request's source socket, and a granted
 //!        credential is told the mapping it now holds.
 //! - Datagrams are handled in separate tasks, concurrent with each other
 //!   and bounded by [`MAX_IN_FLIGHT_REQUESTS`], so one slow request does
@@ -528,12 +529,13 @@ impl<B: PortForwardingBackend + 'static> Server<B> {
                 let binding = granted_credential
                     .zip(authority)
                     .map(|(credential, authority)| (credential.to_vec(), Arc::clone(authority)));
+                let requester = std::net::SocketAddrV4::new(src_v4, src.port());
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let result = backend
-                        .allocate(
-                            src_v4,
+                        .allocate_from(
+                            requester,
                             proto_from_wire(proto),
                             internal_port,
                             suggested_external_port,
