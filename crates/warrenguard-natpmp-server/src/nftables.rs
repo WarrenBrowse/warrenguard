@@ -644,6 +644,10 @@ pub struct NftablesBackend<E> {
     /// ([`Self::kernel_names_address`]) whether or not the allocator still
     /// holds its mapping.
     kernel: Arc<parking_lot::Mutex<Vec<KernelMapping>>>,
+    /// The setup script, replayed to rebuild a table that vanished.
+    setup: Arc<str>,
+    /// The Port Fail guard's last requested set, replayed by a rebuild.
+    guard_ips: Arc<parking_lot::Mutex<Vec<Ipv4Addr>>>,
 }
 
 /// One mapping as the kernel may hold it with bidirectional mappings on.
@@ -980,6 +984,22 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             portfail_guard,
             bidirectional,
             kernel: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            setup: setup.into(),
+            guard_ips: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        })
+    }
+
+    fn bidi(&self) -> Option<Bidi<E>> {
+        let mapping = self.bidirectional.as_ref()?;
+        Some(Bidi {
+            allocator: Arc::clone(&self.allocator),
+            runner: Arc::clone(&self.runner),
+            kernel: Arc::clone(&self.kernel),
+            table: self.table.clone(),
+            public_ip: mapping.public_ip,
+            setup: Arc::clone(&self.setup),
+            guard_set: self.portfail_guard.as_ref().map(|g| g.set.clone()),
+            guard_ips: Arc::clone(&self.guard_ips),
         })
     }
 
@@ -1008,8 +1028,12 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
     /// every earlier removal that failed, without waiting for a request to
     /// sweep them lazily. With bidirectional mappings, a deployer calls it on
     /// a timer so an expired mapping's elements leave the kernel within a
-    /// bounded delay. A no-op returning `Ok(())` without the feature, which
-    /// keeps the lazy sweep on the next request.
+    /// bounded delay. A table that vanished under the backend (an `nft`
+    /// reload flushed the ruleset) is rebuilt first. The operation lock is
+    /// held for at most three `nft` calls at a time (probe, rebuild, one
+    /// batch removal), then for one call per mapping retried on its own, so
+    /// NAT-PMP requests are served in between. A no-op returning `Ok(())`
+    /// without the feature, which keeps the lazy sweep on the next request.
     ///
     /// # Errors
     ///
@@ -1029,37 +1053,41 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         &self,
         now: Instant,
     ) -> impl Future<Output = Result<(), NatPmpError>> + Send {
-        let allocator = Arc::clone(&self.allocator);
-        let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let kernel = Arc::clone(&self.kernel);
-        let table = self.table.clone();
-        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
+        let bidi = self.bidi();
         async move {
-            let Some(public_ip) = public_ip else {
+            let Some(bidi) = bidi else {
                 return Ok(());
             };
-            let _operation = operations.lock().await;
-            allocator.sweep_expired_at(now);
-            let active = allocator.snapshot_active();
-            let mut orphans: Vec<KernelMapping> = Vec::new();
-            for m in kernel.lock().iter() {
-                if !active.iter().any(|a| m.backs(a)) && !orphans.contains(m) {
-                    orphans.push(*m);
+            let unconfirmed = {
+                let _operation = operations.lock().await;
+                bidi.allocator.sweep_expired_at(now);
+                if bidi.table_missing().await {
+                    bidi.rebuild(None).await.map_err(NatPmpError::Backend)?;
+                }
+                let unconfirmed = bidi.unconfirmed();
+                if unconfirmed.is_empty() {
+                    return Ok(());
+                }
+                let script: String = unconfirmed
+                    .iter()
+                    .map(|m| m.absent_script(&bidi.table, bidi.public_ip))
+                    .collect();
+                if bidi.runner.run_script(&script).await.is_ok() {
+                    bidi.kernel.lock().retain(|m| !unconfirmed.contains(m));
+                    return Ok(());
+                }
+                unconfirmed
+            };
+            // One by one, each under the lock for a single `nft` call, so
+            // NAT-PMP requests go through between them.
+            let mut left = unconfirmed.len().saturating_sub(MAX_SWEEP_RETRIES);
+            for m in unconfirmed.iter().take(MAX_SWEEP_RETRIES) {
+                let _operation = operations.lock().await;
+                if bidi.unconfirmed().contains(m) && !bidi.remove_one(m).await {
+                    left += 1;
                 }
             }
-            if orphans.is_empty() {
-                return Ok(());
-            }
-            let script: String = orphans
-                .iter()
-                .map(|m| m.absent_script(&table, public_ip))
-                .collect();
-            if runner.run_script(&script).await.is_ok() {
-                kernel.lock().retain(|m| !orphans.contains(m));
-                return Ok(());
-            }
-            let left = remove_each(runner.as_ref(), &kernel, &table, public_ip, &orphans).await;
             if left == 0 {
                 Ok(())
             } else {
@@ -1102,6 +1130,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         let Some(guard) = self.portfail_guard.as_ref() else {
             return Ok(());
         };
+        ips.clone_into(&mut self.guard_ips.lock());
         let script = render_sync_client_ips(&self.table, &guard.set, ips);
         self.runner
             .run_script(&script)
@@ -1209,9 +1238,8 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         let allocator = Arc::clone(&self.allocator);
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let kernel = Arc::clone(&self.kernel);
+        let bidi = self.bidi();
         let table = self.table.clone();
-        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         let rewrite = consents(proto, internal_port, source_port);
         let lifetime_secs = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
         async move {
@@ -1232,17 +1260,8 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
                 now,
             );
 
-            if let Some(public_ip) = public_ip {
-                return apply_bidirectional(
-                    allocator.as_ref(),
-                    runner.as_ref(),
-                    &kernel,
-                    &table,
-                    public_ip,
-                    outcome,
-                    rewrite,
-                )
-                .await;
+            if let Some(bidi) = bidi {
+                return bidi.apply(outcome, rewrite).await;
             }
 
             // 2. Tear down the nft element of every evicted mapping
@@ -1265,7 +1284,6 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
                 if let Err(stderr) = runner.run_script(&del).await {
                     tracing::warn!(
                         error = %nft_reason(&stderr),
-                        external_port = ev.external_port,
                         "nft delete element for evicted mapping failed; DNAT rule may linger"
                     );
                 }
@@ -1346,22 +1364,13 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let allocator = Arc::clone(&self.allocator);
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let kernel = Arc::clone(&self.kernel);
+        let bidi = self.bidi();
         let table = self.table.clone();
-        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         let alloc = alloc.clone();
         async move {
             let _operation = operations.lock().await;
-            if let Some(public_ip) = public_ip {
-                return release_bidirectional(
-                    allocator.as_ref(),
-                    runner.as_ref(),
-                    &kernel,
-                    &table,
-                    public_ip,
-                    &alloc,
-                )
-                .await;
+            if let Some(bidi) = bidi {
+                return bidi.release(&alloc).await;
             }
             // Keep the port reserved until the kernel rule is gone. Releasing
             // RAM after a failed delete could hand a still-forwarded port to
@@ -1385,9 +1394,8 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let allocator = Arc::clone(&self.allocator);
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let kernel = Arc::clone(&self.kernel);
+        let bidi = self.bidi();
         let table = self.table.clone();
-        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         async move {
             let _operation = operations.lock().await;
             let Some(alloc) = allocator.snapshot_active().into_iter().find(|alloc| {
@@ -1397,16 +1405,8 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
             }) else {
                 return Ok(false);
             };
-            if let Some(public_ip) = public_ip {
-                release_bidirectional(
-                    allocator.as_ref(),
-                    runner.as_ref(),
-                    &kernel,
-                    &table,
-                    public_ip,
-                    &alloc,
-                )
-                .await?;
+            if let Some(bidi) = bidi {
+                bidi.release(&alloc).await?;
                 return Ok(true);
             }
             let script = render_delete_element(&table, alloc.proto, alloc.external_port);
@@ -1427,9 +1427,8 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let allocator = Arc::clone(&self.allocator);
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let kernel = Arc::clone(&self.kernel);
+        let bidi = self.bidi();
         let table = self.table.clone();
-        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         async move {
             let _operation = operations.lock().await;
             let mut live = Vec::new();
@@ -1437,17 +1436,10 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
                 // The consent of the request that made a mapping is not
                 // saved: a restored mapping is inbound only until its next
                 // renewal from the mapped socket.
-                let installed = match public_ip {
-                    Some(public_ip) => {
-                        install_bidirectional(
-                            runner.as_ref(),
-                            &kernel,
-                            &table,
-                            public_ip,
-                            &[],
-                            Some(KernelMapping::of(&alloc, false)),
-                        )
-                        .await
+                let installed = match bidi.as_ref() {
+                    Some(bidi) => {
+                        bidi.install(&[], Some(KernelMapping::of(&alloc, false)))
+                            .await
                     }
                     None => runner
                         .run_script(&render_add_element(
@@ -1469,7 +1461,6 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
                     allocator.take_active_for_slot(alloc.external_port, alloc.proto);
                     tracing::warn!(
                         error = %reason,
-                        external_port = alloc.external_port,
                         "nft add element failed on restore; entry dropped"
                     );
                     continue;
@@ -1481,174 +1472,266 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
     }
 }
 
-/// Mirrors one allocator outcome into the kernel when mappings are
-/// bidirectional. A grant that the kernel did not confirm is taken back out
-/// of the allocator: nothing holds quota without its kernel elements, and
-/// whatever the kernel may still hold of it stays recorded, its address
-/// claimed, until a removal applies.
-async fn apply_bidirectional<E: NftExecutor>(
-    allocator: &Allocator,
-    runner: &E,
-    kernel: &parking_lot::Mutex<Vec<KernelMapping>>,
-    table: &str,
+/// How many recorded mappings may wait for a removal that has not applied
+/// (their mapping has left the allocator) before a new grant is refused.
+/// Each one keeps its address claimed, so a kernel that stops applying
+/// anything must not let requests pin addresses without bound.
+pub const MAX_UNCONFIRMED_REMOVALS: usize = 256;
+
+/// How many mappings one sweep removes one by one after its single batch
+/// removal failed. Each takes the operation lock for one `nft` call only.
+const MAX_SWEEP_RETRIES: usize = 16;
+
+/// Everything the bidirectional paths need, cloned out of the backend so a
+/// `'static` future can own it.
+struct Bidi<E> {
+    allocator: Arc<Allocator>,
+    runner: Arc<E>,
+    kernel: Arc<parking_lot::Mutex<Vec<KernelMapping>>>,
+    table: String,
     public_ip: Ipv4Addr,
-    outcome: crate::allocator::AllocateOutcome,
-    rewrite: bool,
-) -> Result<Allocation, NatPmpError> {
-    let granted = outcome
-        .result
-        .as_ref()
-        .ok()
-        .map(|alloc| KernelMapping::of(alloc, rewrite));
-    let installed =
-        install_bidirectional(runner, kernel, table, public_ip, &outcome.evicted, granted).await;
-    match installed {
-        Ok(()) => outcome.result,
-        Err(reason) => {
-            let alloc = outcome.result?;
-            allocator.release(&alloc);
-            Err(NatPmpError::Backend(reason))
-        }
-    }
+    setup: Arc<str>,
+    guard_set: Option<String>,
+    guard_ips: Arc<parking_lot::Mutex<Vec<Ipv4Addr>>>,
 }
 
-/// Removes from the kernel every recorded mapping `evicted` names or
-/// `granted` clashes with, and installs `granted`, in ONE transaction. A
-/// refresh evicts and re-grants the same mapping, and as two `nft` calls it
-/// would leave a gap in which the mapping guard finds no live mapping and
-/// drops the flow's packets. A mapping out of the allocator whose elements
-/// are still in the kernel (an operator revoke the cleanup worker has not
-/// torn down yet, a removal that failed) is removed here when the new one
-/// needs its key, instead of making the install fail.
-///
-/// On failure every mapping involved is removed on its own; those whose
-/// removal fails stay recorded. Returns the redacted reason.
-async fn install_bidirectional<E: NftExecutor>(
-    runner: &E,
-    kernel: &parking_lot::Mutex<Vec<KernelMapping>>,
-    table: &str,
-    public_ip: Ipv4Addr,
-    evicted: &[Allocation],
-    granted: Option<KernelMapping>,
-) -> Result<(), String> {
-    let (replaced, script) = {
-        let mut held = kernel.lock();
-        let mut replaced: Vec<KernelMapping> = Vec::new();
-        for m in held.iter() {
-            let goes =
-                evicted.iter().any(|e| m.backs(e)) || granted.is_some_and(|g| g.clashes_with(m));
-            if goes && !replaced.contains(m) {
-                replaced.push(*m);
+impl<E: NftExecutor> Bidi<E> {
+    /// The recorded mappings no allocation backs: removals not yet applied.
+    fn unconfirmed(&self) -> Vec<KernelMapping> {
+        let active = self.allocator.snapshot_active();
+        let mut out: Vec<KernelMapping> = Vec::new();
+        for m in self.kernel.lock().iter() {
+            if !active.iter().any(|a| m.backs(a)) && !out.contains(m) {
+                out.push(*m);
             }
         }
-        let mut script: String = replaced
-            .iter()
-            .map(|m| m.absent_script(table, public_ip))
-            .collect();
-        if let Some(g) = granted {
-            script.push_str(&g.add_script(table, public_ip));
-            // Recorded before the transaction runs: a lost result may still
-            // have applied it.
-            if !held.contains(&g) {
-                held.push(g);
-            }
-        }
-        (replaced, script)
-    };
-    if script.is_empty() {
-        return Ok(());
+        out
     }
-    match runner.run_script(&script).await {
-        Ok(()) => {
-            let mut held = kernel.lock();
+
+    /// Mirrors one allocator outcome into the kernel. A grant that the
+    /// kernel did not confirm is taken back out of the allocator: nothing
+    /// holds quota without its kernel elements, and whatever the kernel may
+    /// still hold of it stays recorded, its address claimed, until a removal
+    /// applies.
+    async fn apply(
+        &self,
+        outcome: crate::allocator::AllocateOutcome,
+        rewrite: bool,
+    ) -> Result<Allocation, NatPmpError> {
+        let granted = outcome
+            .result
+            .as_ref()
+            .ok()
+            .map(|alloc| KernelMapping::of(alloc, rewrite));
+        let installed = if granted.is_some() && self.unconfirmed().len() >= MAX_UNCONFIRMED_REMOVALS
+        {
+            // Refused before anything is recorded; the evicted mappings are
+            // still taken out of the kernel.
+            let _ = self.install(&outcome.evicted, None).await;
+            Err("too many removals have not applied; refusing new mappings until a sweep clears them".to_string())
+        } else {
+            self.install(&outcome.evicted, granted).await
+        };
+        match installed {
+            Ok(()) => outcome.result,
+            Err(reason) => {
+                let alloc = outcome.result?;
+                self.allocator.release(&alloc);
+                Err(NatPmpError::Backend(reason))
+            }
+        }
+    }
+
+    /// Removes from the kernel every recorded mapping `evicted` names or
+    /// `granted` clashes with, and installs `granted`, in ONE transaction. A
+    /// refresh evicts and re-grants the same mapping, and as two `nft` calls
+    /// it would leave a gap in which the mapping guard finds no live mapping
+    /// and drops the flow's packets. A mapping out of the allocator whose
+    /// elements are still in the kernel (an operator revoke the cleanup
+    /// worker has not torn down yet, a removal that failed) is removed here
+    /// when the new one needs its key, instead of making the install fail.
+    ///
+    /// On failure, a table that is gone (an `nft` reload flushed it) is
+    /// rebuilt from the recorded state with `granted` in it; otherwise every
+    /// mapping involved is removed on its own, and those whose removal fails
+    /// stay recorded. Returns the redacted reason.
+    async fn install(
+        &self,
+        evicted: &[Allocation],
+        granted: Option<KernelMapping>,
+    ) -> Result<(), String> {
+        let (replaced, script) = {
+            let mut held = self.kernel.lock();
+            let mut replaced: Vec<KernelMapping> = Vec::new();
+            for m in held.iter() {
+                let goes = evicted.iter().any(|e| m.backs(e))
+                    || granted.is_some_and(|g| g.clashes_with(m));
+                if goes && !replaced.contains(m) {
+                    replaced.push(*m);
+                }
+            }
+            let mut script: String = replaced
+                .iter()
+                .map(|m| m.absent_script(&self.table, self.public_ip))
+                .collect();
+            if let Some(g) = granted {
+                script.push_str(&g.add_script(&self.table, self.public_ip));
+                // Recorded before the transaction runs: a lost result may
+                // still have applied it.
+                if !held.contains(&g) {
+                    held.push(g);
+                }
+            }
+            (replaced, script)
+        };
+        if script.is_empty() {
+            return Ok(());
+        }
+        let Err(stderr) = self.runner.run_script(&script).await else {
+            let mut held = self.kernel.lock();
             held.retain(|m| !replaced.contains(m));
             if let Some(g) = granted
                 && !held.contains(&g)
             {
                 held.push(g);
             }
-            Ok(())
+            return Ok(());
+        };
+        if self.table_missing().await && self.rebuild(granted).await.is_ok() {
+            return Ok(());
         }
-        Err(stderr) => {
-            let mut pending = replaced;
-            if let Some(g) = granted
-                && !pending.contains(&g)
-            {
-                pending.push(g);
+        let mut pending = replaced;
+        if let Some(g) = granted
+            && !pending.contains(&g)
+        {
+            pending.push(g);
+        }
+        for m in &pending {
+            self.remove_one(m).await;
+        }
+        Err(nft_reason(&stderr))
+    }
+
+    /// Removes `alloc`'s elements and, when the allocator still holds exactly
+    /// `alloc`, the allocation. A copy of a mapping the allocator no longer
+    /// holds (the cleanup worker's release of a revoked one) removes only the
+    /// elements that back no current allocation, and never releases the
+    /// slot's current holder.
+    async fn release(&self, alloc: &Allocation) -> Result<(), NatPmpError> {
+        let current = self
+            .allocator
+            .snapshot_active()
+            .into_iter()
+            .find(|a| (a.external_port, a.proto) == (alloc.external_port, alloc.proto));
+        let is_current = current.as_ref() == Some(alloc);
+        let mut targets: Vec<KernelMapping> = Vec::new();
+        for m in self.kernel.lock().iter() {
+            let spare = !is_current && current.as_ref().is_some_and(|c| m.backs(c));
+            if m.backs(alloc) && !spare && !targets.contains(m) {
+                targets.push(*m);
             }
-            remove_each(runner, kernel, table, public_ip, &pending).await;
-            Err(nft_reason(&stderr))
         }
+        if !targets.is_empty() {
+            let script: String = targets
+                .iter()
+                .map(|m| m.absent_script(&self.table, self.public_ip))
+                .collect();
+            // On failure the allocation stays reserved and its elements stay
+            // recorded: a still-forwarded port must not go to another client.
+            self.runner
+                .run_script(&script)
+                .await
+                .map_err(|e| nft_error(&e))?;
+            self.kernel.lock().retain(|m| !targets.contains(m));
+        }
+        if is_current {
+            self.allocator.release(alloc);
+        }
+        Ok(())
     }
-}
 
-/// Removes `alloc`'s elements and, when the allocator still holds exactly
-/// `alloc`, the allocation. A copy of a mapping the allocator no longer
-/// holds (the cleanup worker's release of a revoked one) removes only the
-/// elements that back no current allocation, and never releases the slot's
-/// current holder.
-async fn release_bidirectional<E: NftExecutor>(
-    allocator: &Allocator,
-    runner: &E,
-    kernel: &parking_lot::Mutex<Vec<KernelMapping>>,
-    table: &str,
-    public_ip: Ipv4Addr,
-    alloc: &Allocation,
-) -> Result<(), NatPmpError> {
-    let current = allocator
-        .snapshot_active()
-        .into_iter()
-        .find(|a| (a.external_port, a.proto) == (alloc.external_port, alloc.proto));
-    let is_current = current.as_ref() == Some(alloc);
-    let mut targets: Vec<KernelMapping> = Vec::new();
-    for m in kernel.lock().iter() {
-        let spare = !is_current && current.as_ref().is_some_and(|c| m.backs(c));
-        if m.backs(alloc) && !spare && !targets.contains(m) {
-            targets.push(*m);
-        }
-    }
-    if !targets.is_empty() {
-        let script: String = targets
-            .iter()
-            .map(|m| m.absent_script(table, public_ip))
-            .collect();
-        // On failure the allocation stays reserved and its elements stay
-        // recorded: a still-forwarded port must not go to another client.
-        runner
-            .run_script(&script)
+    /// Removes one mapping in its own transaction, forgetting it if the
+    /// removal applied. Returns whether it did.
+    async fn remove_one(&self, m: &KernelMapping) -> bool {
+        match self
+            .runner
+            .run_script(&m.absent_script(&self.table, self.public_ip))
             .await
-            .map_err(|e| nft_error(&e))?;
-        kernel.lock().retain(|m| !targets.contains(m));
-    }
-    if is_current {
-        allocator.release(alloc);
-    }
-    Ok(())
-}
-
-/// Removes each of `mappings` in its own transaction, forgetting those whose
-/// removal applied. Returns how many are left.
-async fn remove_each<E: NftExecutor>(
-    runner: &E,
-    kernel: &parking_lot::Mutex<Vec<KernelMapping>>,
-    table: &str,
-    public_ip: Ipv4Addr,
-    mappings: &[KernelMapping],
-) -> usize {
-    let mut left = 0;
-    for m in mappings {
-        match runner.run_script(&m.absent_script(table, public_ip)).await {
-            Ok(()) => kernel.lock().retain(|k| k != m),
+        {
+            Ok(()) => {
+                self.kernel.lock().retain(|k| k != m);
+                true
+            }
             Err(stderr) => {
-                left += 1;
                 tracing::warn!(
                     error = %nft_reason(&stderr),
                     "nft removal of a mapping failed; its address stays claimed until a sweep removes it"
                 );
+                false
             }
         }
     }
-    left
+
+    /// Whether the daemon's table is gone, as after an `nft` reload that
+    /// flushed the ruleset. Only that answer counts: a probe that failed for
+    /// another reason (a wedged `nft`) says nothing about the table.
+    async fn table_missing(&self) -> bool {
+        match self
+            .runner
+            .run_script(&format!("list table inet {}\n", self.table))
+            .await
+        {
+            Ok(()) => false,
+            Err(stderr) => stderr.contains("No such file or directory"),
+        }
+    }
+
+    /// Recreates the table from the recorded state in ONE transaction: the
+    /// setup script (which resets the table), every allocation's elements
+    /// with the rewrite its record carries (`extra` for a grant not yet
+    /// recorded as applied), and the Port Fail guard's last set. The flush
+    /// took every element with it, so afterwards the records are exactly the
+    /// allocations and no address stays claimed for a removal.
+    async fn rebuild(&self, extra: Option<KernelMapping>) -> Result<(), String> {
+        let active = self.allocator.snapshot_active();
+        let mappings: Vec<KernelMapping> = {
+            let held = self.kernel.lock();
+            active
+                .iter()
+                .map(|a| {
+                    let rewrite = extra
+                        .filter(|g| g.backs(a))
+                        .or_else(|| held.iter().copied().find(|m| m.backs(a)))
+                        .is_some_and(|m| m.rewrite);
+                    KernelMapping::of(a, rewrite)
+                })
+                .collect()
+        };
+        let mut script = self.setup.to_string();
+        for m in &mappings {
+            script.push_str(&m.add_script(&self.table, self.public_ip));
+        }
+        if let Some(set) = self.guard_set.as_deref() {
+            for ip in self.guard_ips.lock().iter() {
+                script.push_str(&format!(
+                    "add element inet {} {set} {{ {ip} }}\n",
+                    self.table
+                ));
+            }
+        }
+        match self.runner.run_script(&script).await {
+            Ok(()) => {
+                *self.kernel.lock() = mappings;
+                tracing::warn!("the NAT-PMP table was missing; rebuilt from the recorded mappings");
+                Ok(())
+            }
+            Err(stderr) => {
+                let reason = nft_reason(&stderr);
+                tracing::warn!(error = %reason, "rebuilding the missing NAT-PMP table failed");
+                Err(reason)
+            }
+        }
+    }
 }
 
 /// What of an `nft` failure may travel in an error or a log, in every mode:

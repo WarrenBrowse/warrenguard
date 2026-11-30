@@ -319,6 +319,14 @@ struct KernelModel {
     scripts: Mutex<Vec<String>>,
     failures_left: Mutex<usize>,
     violations: Mutex<Vec<String>>,
+    /// Whether the daemon's table exists; the setup script creates it.
+    table: Mutex<bool>,
+    /// Every script fails while set, as with a wedged `nft`.
+    fail_all: Mutex<bool>,
+    /// The first script containing one of these fails, once each.
+    fail_containing: Mutex<Vec<String>>,
+    /// Each element script takes this long.
+    delay: Mutex<Duration>,
 }
 
 impl KernelModel {
@@ -333,6 +341,16 @@ impl KernelModel {
     /// The next `n` scripts fail without applying anything.
     fn arm_failures(&self, n: usize) {
         *self.failures_left.lock() = n;
+    }
+
+    /// An `nft` reload flushing the whole ruleset under the daemon.
+    fn flush_ruleset(&self) {
+        self.elements.lock().clear();
+        *self.table.lock() = false;
+    }
+
+    fn has_table(&self) -> bool {
+        *self.table.lock()
     }
 
     fn scripts(&self) -> Vec<String> {
@@ -456,6 +474,22 @@ impl NftExecutor for KernelModel {
             let fail = *left > 0;
             *left = left.saturating_sub(1);
             fail
+        } || *self.fail_all.lock()
+            || {
+                let mut patterns = self.fail_containing.lock();
+                match patterns.iter().position(|p| script.contains(p.as_str())) {
+                    Some(at) => {
+                        patterns.remove(at);
+                        true
+                    }
+                    None => false,
+                }
+            };
+        let creates_table = script.contains("add table inet warren");
+        let delay = if script.contains(" element ") {
+            *self.delay.lock()
+        } else {
+            Duration::ZERO
         };
         let result = if fail {
             // nft names the failing statement's position on the first line
@@ -464,6 +498,8 @@ impl NftExecutor for KernelModel {
                 "nft exited with exit status: 1: /dev/stdin:2:1-60: Error: Could not process rule: simulated\n{}",
                 script.lines().last().unwrap_or_default()
             ))
+        } else if !creates_table && !self.has_table() {
+            Err("Error: Could not process rule: No such file or directory".to_string())
         } else {
             let mut state = self.elements.lock();
             let mut next = state.clone();
@@ -472,12 +508,20 @@ impl NftExecutor for KernelModel {
                     let v = Self::coherence_violations(&next);
                     self.violations.lock().extend(v);
                     *state = next;
+                    if creates_table {
+                        *self.table.lock() = true;
+                    }
                     Ok(())
                 }
                 Err(e) => Err(e),
             }
         };
-        async move { result }
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            result
+        }
     }
 }
 
@@ -910,7 +954,7 @@ async fn an_address_stays_named_while_an_evicted_mappings_elements_remain() {
 async fn a_failed_install_frees_its_quota_whatever_the_kernel_holds() {
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
-    kernel.arm_failures(2);
+    kernel.arm_failures(3);
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect_err("install and cleanup fail");
@@ -1125,4 +1169,168 @@ async fn without_the_feature_no_rewrite_element_is_ever_installed() {
             "feature off must emit exactly today's scripts, got:\n{s}"
         );
     }
+}
+
+// --------------------------------------------- a table lost under the daemon ---
+
+#[tokio::test]
+async fn a_table_flushed_under_the_daemon_is_rebuilt_from_its_recorded_state_on_the_next_request() {
+    // An nftables reload flushes the daemon's table. Every later request used
+    // to record a mapping, fail its transaction and its cleanup, and pin its
+    // requester's address until a restart.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("alice");
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_002, 60_002, LIFETIME)
+        .await
+        .expect("alice, inbound only");
+    kernel.flush_ruleset();
+
+    b.allocate_from(from(BOB, 40_003), Proto::Udp, 40_003, 60_003, LIFETIME)
+        .await
+        .expect("served once the table is rebuilt");
+    assert!(kernel.has_table());
+    assert!(
+        kernel.rewrites("udp", ALICE, 40_001),
+        "a consenting mapping comes back with its rewrite"
+    );
+    assert!(
+        !kernel.rewrites("udp", ALICE, 40_002),
+        "an inbound-only one without"
+    );
+    assert!(kernel.holds("natpmp_udp_dnat", "60002"));
+    assert!(kernel.rewrites("udp", BOB, 40_003));
+    assert_eq!(kernel.elements().len(), 8);
+    assert_eq!(b.allocator().active_count(), 3);
+    assert_coherent(&kernel);
+}
+
+#[tokio::test]
+async fn the_sweep_rebuilds_a_flushed_table_and_forgets_what_the_flush_removed() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let t0 = Instant::now();
+    b.allocate_from_at(
+        from(ALICE, 40_001),
+        Proto::Udp,
+        40_001,
+        60_001,
+        LIFETIME,
+        t0,
+    )
+    .await
+    .expect("alice");
+    // A removal that failed leaves Bob's address named.
+    b.allocate_from_at(from(BOB, 40_002), Proto::Udp, 40_002, 60_002, LIFETIME, t0)
+        .await
+        .expect("bob");
+    b.allocator().take_active_for_port(60_002);
+    assert!(b.kernel_names_address(BOB));
+    kernel.flush_ruleset();
+
+    b.sweep_expired_at(t0).await.expect("the sweep recovers");
+    assert!(kernel.has_table());
+    assert!(kernel.rewrites("udp", ALICE, 40_001));
+    assert!(
+        !b.kernel_names_address(BOB),
+        "the flush removed Bob's elements, so his address is free"
+    );
+    assert_eq!(kernel.elements().len(), 3);
+}
+
+#[tokio::test]
+async fn the_port_fail_guard_set_survives_a_rebuild() {
+    let kernel = KernelModel::new();
+    let b = NftablesBackend::with_bidirectional(
+        Arc::clone(&kernel),
+        Some(warrenguard_natpmp_server::nftables::PortFailGuard::new(
+            "10.66.0.0/16",
+        )),
+        mapping(),
+    )
+    .await
+    .expect("setup");
+    let real = Ipv4Addr::new(198, 51, 100, 7);
+    b.sync_portfail_guard_ips(&[real]).await.expect("guard set");
+    kernel.flush_ruleset();
+    b.sweep_expired().await.expect("the sweep recovers");
+    let rebuild = kernel
+        .scripts()
+        .into_iter()
+        .rev()
+        .find(|s| s.contains("delete table"));
+    assert!(
+        rebuild.is_some_and(|s| s.contains(&format!(
+            "add element inet warren warren_client_real_ips {{ {real} }}"
+        ))),
+        "a maintainer that skips unchanged syncs would otherwise leave the guard empty"
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_removals_are_capped() {
+    // With nft failing every script, each request would record a mapping it
+    // could neither confirm nor remove; past the cap a request is refused
+    // without recording anything, so no further address is pinned.
+    use warrenguard_natpmp_server::nftables::MAX_UNCONFIRMED_REMOVALS;
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    *kernel.fail_all.lock() = true;
+    let client = |i: usize| Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 66, 1, 0)) + i as u32);
+    for i in 0..MAX_UNCONFIRMED_REMOVALS + 3 {
+        let _ = b
+            .allocate_from(from(client(i), 40_001), Proto::Udp, 40_001, 0, LIFETIME)
+            .await;
+    }
+    let named = (0..MAX_UNCONFIRMED_REMOVALS + 3)
+        .filter(|i| b.kernel_names_address(client(*i)))
+        .count();
+    assert_eq!(named, MAX_UNCONFIRMED_REMOVALS);
+    assert!(!b.kernel_names_address(client(MAX_UNCONFIRMED_REMOVALS + 2)));
+    assert_eq!(b.allocator().active_count(), 0);
+}
+
+#[tokio::test]
+async fn the_sweep_lets_requests_through_between_individual_removals() {
+    let kernel = KernelModel::new();
+    let b = Arc::new(backend(&kernel).await);
+    let carol = Ipv4Addr::new(10, 66, 0, 77);
+    // Three removals that failed: their records wait for the sweep.
+    for (i, ip) in [ALICE, BOB, carol].into_iter().enumerate() {
+        let port = 60_001 + i as u16;
+        b.allocate_from(from(ip, 40_001), Proto::Udp, 40_001, port, LIFETIME)
+            .await
+            .expect("mapping");
+        b.allocator().take_active_for_port(port);
+    }
+    // The batch removal fails, so the sweep removes them one by one, slowly.
+    kernel
+        .fail_containing
+        .lock()
+        .push(format!("{carol} . 40001 . "));
+    *kernel.delay.lock() = Duration::from_millis(150);
+    let sweeping = Arc::clone(&b);
+    let sweep = tokio::spawn(async move { sweeping.sweep_expired().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = std::time::Instant::now();
+    b.allocate_from(
+        from(Ipv4Addr::new(10, 66, 0, 88), 40_009),
+        Proto::Udp,
+        40_009,
+        0,
+        LIFETIME,
+    )
+    .await
+    .expect("a request during the sweep");
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "the request waited {:?}: the sweep holds the lock for one nft call at a time",
+        started.elapsed()
+    );
+    assert!(!sweep.is_finished(), "the sweep was still working");
+    sweep.await.expect("join").expect("sweep");
+    assert!(!b.kernel_names_address(ALICE) && !b.kernel_names_address(carol));
 }
