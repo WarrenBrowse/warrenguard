@@ -648,7 +648,14 @@ pub struct NftablesBackend<E> {
     setup: Arc<str>,
     /// The Port Fail guard's last requested set, replayed by a rebuild.
     guard_ips: Arc<parking_lot::Mutex<Vec<Ipv4Addr>>>,
+    /// Whether each current grant consented, keyed by its slot and valid only
+    /// for the exact allocation stored with it: what a rebuild gives the
+    /// rewrite to, never a record that merely shares the key.
+    consent: ConsentLedger,
 }
+
+type ConsentLedger =
+    Arc<parking_lot::Mutex<std::collections::HashMap<(Proto, u16), (Allocation, bool)>>>;
 
 /// One mapping as the kernel may hold it with bidirectional mappings on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -986,6 +993,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             kernel: Arc::new(parking_lot::Mutex::new(Vec::new())),
             setup: setup.into(),
             guard_ips: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            consent: Arc::default(),
         })
     }
 
@@ -1000,6 +1008,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             setup: Arc::clone(&self.setup),
             guard_set: self.portfail_guard.as_ref().map(|g| g.set.clone()),
             guard_ips: Arc::clone(&self.guard_ips),
+            consent: Arc::clone(&self.consent),
         })
     }
 
@@ -1062,8 +1071,12 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             let unconfirmed = {
                 let _operation = operations.lock().await;
                 bidi.allocator.sweep_expired_at(now);
+                let active = bidi.allocator.snapshot_active();
+                bidi.consent
+                    .lock()
+                    .retain(|_, (grant, _)| active.contains(grant));
                 if bidi.table_missing().await {
-                    bidi.rebuild(None).await.map_err(NatPmpError::Backend)?;
+                    bidi.rebuild().await.map_err(NatPmpError::Backend)?;
                 }
                 let unconfirmed = bidi.unconfirmed();
                 if unconfirmed.is_empty() {
@@ -1438,8 +1451,14 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
                 // renewal from the mapped socket.
                 let installed = match bidi.as_ref() {
                     Some(bidi) => {
-                        bidi.install(&[], Some(KernelMapping::of(&alloc, false)))
-                            .await
+                        bidi.note_consent(&alloc, false);
+                        let installed = bidi
+                            .install(&[], Some(KernelMapping::of(&alloc, false)))
+                            .await;
+                        if installed.is_err() {
+                            bidi.forget_consent(&alloc);
+                        }
+                        installed
                     }
                     None => runner
                         .run_script(&render_add_element(
@@ -1493,9 +1512,32 @@ struct Bidi<E> {
     setup: Arc<str>,
     guard_set: Option<String>,
     guard_ips: Arc<parking_lot::Mutex<Vec<Ipv4Addr>>>,
+    consent: ConsentLedger,
 }
 
 impl<E: NftExecutor> Bidi<E> {
+    fn note_consent(&self, alloc: &Allocation, rewrite: bool) {
+        self.consent
+            .lock()
+            .insert((alloc.proto, alloc.external_port), (alloc.clone(), rewrite));
+    }
+
+    fn forget_consent(&self, alloc: &Allocation) {
+        let mut ledger = self.consent.lock();
+        if ledger
+            .get(&(alloc.proto, alloc.external_port))
+            .is_some_and(|(held, _)| held == alloc)
+        {
+            ledger.remove(&(alloc.proto, alloc.external_port));
+        }
+    }
+
+    /// Releases `alloc` from the allocator and forgets its consent.
+    fn release_grant(&self, alloc: &Allocation) {
+        self.allocator.release(alloc);
+        self.forget_consent(alloc);
+    }
+
     /// The recorded mappings no allocation backs: removals not yet applied.
     fn unconfirmed(&self) -> Vec<KernelMapping> {
         let active = self.allocator.snapshot_active();
@@ -1518,25 +1560,28 @@ impl<E: NftExecutor> Bidi<E> {
         outcome: crate::allocator::AllocateOutcome,
         rewrite: bool,
     ) -> Result<Allocation, NatPmpError> {
-        let granted = outcome
-            .result
-            .as_ref()
-            .ok()
-            .map(|alloc| KernelMapping::of(alloc, rewrite));
-        let installed = if granted.is_some() && self.unconfirmed().len() >= MAX_UNCONFIRMED_REMOVALS
+        if let Ok(alloc) = &outcome.result
+            && self.unconfirmed().len() >= MAX_UNCONFIRMED_REMOVALS
         {
-            // Refused before anything is recorded; the evicted mappings are
-            // still taken out of the kernel.
+            // Refused before anything is recorded, and released before any
+            // install: a rebuild on the way must not find it in the
+            // allocator. The evicted mappings still leave the kernel.
+            self.release_grant(alloc);
             let _ = self.install(&outcome.evicted, None).await;
-            Err("too many removals have not applied; refusing new mappings until a sweep clears them".to_string())
-        } else {
-            self.install(&outcome.evicted, granted).await
-        };
-        match installed {
+            return Err(NatPmpError::Backend(
+                "too many removals have not applied; refusing new mappings until a sweep clears them"
+                    .into(),
+            ));
+        }
+        let granted = outcome.result.as_ref().ok().map(|alloc| {
+            self.note_consent(alloc, rewrite);
+            KernelMapping::of(alloc, rewrite)
+        });
+        match self.install(&outcome.evicted, granted).await {
             Ok(()) => outcome.result,
             Err(reason) => {
                 let alloc = outcome.result?;
-                self.allocator.release(&alloc);
+                self.release_grant(&alloc);
                 Err(NatPmpError::Backend(reason))
             }
         }
@@ -1552,7 +1597,7 @@ impl<E: NftExecutor> Bidi<E> {
     /// when the new one needs its key, instead of making the install fail.
     ///
     /// On failure, a table that is gone (an `nft` reload flushed it) is
-    /// rebuilt from the recorded state with `granted` in it; otherwise every
+    /// rebuilt from the allocator, `granted` included; otherwise every
     /// mapping involved is removed on its own, and those whose removal fails
     /// stay recorded. Returns the redacted reason.
     async fn install(
@@ -1597,7 +1642,7 @@ impl<E: NftExecutor> Bidi<E> {
             }
             return Ok(());
         };
-        if self.table_missing().await && self.rebuild(granted).await.is_ok() {
+        if self.table_missing().await && self.rebuild().await.is_ok() {
             return Ok(());
         }
         let mut pending = replaced;
@@ -1636,16 +1681,27 @@ impl<E: NftExecutor> Bidi<E> {
                 .iter()
                 .map(|m| m.absent_script(&self.table, self.public_ip))
                 .collect();
-            // On failure the allocation stays reserved and its elements stay
-            // recorded: a still-forwarded port must not go to another client.
-            self.runner
-                .run_script(&script)
-                .await
-                .map_err(|e| nft_error(&e))?;
+            if let Err(stderr) = self.runner.run_script(&script).await {
+                if !self.table_missing().await {
+                    // The allocation stays reserved and its elements stay
+                    // recorded: a still-forwarded port must not go to
+                    // another client.
+                    return Err(nft_error(&stderr));
+                }
+                // The flush took the elements with it. The release goes
+                // through BEFORE the rebuild, which must not reinstall a
+                // mapping its client deleted or never received.
+                self.kernel.lock().retain(|m| !targets.contains(m));
+                if is_current {
+                    self.release_grant(alloc);
+                }
+                let _ = self.rebuild().await;
+                return Ok(());
+            }
             self.kernel.lock().retain(|m| !targets.contains(m));
         }
         if is_current {
-            self.allocator.release(alloc);
+            self.release_grant(alloc);
         }
         Ok(())
     }
@@ -1686,23 +1742,23 @@ impl<E: NftExecutor> Bidi<E> {
         }
     }
 
-    /// Recreates the table from the recorded state in ONE transaction: the
-    /// setup script (which resets the table), every allocation's elements
-    /// with the rewrite its record carries (`extra` for a grant not yet
-    /// recorded as applied), and the Port Fail guard's last set. The flush
-    /// took every element with it, so afterwards the records are exactly the
-    /// allocations and no address stays claimed for a removal.
-    async fn rebuild(&self, extra: Option<KernelMapping>) -> Result<(), String> {
+    /// Recreates the table from the allocator in ONE transaction: the setup
+    /// script (which resets the table), every allocation's elements, with the
+    /// rewrite only for the allocator's current grant whose request consented
+    /// (never from a record that merely shares its key), and the Port Fail
+    /// guard's last set. The flush took every element with it, so afterwards
+    /// the records are exactly the allocations and no address stays claimed
+    /// for a removal.
+    async fn rebuild(&self) -> Result<(), String> {
         let active = self.allocator.snapshot_active();
         let mappings: Vec<KernelMapping> = {
-            let held = self.kernel.lock();
+            let ledger = self.consent.lock();
             active
                 .iter()
                 .map(|a| {
-                    let rewrite = extra
-                        .filter(|g| g.backs(a))
-                        .or_else(|| held.iter().copied().find(|m| m.backs(a)))
-                        .is_some_and(|m| m.rewrite);
+                    let rewrite = ledger
+                        .get(&(a.proto, a.external_port))
+                        .is_some_and(|(grant, consented)| grant == a && *consented);
                     KernelMapping::of(a, rewrite)
                 })
                 .collect()

@@ -1334,3 +1334,120 @@ async fn the_sweep_lets_requests_through_between_individual_removals() {
     sweep.await.expect("join").expect("sweep");
     assert!(!b.kernel_names_address(ALICE) && !b.kernel_names_address(carol));
 }
+
+// ------------------------------------------- releases across a lost table ---
+
+#[tokio::test]
+async fn a_mapping_its_client_deleted_while_the_table_was_gone_never_comes_back() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("alice");
+    kernel.flush_ruleset();
+
+    assert!(
+        b.release_by_client(ALICE, 40_001, Proto::Udp)
+            .await
+            .expect("the delete succeeds: the flush already removed the elements")
+    );
+    assert_eq!(b.allocator().active_count(), 0);
+    b.sweep_expired().await.expect("sweep");
+    assert!(kernel.has_table());
+    assert!(
+        kernel.elements().is_empty(),
+        "a rebuild must not reinstall a mapping the client deleted: {:?}",
+        kernel.elements()
+    );
+    assert!(!b.kernel_names_address(ALICE));
+}
+
+#[tokio::test]
+async fn a_timed_out_grant_rolled_back_while_the_table_was_gone_never_comes_back() {
+    // The server's rollback of a grant whose answer timed out goes through
+    // `release` with the very allocation it was handed.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let granted = b
+        .allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("granted, but the client never hears it");
+    kernel.flush_ruleset();
+
+    b.release(&granted).await.expect("rolled back");
+    assert_eq!(b.allocator().active_count(), 0);
+    b.sweep_expired().await.expect("sweep");
+    assert!(
+        kernel.elements().is_empty(),
+        "a mapping the client never received must not be restored: {:?}",
+        kernel.elements()
+    );
+}
+
+#[tokio::test]
+async fn a_grant_the_cap_refuses_is_never_installed_by_a_rebuild() {
+    use warrenguard_natpmp_server::nftables::MAX_UNCONFIRMED_REMOVALS;
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    // Carol holds a consenting mapping on 60001.
+    let carol = Ipv4Addr::new(10, 66, 0, 77);
+    b.allocate_from(from(carol, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("carol");
+    // nft stops applying anything long enough to fill the cap.
+    *kernel.fail_all.lock() = true;
+    let client = |i: usize| Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 66, 1, 0)) + i as u32);
+    for i in 0..MAX_UNCONFIRMED_REMOVALS {
+        let _ = b
+            .allocate_from(from(client(i), 40_001), Proto::Udp, 40_001, 0, LIFETIME)
+            .await;
+    }
+    *kernel.fail_all.lock() = false;
+    kernel.flush_ruleset();
+
+    // Carol renews from another port: an inbound-only grant on the same key
+    // as her consenting record, which the cap refuses.
+    b.allocate_from(from(carol, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect_err("refused by the cap");
+    assert!(
+        !kernel.holds("natpmp_udp_dnat", "60001"),
+        "a refused grant must not be installed: {:?}",
+        kernel.elements()
+    );
+    assert!(
+        !kernel.rewrites("udp", carol, 40_001),
+        "least of all with the rewrite of a stale record"
+    );
+    b.sweep_expired().await.expect("sweep");
+    assert!(kernel.elements().is_empty(), "{:?}", kernel.elements());
+}
+
+#[tokio::test]
+async fn a_rebuild_gives_the_rewrite_only_to_the_exact_grant_that_consented() {
+    // Alice's consenting mapping leaves the allocator; an allocation on the
+    // same key that no consenting request made takes the slot. A rebuild
+    // must not hand it the departed grant's rewrite.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let old = b
+        .allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    b.allocator().take_active_for_port(60_001);
+    let same_key = Allocation {
+        expires_at: old.expires_at + Duration::from_secs(1),
+        ..old.clone()
+    };
+    assert_eq!(b.allocator().restore(vec![same_key]).len(), 1);
+    kernel.flush_ruleset();
+
+    b.allocate_from(from(BOB, 40_002), Proto::Udp, 40_002, 60_002, LIFETIME)
+        .await
+        .expect("the request that finds the table gone");
+    assert!(kernel.holds("natpmp_udp_dnat", "60001"));
+    assert!(
+        !kernel.rewrites("udp", ALICE, 40_001),
+        "the rewrite belongs to the grant that consented, not to its slot"
+    );
+}
