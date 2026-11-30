@@ -196,6 +196,301 @@ pub fn render_hairpin_snat_setup(
     )
 }
 
+/// Conntrack mark bit on every flow whose SOURCE a live mapping rewrote to its
+/// public endpoint (outbound from the mapped inner socket).
+pub const CT_MARK_MAPPED_SNAT: u32 = 0x0100_0000;
+/// Conntrack mark bit on every flow whose DESTINATION a live mapping rewrote
+/// (inbound to a forwarded port, from the internet or from the tunnel).
+pub const CT_MARK_MAPPED_DNAT: u32 = 0x0200_0000;
+/// Conntrack mark bit on a flow from a tunnel session to a forwarded port of
+/// the same exit. The exit image's forward chain lets tunnel-to-tunnel
+/// traffic through ONLY when it carries this bit, and its masquerade table
+/// rewrites the source of such a flow when no mapping did, so the bit is the
+/// whole coupling between the image and this daemon: nothing but the rules
+/// [`render_bidirectional_setup`] installs ever sets it.
+pub const CT_MARK_HAIRPIN: u32 = 0x0400_0000;
+
+/// How long the source rewrite and the hairpin stay open after the daemon's
+/// last liveness refresh. The daemon refreshes well inside it, so only a dead
+/// or wedged daemon lets it lapse.
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
+
+const SNAT_MAP_TCP: &str = "natpmp_tcp_snat";
+const SNAT_MAP_UDP: &str = "natpmp_udp_snat";
+const LIVE_SET_TCP: &str = "natpmp_tcp_live";
+const LIVE_SET_UDP: &str = "natpmp_udp_live";
+const ALIVE_SET: &str = "natpmp_alive";
+
+fn snat_map_name(proto: Proto) -> &'static str {
+    match proto {
+        Proto::Tcp => SNAT_MAP_TCP,
+        Proto::Udp => SNAT_MAP_UDP,
+    }
+}
+
+fn live_set_name(proto: Proto) -> &'static str {
+    match proto {
+        Proto::Tcp => LIVE_SET_TCP,
+        Proto::Udp => LIVE_SET_UDP,
+    }
+}
+
+/// Configuration of bidirectional mappings (off unless the exit opts in).
+///
+/// RFC 6886 section 3.3: "All NAT gateways MUST ensure that mappings, however
+/// created, are bidirectional." With it, a socket holding a mapping leaves
+/// from the mapping's public address and port for every destination, instead
+/// of from a fresh random port per destination, and a session of the same
+/// exit can reach a forwarded port (hairpin), seeing the caller's own mapping
+/// as source when the caller sends from a mapped socket (RFC 4787 REQ-9a).
+#[derive(Debug, Clone)]
+pub struct BidirectionalMapping {
+    /// The address forwarded ports answer on and mapped sockets leave from.
+    /// It must be an address of this host: the DNAT is scoped to it.
+    pub public_ip: Ipv4Addr,
+    /// Tunnel interface name: only a flow arriving on it is a hairpin.
+    pub tun_name: String,
+    /// See [`DEFAULT_LIVENESS_TIMEOUT`].
+    pub liveness_timeout: Duration,
+}
+
+impl BidirectionalMapping {
+    /// Bidirectional mappings on `public_ip` for clients behind `tun_name`.
+    #[must_use]
+    pub fn new(public_ip: Ipv4Addr, tun_name: impl Into<String>) -> Self {
+        Self {
+            public_ip,
+            tun_name: tun_name.into(),
+            liveness_timeout: DEFAULT_LIVENESS_TIMEOUT,
+        }
+    }
+}
+
+/// Renders the chains and sets of bidirectional mappings, appended to the
+/// table setup so they come and go in the same transaction as the DNAT maps.
+///
+/// Per mapping, three elements always change together:
+/// - `natpmp_<proto>_dnat` (the existing inbound map);
+/// - `natpmp_<proto>_snat`: inner address and port to public address and
+///   port, looked up on the source of a NEW flow at postrouting, at a
+///   priority ahead of the image's `masquerade fully-random` chain. Two nat
+///   chains on one hook do not stack: the first to bind a translation wins,
+///   so an unmapped socket, which this chain leaves alone, still reaches the
+///   masquerade exactly as before;
+/// - `natpmp_<proto>_live`: the whole 4-tuple, which the marking and guard
+///   chains compare against a flow's conntrack tuples.
+///
+/// A flow a mapping translated is marked ([`CT_MARK_MAPPED_DNAT`],
+/// [`CT_MARK_MAPPED_SNAT`]), and the forward guard drops any packet of a
+/// marked flow whose mapping is no longer live. Conntrack keeps a flow's
+/// translation for the life of the flow, so without it a flow opened through
+/// a mapping would keep its public port after the release, and the next
+/// tenant of the inner address, sending from the same port to the same peer,
+/// would inherit it.
+///
+/// The source rewrite and the hairpin mark sit behind `natpmp_alive`, a set
+/// whose element times out unless the daemon refreshes it
+/// ([`render_liveness_refresh`]): a daemon that died leaves its table in the
+/// kernel, and this is what returns the exit to today's behaviour.
+#[must_use]
+pub fn render_bidirectional_setup(table: &str, mapping: &BidirectionalMapping) -> String {
+    let tun = &mapping.tun_name;
+    let timeout = mapping.liveness_timeout.as_secs();
+    let dnat = CT_MARK_MAPPED_DNAT;
+    let snat = CT_MARK_MAPPED_SNAT;
+    let hairpin = CT_MARK_HAIRPIN;
+    let mut out = String::new();
+    for proto in [Proto::Tcp, Proto::Udp] {
+        out.push_str(&format!(
+            "add map inet {table} {} {{ type ipv4_addr . inet_service : ipv4_addr . inet_service ; }}\n",
+            snat_map_name(proto)
+        ));
+    }
+    for proto in [Proto::Tcp, Proto::Udp] {
+        out.push_str(&format!(
+            "add set inet {table} {} {{ type ipv4_addr . inet_service . ipv4_addr . inet_service ; }}\n",
+            live_set_name(proto)
+        ));
+    }
+    out.push_str(&format!(
+        "add set inet {table} {ALIVE_SET} {{ type inet_proto ; flags timeout ; }}\n\
+         add element inet {table} {ALIVE_SET} {{ tcp timeout {timeout}s, udp timeout {timeout}s }}\n\
+         add chain inet {table} natpmp_snat\n\
+         add chain inet {table} postrouting_natpmp {{ type nat hook postrouting priority srcnat - 10 ; policy accept ; }}\n\
+         add rule inet {table} postrouting_natpmp meta l4proto @{ALIVE_SET} jump natpmp_snat\n\
+         add rule inet {table} natpmp_snat meta l4proto tcp snat ip to ip saddr . tcp sport map @{SNAT_MAP_TCP}\n\
+         add rule inet {table} natpmp_snat meta l4proto udp snat ip to ip saddr . udp sport map @{SNAT_MAP_UDP}\n\
+         add chain inet {table} natpmp_mark_dnat\n\
+         add chain inet {table} natpmp_mark {{ type filter hook prerouting priority dstnat + 10 ; policy accept ; }}\n\
+         add rule inet {table} natpmp_mark ct state new ct status dnat jump natpmp_mark_dnat\n"
+    ));
+    for proto in ["tcp", "udp"] {
+        out.push_str(&format!(
+            "add rule inet {table} natpmp_mark_dnat meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original ip daddr . ct original proto-dst @natpmp_{proto}_live ct mark set ct mark or {dnat:#010x}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "add rule inet {table} natpmp_mark_dnat iifname \"{tun}\" ct mark and {dnat:#010x} == {dnat:#010x} meta l4proto @{ALIVE_SET} ct mark set ct mark or {hairpin:#010x}\n\
+         add chain inet {table} natpmp_mark_snat {{ type filter hook postrouting priority srcnat + 10 ; policy accept ; }}\n"
+    ));
+    for proto in ["tcp", "udp"] {
+        out.push_str(&format!(
+            "add rule inet {table} natpmp_mark_snat ct state new ct status snat meta l4proto {proto} ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst @natpmp_{proto}_live ct mark set ct mark or {snat:#010x}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "add chain inet {table} natpmp_mapping_guard {{ type filter hook forward priority filter - 5 ; policy accept ; }}\n"
+    ));
+    for proto in ["tcp", "udp"] {
+        out.push_str(&format!(
+            "add rule inet {table} natpmp_mapping_guard ct mark and {dnat:#010x} == {dnat:#010x} meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original ip daddr . ct original proto-dst != @natpmp_{proto}_live drop\n\
+             add rule inet {table} natpmp_mapping_guard ct mark and {snat:#010x} == {snat:#010x} meta l4proto {proto} ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst != @natpmp_{proto}_live drop\n"
+        ));
+    }
+    out
+}
+
+/// The three element bodies of one mapping, in DNAT, SNAT, live order.
+fn mapping_elements(
+    table: &str,
+    proto: Proto,
+    external_port: u16,
+    internal_ip: Ipv4Addr,
+    dnat_port: u16,
+    public_ip: Ipv4Addr,
+) -> [String; 3] {
+    [
+        format!(
+            "element inet {table} {} {{ {external_port} : {internal_ip} . {dnat_port} }}",
+            map_name(proto)
+        ),
+        format!(
+            "element inet {table} {} {{ {internal_ip} . {dnat_port} : {public_ip} . {external_port} }}",
+            snat_map_name(proto)
+        ),
+        format!(
+            "element inet {table} {} {{ {internal_ip} . {dnat_port} . {public_ip} . {external_port} }}",
+            live_set_name(proto)
+        ),
+    ]
+}
+
+/// Adds one bidirectional mapping: its DNAT, SNAT and live elements, in one
+/// script so they appear together.
+#[must_use]
+pub fn render_add_mapping(
+    table: &str,
+    proto: Proto,
+    external_port: u16,
+    internal_ip: Ipv4Addr,
+    dnat_port: u16,
+    public_ip: Ipv4Addr,
+) -> String {
+    mapping_elements(
+        table,
+        proto,
+        external_port,
+        internal_ip,
+        dnat_port,
+        public_ip,
+    )
+    .iter()
+    .map(|e| format!("add {e}\n"))
+    .collect()
+}
+
+/// The three deletes of one bidirectional mapping, each on its own line, in
+/// DNAT, SNAT, live order.
+fn mapping_deletes(
+    table: &str,
+    proto: Proto,
+    external_port: u16,
+    internal_ip: Ipv4Addr,
+    dnat_port: u16,
+    public_ip: Ipv4Addr,
+) -> [String; 3] {
+    [
+        format!("{}\n", render_delete_element(table, proto, external_port)),
+        format!(
+            "delete element inet {table} {} {{ {internal_ip} . {dnat_port} }}\n",
+            snat_map_name(proto)
+        ),
+        format!(
+            "delete element inet {table} {} {{ {internal_ip} . {dnat_port} . {public_ip} . {external_port} }}\n",
+            live_set_name(proto)
+        ),
+    ]
+}
+
+/// Removes one bidirectional mapping: its three elements, in one script so
+/// they disappear together. Fails if any of them is missing.
+#[must_use]
+pub fn render_delete_mapping(
+    table: &str,
+    proto: Proto,
+    external_port: u16,
+    internal_ip: Ipv4Addr,
+    dnat_port: u16,
+    public_ip: Ipv4Addr,
+) -> String {
+    mapping_deletes(
+        table,
+        proto,
+        external_port,
+        internal_ip,
+        dnat_port,
+        public_ip,
+    )
+    .concat()
+}
+
+/// Removes one bidirectional mapping whether or not its elements are present:
+/// `add` (a no-op on an element that exists with the same data) then
+/// `delete`. Used in the transaction that also installs a mapping, where a
+/// missing element must not abort the install.
+#[must_use]
+pub fn render_absent_mapping(
+    table: &str,
+    proto: Proto,
+    external_port: u16,
+    internal_ip: Ipv4Addr,
+    dnat_port: u16,
+    public_ip: Ipv4Addr,
+) -> String {
+    format!(
+        "{}{}",
+        render_add_mapping(
+            table,
+            proto,
+            external_port,
+            internal_ip,
+            dnat_port,
+            public_ip
+        ),
+        render_delete_mapping(
+            table,
+            proto,
+            external_port,
+            internal_ip,
+            dnat_port,
+            public_ip
+        )
+    )
+}
+
+/// Restarts the liveness gate's timeout. A plain `add` of an element that
+/// exists keeps its old expiry on some kernels, so the element is removed and
+/// added again in one transaction.
+#[must_use]
+pub fn render_liveness_refresh(table: &str, timeout: Duration) -> String {
+    let secs = timeout.as_secs();
+    format!(
+        "add element inet {table} {ALIVE_SET} {{ tcp, udp }}\n\
+         delete element inet {table} {ALIVE_SET} {{ tcp, udp }}\n\
+         add element inet {table} {ALIVE_SET} {{ tcp timeout {secs}s, udp timeout {secs}s }}\n"
+    )
+}
+
 /// Renders the atomic script that replaces the connected-subscriber real-IP
 /// set membership: `flush set` then one `add element` per IP. Applied via a
 /// single `nft -f -`, so the swap is atomic (no window where a stale IP is
@@ -260,6 +555,21 @@ pub struct NftablesBackend<E> {
     table: String,
     chain: String,
     portfail_guard: Option<PortFailGuard>,
+    bidirectional: Option<BidirectionalMapping>,
+}
+
+/// The port a mapping's DNAT forwards to. A client that does not bind a
+/// specific local port sends `internal_port == 0`, and DNAT-ing to port 0 is a
+/// black hole, so such a mapping forwards to the allocated external port
+/// (public E to client:E). The stored allocation keeps `internal_port == 0`
+/// so the RFC 6886 refresh key `(client_ip, internal_port, proto)` stays
+/// stable.
+fn dnat_port(alloc: &Allocation) -> u16 {
+    if alloc.internal_port == 0 {
+        alloc.external_port
+    } else {
+        alloc.internal_port
+    }
 }
 
 /// Configuration for the optional Port Fail defense-in-depth guard (see
@@ -406,6 +716,60 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         portfail_guard: Option<PortFailGuard>,
         hairpin_snat: Option<HairpinSnat>,
     ) -> Result<Self, NatPmpError> {
+        Self::build(
+            runner,
+            table,
+            chain,
+            pfwd_ip,
+            portfail_guard,
+            hairpin_snat,
+            None,
+        )
+        .await
+    }
+
+    /// Builds a backend whose mappings are bidirectional (see
+    /// [`BidirectionalMapping`]), with the optional Port Fail guard.
+    ///
+    /// The DNAT is scoped to `bidirectional.public_ip`, the address mapped
+    /// sockets leave from: left unscoped, a session's packet to ANY internet
+    /// host on a port number someone forwards here would be DNATed to that
+    /// port's owner. In dual-IP mode pass the dedicated forwarded-port
+    /// address. The Layer 3 [`HairpinSnat`] is not offered here: the exit
+    /// image rewrites the source of an unmapped hairpin with a fully random
+    /// port, which a port-preserving masquerade at the same priority would
+    /// race.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::new`].
+    pub async fn with_bidirectional(
+        runner: Arc<E>,
+        portfail_guard: Option<PortFailGuard>,
+        bidirectional: BidirectionalMapping,
+    ) -> Result<Self, NatPmpError> {
+        let scope = Some(bidirectional.public_ip);
+        Self::build(
+            runner,
+            DEFAULT_TABLE,
+            DEFAULT_CHAIN,
+            scope,
+            portfail_guard,
+            None,
+            Some(bidirectional),
+        )
+        .await
+    }
+
+    async fn build(
+        runner: Arc<E>,
+        table: &str,
+        chain: &str,
+        pfwd_ip: Option<Ipv4Addr>,
+        portfail_guard: Option<PortFailGuard>,
+        hairpin_snat: Option<HairpinSnat>,
+        bidirectional: Option<BidirectionalMapping>,
+    ) -> Result<Self, NatPmpError> {
         let mut setup = render_setup_script(table, chain, pfwd_ip);
         // Append the optional guard/hairpin to the SAME script so the table
         // reset in render_setup_script and these extra chains apply atomically:
@@ -428,6 +792,9 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
                 &hairpin.tun_name,
             ));
         }
+        if let Some(mapping) = bidirectional.as_ref() {
+            setup.push_str(&render_bidirectional_setup(table, mapping));
+        }
         runner
             .run_script(&setup)
             .await
@@ -439,7 +806,27 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             table: table.to_string(),
             chain: chain.to_string(),
             portfail_guard,
+            bidirectional,
         })
+    }
+
+    /// Restarts the timeout that keeps the source rewrite and the hairpin
+    /// open. The exit calls it periodically, well inside
+    /// [`BidirectionalMapping::liveness_timeout`]. A no-op returning `Ok(())`
+    /// when mappings are not bidirectional.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NatPmpError::Backend`] if the `nft` refresh fails.
+    pub async fn refresh_liveness(&self) -> Result<(), NatPmpError> {
+        let Some(mapping) = self.bidirectional.as_ref() else {
+            return Ok(());
+        };
+        let script = render_liveness_refresh(&self.table, mapping.liveness_timeout);
+        self.runner
+            .run_script(&script)
+            .await
+            .map_err(NatPmpError::Backend)
     }
 
     /// Replaces the Port Fail guard's connected-subscriber real-IP set with
@@ -508,6 +895,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
         let table = self.table.clone();
+        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         let lifetime_secs = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
         async move {
             let _operation = operations.lock().await;
@@ -526,6 +914,17 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
                 lifetime_secs,
                 now,
             );
+
+            if let Some(public_ip) = public_ip {
+                return apply_bidirectional(
+                    allocator.as_ref(),
+                    runner.as_ref(),
+                    &table,
+                    public_ip,
+                    outcome,
+                )
+                .await;
+            }
 
             // 2. Tear down the nft element of every evicted mapping
             // FIRST and UNCONDITIONALLY - before surfacing the
@@ -561,26 +960,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             // 3. Inject the nftables rule for the new allocation. If
             // injection fails, roll back the Allocator to avoid leaking
             // a phantom mapping that nothing routes to.
-            //
-            // A client that does not bind a specific local port sends
-            // `internal_port == 0`. DNAT-ing to port 0 is a black hole,
-            // so we forward to the allocated external port instead
-            // (public E → client:E, the intuitive "same port on your
-            // device" model). The stored allocation keeps
-            // `internal_port == 0` untouched so the RFC 6886 refresh
-            // key `(client_ip, internal_port, proto)` stays stable.
-            let dnat_port = if alloc.internal_port == 0 {
-                alloc.external_port
-            } else {
-                alloc.internal_port
-            };
-            let script = render_add_element(
-                &table,
-                proto,
-                alloc.external_port,
-                alloc.internal_ip,
-                dnat_port,
-            );
+            let script = install_script(&table, None, &alloc);
             if let Err(stderr) = runner.run_script(&script).await {
                 // A timed-out nft process may have applied the add before its
                 // result was lost. Remove that possible rule before freeing the
@@ -624,17 +1004,18 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
         let table = self.table.clone();
+        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         let alloc = alloc.clone();
         async move {
             let _operation = operations.lock().await;
             // Keep the port reserved until the kernel rule is gone. Releasing
             // RAM after a failed delete could hand a still-forwarded port to
             // another client.
-            let script = render_delete_element(&table, alloc.proto, alloc.external_port);
+            let script = removal_script(&table, public_ip, &alloc);
             runner
                 .run_script(&script)
                 .await
-                .map_err(NatPmpError::Backend)?;
+                .map_err(|e| removal_error(public_ip, e))?;
             allocator.release(&alloc);
             Ok(())
         }
@@ -650,6 +1031,7 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
         let table = self.table.clone();
+        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         async move {
             let _operation = operations.lock().await;
             let Some(alloc) = allocator.snapshot_active().into_iter().find(|alloc| {
@@ -659,11 +1041,11 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
             }) else {
                 return Ok(false);
             };
-            let script = render_delete_element(&table, proto, alloc.external_port);
+            let script = removal_script(&table, public_ip, &alloc);
             runner
                 .run_script(&script)
                 .await
-                .map_err(NatPmpError::Backend)?;
+                .map_err(|e| removal_error(public_ip, e))?;
             allocator.release(&alloc);
             Ok(true)
         }
@@ -678,25 +1060,12 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
         let table = self.table.clone();
+        let public_ip = self.bidirectional.as_ref().map(|m| m.public_ip);
         async move {
             let _operation = operations.lock().await;
             let mut live = Vec::new();
             for alloc in allocator.restore(entries) {
-                // Same port-0 forwarding fallback as `allocate_at`: the
-                // stored entry keeps `internal_port == 0` untouched, the
-                // kernel rule targets the external port.
-                let dnat_port = if alloc.internal_port == 0 {
-                    alloc.external_port
-                } else {
-                    alloc.internal_port
-                };
-                let script = render_add_element(
-                    &table,
-                    alloc.proto,
-                    alloc.external_port,
-                    alloc.internal_ip,
-                    dnat_port,
-                );
+                let script = install_script(&table, public_ip, &alloc);
                 if let Err(stderr) = runner.run_script(&script).await {
                     // Drop only this slot, WITHOUT arming a cooldown:
                     // nothing routes to it, so the owner's fresh
@@ -705,7 +1074,7 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
                     // must not be collaterally evicted.
                     allocator.take_active_for_slot(alloc.external_port, alloc.proto);
                     tracing::warn!(
-                        error = %stderr,
+                        error = %redacted(public_ip, stderr),
                         external_port = alloc.external_port,
                         "nft add element failed on restore; entry dropped"
                     );
@@ -716,6 +1085,155 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
             live
         }
     }
+}
+
+/// The script that installs `alloc` in the kernel: its DNAT element alone, or
+/// with its source rewrite when mappings are bidirectional (`public_ip`).
+fn install_script(table: &str, public_ip: Option<Ipv4Addr>, alloc: &Allocation) -> String {
+    match public_ip {
+        Some(public_ip) => render_add_mapping(
+            table,
+            alloc.proto,
+            alloc.external_port,
+            alloc.internal_ip,
+            dnat_port(alloc),
+            public_ip,
+        ),
+        None => render_add_element(
+            table,
+            alloc.proto,
+            alloc.external_port,
+            alloc.internal_ip,
+            dnat_port(alloc),
+        ),
+    }
+}
+
+/// The script that removes `alloc` from the kernel, the counterpart of
+/// [`install_script`].
+fn removal_script(table: &str, public_ip: Option<Ipv4Addr>, alloc: &Allocation) -> String {
+    match public_ip {
+        Some(public_ip) => render_delete_mapping(
+            table,
+            alloc.proto,
+            alloc.external_port,
+            alloc.internal_ip,
+            dnat_port(alloc),
+            public_ip,
+        ),
+        None => render_delete_element(table, alloc.proto, alloc.external_port),
+    }
+}
+
+/// The error of a failed [`removal_script`]. A bidirectional removal names
+/// the tunnel address in its SNAT and live elements, so only the reason
+/// travels (see [`nft_reason`]).
+fn removal_error(public_ip: Option<Ipv4Addr>, stderr: String) -> NatPmpError {
+    NatPmpError::Backend(redacted(public_ip, stderr))
+}
+
+/// `stderr` as it may be logged: whole for a DNAT-only script, the reason
+/// alone for a bidirectional one.
+fn redacted(public_ip: Option<Ipv4Addr>, stderr: String) -> String {
+    match public_ip {
+        Some(_) => nft_reason(&stderr),
+        None => stderr,
+    }
+}
+
+/// Mirrors one allocator outcome into the kernel when mappings are
+/// bidirectional.
+///
+/// The removals of every evicted mapping and the install of the granted one
+/// go in ONE transaction. A refresh evicts and re-grants the same mapping,
+/// and as two `nft` calls it would leave a gap in which the mapping guard
+/// finds no live mapping and drops the flow's packets.
+async fn apply_bidirectional<E: NftExecutor>(
+    allocator: &Allocator,
+    runner: &E,
+    table: &str,
+    public_ip: Ipv4Addr,
+    outcome: crate::allocator::AllocateOutcome,
+) -> Result<Allocation, NatPmpError> {
+    let absent = |alloc: &Allocation| {
+        render_absent_mapping(
+            table,
+            alloc.proto,
+            alloc.external_port,
+            alloc.internal_ip,
+            dnat_port(alloc),
+            public_ip,
+        )
+    };
+    let mut script: String = outcome.evicted.iter().map(absent).collect();
+    let mut result = outcome.result;
+
+    // One socket has one public endpoint. A port-0 mapping forwards E to the
+    // socket bound on E, so a later mapping naming that socket as its
+    // internal port would need a second source for it: refuse it rather than
+    // let the kernel abort the whole transaction on the duplicate key.
+    if let Ok(alloc) = &result {
+        let socket = (alloc.proto, alloc.internal_ip, dnat_port(alloc));
+        let taken = allocator.snapshot_active().iter().any(|other| {
+            other.external_port != alloc.external_port
+                && (other.proto, other.internal_ip, dnat_port(other)) == socket
+        });
+        if taken {
+            allocator.release(alloc);
+            result = Err(NatPmpError::Backend(
+                "the internal socket already holds a mapping on another external port".into(),
+            ));
+        }
+    }
+
+    if let Ok(alloc) = &result {
+        script.push_str(&install_script(table, Some(public_ip), alloc));
+    }
+    if script.is_empty() {
+        return result;
+    }
+    let Err(stderr) = runner.run_script(&script).await else {
+        return result;
+    };
+
+    // The transaction rolled back whole. The evicted mappings have left the
+    // allocator regardless, so their elements must leave the kernel on their
+    // own, or a departed tenant's public port outlives its mapping.
+    for evicted in &outcome.evicted {
+        if runner.run_script(&absent(evicted)).await.is_err() {
+            for step in mapping_deletes(
+                table,
+                evicted.proto,
+                evicted.external_port,
+                evicted.internal_ip,
+                dnat_port(evicted),
+                public_ip,
+            ) {
+                if let Err(error) = runner.run_script(&step).await {
+                    tracing::warn!(
+                        error = %nft_reason(&error),
+                        "nft delete of an evicted mapping failed; an element may linger"
+                    );
+                }
+            }
+        }
+    }
+    let alloc = result?;
+    // A timed-out nft process may have applied the transaction before its
+    // result was lost: remove what it may have added before freeing the port.
+    if runner.run_script(&absent(&alloc)).await.is_ok() {
+        allocator.release(&alloc);
+    } else {
+        tracing::error!("uncertain nft add could not be cleaned up; port remains reserved");
+    }
+    Err(NatPmpError::Backend(nft_reason(&stderr)))
+}
+
+/// The first line of an `nft` failure: the reason. `nft` echoes the failing
+/// statement on the following lines, and a mapping statement names a tunnel
+/// address and the public port bound to it, which never go in a log.
+fn nft_reason(stderr: &str) -> String {
+    stderr.lines().next().unwrap_or_default().to_string()
 }
 
 /// Real `NftExecutor`: shell-out to `nft -f -` via `tokio::process`.
