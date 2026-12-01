@@ -31,6 +31,21 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      # cargo-audit reads RustSec alone; osv-scanner also carries the
+      # GitHub-only advisories with no RUSTSEC id (shared/ci/README.md, rule 5).
+      - name: Install osv-scanner
+        env:
+          OSV_SCANNER_VERSION: 2.3.2
+          OSV_SCANNER_SHA256: 03d800073a330d053047b26ff4484136d866aee4f486e12fb82aa452bd4002ca
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$bin/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "$OSV_SCANNER_SHA256  $bin/osv-scanner" | sha256sum -c -
+          chmod 755 "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
       - name: scan the lock and sync the advisory issues
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -38,6 +53,11 @@ jobs:
           set -euo pipefail
           # cargo audit exits 1 on a finding; the script reads the report.
           cargo audit --json --file Cargo.lock > "$RUNNER_TEMP/audit.json" || true
+          # osv-scanner exits 1 on a finding; more is a scan that failed.
+          rc=0
+          osv-scanner scan source --format json --lockfile Cargo.lock > "$RUNNER_TEMP/osv.json" || rc=$?
+          if [ "$rc" -gt 1 ]; then echo "::error::osv-scanner exited $rc"; exit "$rc"; fi
           python3 scripts/ci/advisory_watch.py --scope cargo-main \
             --accept-from deny.toml --accept-from .cargo/audit.toml \
-            --cargo-audit "Cargo.lock=$RUNNER_TEMP/audit.json"
+            --cargo-audit "Cargo.lock=$RUNNER_TEMP/audit.json" \
+            --osv "$RUNNER_TEMP/osv.json"

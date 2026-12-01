@@ -35,7 +35,7 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import AbstractSet, Dict, Iterable, List, Optional, Sequence
 
 LABEL = "advisory-watch"
 MARKER_RE = re.compile(r"<!-- advisory-watch scope=(\S+) key=(\S+) -->")
@@ -161,11 +161,14 @@ def _primary_id(ids: Sequence[str]) -> str:
     return sorted(ids)[0]
 
 
-def osv_findings(report: dict) -> List[Finding]:
-    """Findings of an `osv-scanner --format json` report.
+def osv_findings(report: dict, accepted: AbstractSet[str] = frozenset()) -> List[Finding]:
+    """Findings of an `osv-scanner --format json` report, minus what the repo accepted.
 
-    osv-scanner applies the repo's own config (and its `ignoreUntil` expiry)
-    before writing the report, so nothing is filtered here.
+    osv-scanner applies its own config (and its `ignoreUntil` expiry) before
+    writing the report. A Rust repo records its acceptances in deny.toml and
+    .cargo/audit.toml, which osv-scanner never reads, so an id accepted there
+    (any alias of the group) is dropped here too. osv-scanner is what sees the
+    GitHub-only advisories (no RUSTSEC id) that cargo-audit misses.
     """
     out: List[Finding] = []
     for result in report.get("results") or []:
@@ -177,7 +180,7 @@ def osv_findings(report: dict) -> List[Finding]:
             groups = pkg.get("groups") or [{"ids": [i]} for i in vulns]
             for group in groups:
                 ids = group.get("ids") or []
-                if not ids:
+                if not ids or set(ids) & accepted:
                     continue
                 key = _primary_id(ids)
                 vuln = next((vulns[i] for i in ids if i in vulns), {})
@@ -194,6 +197,27 @@ def osv_findings(report: dict) -> List[Finding]:
                     )
                 )
     return out
+
+
+def built_packages(tree_text: str) -> set:
+    """(name, version) pairs of a `cargo tree --prefix none --format '{p}'` listing.
+
+    A lock lists crates that are never compiled: sqlx's weak driver features put
+    `rsa` and `libsqlite3-sys` in the lock of a Postgres-only service. cargo-deny
+    reasons on the build graph and stays green; cargo-audit reads the lock and
+    would open an issue nobody can act on. Filtering on this listing gives the
+    watch the graph cargo-deny sees.
+    """
+    pairs = set()
+    for line in tree_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].startswith("v"):
+            pairs.add((parts[0], parts[1][1:]))
+    return pairs
+
+
+def only_built(findings: List[Finding], built: set) -> List[Finding]:
+    return [f for f in findings if f.ecosystem != "crates.io" or (f.package, f.version) in built]
 
 
 def merge(findings: Iterable[Finding]) -> Dict[str, Finding]:
@@ -351,6 +375,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="config whose advisory ids are accepted (deny.toml, .cargo/audit.toml)")
     ap.add_argument("--skip-kind", action="append", default=[], metavar="KIND",
                     help="a cargo-audit warning kind not to report (e.g. yanked on a release lock)")
+    ap.add_argument("--graph", action="append", default=[], metavar="TREE.txt",
+                    help="cargo tree listing of the crates actually built; crates.io findings "
+                         "outside every listing are dropped (repeatable, one per lock)")
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     ap.add_argument("--dry-run", action="store_true", help="print the actions, touch no issue")
     args = ap.parse_args(argv)
@@ -364,7 +391,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 findings += cargo_audit_findings(json.load(fh), lock, accepted, args.skip_kind)
         for path in args.osv:
             with open(path) as fh:
-                findings += osv_findings(json.load(fh))
+                findings += osv_findings(json.load(fh), accepted)
+        if args.graph:
+            built: set = set()
+            for path in args.graph:
+                with open(path) as fh:
+                    built |= built_packages(fh.read())
+            if not built:
+                raise ValueError("the build graph listing is empty")
+            findings = only_built(findings, built)
     except (OSError, ValueError) as e:
         print(f"::error::advisory-watch: cannot read a scan report: {e}", file=sys.stderr)
         return 2
