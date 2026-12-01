@@ -478,9 +478,11 @@ pub const MAX_MULTIHOP_SETUP_FRAME_BYTES: usize = 64 * 1024;
 /// Doctrine overlap window during which the previous epoch's `AeadCtxS` and
 /// `ReplayWindow` are retained client-side so in-flight reverse-direction
 /// frames can still decrypt. Set to the upper bound of the 2-5 s envelope.
-/// It runs from the rekey but never ends before the exit acknowledged the new
-/// epoch: until then the previous one carries the data. That wait is bounded
-/// by [`REKEY_ACK_DEADLINE`]. No rotation starts before it ends: the exit
+/// It runs from the exit's acknowledgement of the new epoch, not from the
+/// rekey: until then the previous one carries the data, the exit keeps
+/// sealing its replies under it, and the last of them are still in flight
+/// when the acknowledgement lands. That wait is bounded by
+/// [`REKEY_ACK_DEADLINE`]. No rotation starts before it ends: the exit
 /// answers a new epoch's bootstrap at once, possibly ahead of replies it had
 /// already sealed under the previous one, and a rotation then would discard
 /// the key that opens them.
@@ -498,7 +500,9 @@ const REKEY_BOOTSTRAP_RESEND_INTERVAL: Duration = Duration::from_millis(200);
 /// key for the life of the connection. 30 s is 150 resends at
 /// [`REKEY_BOOTSTRAP_RESEND_INTERVAL`]: no loss rate a tunnel survives eats
 /// that many in a row, and it stays far under the default rekey age, so the
-/// key lifetime the policy promises is exceeded by at most this much. A
+/// key lifetime the policy promises is exceeded by at most this much plus
+/// [`PENDING_OLD_EPOCH_TTL`], the overlap a rotation waits out before the
+/// next one may start. A
 /// binding exit answers every bootstrap of an epoch it accepted with a cover
 /// frame under that epoch, so an upload with no downlink is acknowledged too;
 /// an exit that predates binding sends no such answer, and a session there
@@ -2367,8 +2371,18 @@ impl MultiHopClient {
     /// Record what an opened reply proves: the exit holds the epoch the
     /// reply was sealed under.
     fn apply_reply_ack(&self, ack: ReplyAck) {
-        self.acked_epochs
-            .fetch_max(u64::from(ack.epoch) + 1, Ordering::AcqRel);
+        let proved = u64::from(ack.epoch) + 1;
+        // Under the overlap lock, which every prune holds while it decides:
+        // a prune sees either the epoch unacknowledged or the overlap
+        // restarted, never the acknowledgement without the restart.
+        let mut at = self.pending_old_epoch_at.lock();
+        if self.acked_epochs.fetch_max(proved, Ordering::AcqRel) < proved && at.is_some() {
+            // The exit switched its replies to this epoch around now, and the
+            // ones it sealed just before under the previous epoch are still in
+            // flight: the previous epoch's overlap starts here, however long
+            // the announcement took to get through.
+            *at = Some(Instant::now());
+        }
     }
 
     /// Whether a reply proved the exit holds `epoch`.
@@ -2844,19 +2858,27 @@ impl MultiHopClient {
     /// previous epoch then carries the data and is the only one able to
     /// announce the new key.
     pub fn prune_old_epoch(&self) {
-        self.prune_pending_epoch_once_acked();
+        self.prune_pending_epoch_once_acked(false);
     }
 
     /// Drop the previous epoch unless the exit has not acknowledged the
-    /// current one, decided under the session write lock so a concurrent
-    /// rekey cannot slip its fresh pending epoch in between.
-    fn prune_pending_epoch_once_acked(&self) {
+    /// current one or, when `only_if_expired`, its overlap has not run its
+    /// course. Decided under the session write lock, so a concurrent rekey
+    /// cannot slip its fresh pending epoch in between, and under the overlap
+    /// lock, which [`Self::apply_reply_ack`] holds while it records an
+    /// acknowledgement and restarts the overlap. Lock order: session, then
+    /// overlap, then replay.
+    fn prune_pending_epoch_once_acked(&self, only_if_expired: bool) {
         let prune = |current_epoch: u32| {
+            let mut at = self.pending_old_epoch_at.lock();
             if !self.epoch_is_acked(current_epoch) {
                 return false;
             }
+            if only_if_expired && at.is_none_or(|t| t.elapsed() < self.pending_old_epoch_ttl) {
+                return false;
+            }
             self.replay.lock().pending = None;
-            *self.pending_old_epoch_at.lock() = None;
+            *at = None;
             true
         };
         match &self.session {
@@ -3126,10 +3148,18 @@ impl MultiHopClient {
         if !should_prune {
             return;
         }
+        self.prune_expired_overlap();
+    }
+
+    /// The prune that follows the expiry precheck of
+    /// [`Self::prune_pending_overlap_if_expired`]. The precheck ran without
+    /// the locks, so the expiry is checked again under them: an
+    /// acknowledgement landing in between restarts the overlap.
+    fn prune_expired_overlap(&self) {
         // While a rekey is unacked the previous epoch is the one carrying
         // the data and the only one that can announce the new key: it stays
         // until the exit moves.
-        self.prune_pending_epoch_once_acked();
+        self.prune_pending_epoch_once_acked(true);
     }
 
     /// Close the connection for a redial once a rekey has waited
@@ -5189,6 +5219,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_previous_epoch_overlap_runs_from_the_acknowledgement() {
+        // The announcements of a rotation can be lost for longer than the
+        // overlap. The exit keeps sealing under the previous epoch until the
+        // new one reaches it, so the overlap must still be open for the
+        // replies it sent just before switching.
+        let mut pair =
+            crate::test_support::spawn_loopback_multihop(ExitId::from_bytes([0x6B; 16])).await;
+        Arc::get_mut(&mut pair.client)
+            .expect("sole owner before any clone")
+            .set_overlap_for_test(Duration::from_millis(500));
+        let new_epoch = pair.client.rekey().expect("rekey");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let late = pair
+            .exit_session
+            .seal_response(b"\x45late", 0, 10)
+            .expect("seal under epoch 0");
+        pair.rebuild_exit_session_for_current_epoch();
+        let ack = pair
+            .exit_session
+            .seal_response(b"\x45ack", new_epoch, 11)
+            .expect("seal the ack");
+        for frame in [&ack, &late] {
+            pair.exit_conn
+                .send_datagram(bytes::Bytes::from(encode_frame(frame).expect("encode")))
+                .expect("send");
+        }
+        let mut opened = Vec::new();
+        for _ in 0..2 {
+            opened.push(
+                tokio::time::timeout(Duration::from_secs(2), pair.client.recv())
+                    .await
+                    .expect("must not time out")
+                    .expect("both replies open"),
+            );
+        }
+        assert_eq!(opened, [b"\x45ack".to_vec(), b"\x45late".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_between_the_expiry_check_and_the_prune_keeps_the_overlap() {
+        // A sender read the overlap as expired, then the receive task opened
+        // the late acknowledgement, which starts the overlap again: the
+        // sender's prune must see that restart and leave the epoch alone.
+        let mut pair =
+            crate::test_support::spawn_loopback_multihop(ExitId::from_bytes([0x6C; 16])).await;
+        Arc::get_mut(&mut pair.client)
+            .expect("sole owner before any clone")
+            .set_overlap_for_test(Duration::from_millis(500));
+        let new_epoch = pair.client.rekey().expect("rekey");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        pair.client.apply_reply_ack(ReplyAck { epoch: new_epoch });
+        pair.client.prune_expired_overlap();
+        assert!(
+            pair.client.session.has_pending_old_epoch(),
+            "the overlap restarted at the acknowledgement"
+        );
+    }
+
+    #[tokio::test]
     async fn a_rotation_never_discards_the_epoch_a_late_reply_was_sealed_under() {
         // The exit switches its downlink to the new epoch on the bootstrap
         // and answers it at once, while replies it sealed just before under
@@ -5735,6 +5824,43 @@ mod tests {
                 );
                 note(frame);
             }
+        }
+
+        #[tokio::test]
+        async fn the_previous_epoch_overlap_runs_from_the_acknowledgement_pq() {
+            // `/v2` twin of the classical test of the same name.
+            let mut pair =
+                crate::test_support::spawn_loopback_multihop_pq(ExitId::from_bytes([0x7B; 16]))
+                    .await;
+            Arc::get_mut(&mut pair.client)
+                .expect("sole owner before any clone")
+                .set_overlap_for_test(Duration::from_millis(500));
+            let new_epoch = pair.client.rekey().expect("rekey");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let late = pair
+                .exit_session
+                .seal_response(b"\x45late", 0, 10)
+                .expect("seal under epoch 0");
+            pair.rebuild_exit_session_for_current_epoch();
+            let ack = pair
+                .exit_session
+                .seal_response(b"\x45ack", new_epoch, 11)
+                .expect("seal the ack");
+            for frame in [&ack, &late] {
+                pair.exit_conn
+                    .send_datagram(bytes::Bytes::from(encode_frame_v2(frame).expect("encode")))
+                    .expect("send");
+            }
+            let mut opened = Vec::new();
+            for _ in 0..2 {
+                opened.push(
+                    tokio::time::timeout(Duration::from_secs(2), pair.client.recv())
+                        .await
+                        .expect("must not time out")
+                        .expect("both replies open"),
+                );
+            }
+            assert_eq!(opened, [b"\x45ack".to_vec(), b"\x45late".to_vec()]);
         }
 
         #[tokio::test]

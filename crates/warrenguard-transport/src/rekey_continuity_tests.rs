@@ -351,7 +351,13 @@ async fn run_load(
                     Err(crate::multihop::MultiHopError::Recv(_)) => return,
                     Err(e) => {
                         let kind = match e {
-                            crate::multihop::MultiHopError::Replay { .. } => "replay",
+                            crate::multihop::MultiHopError::Replay { epoch, seq } => {
+                                println!(
+                                    "replay reject: frame epoch {epoch} seq {seq}, client epoch {}",
+                                    client.current_epoch()
+                                );
+                                "replay"
+                            }
                             crate::multihop::MultiHopError::Session(_) => "session",
                             crate::multihop::MultiHopError::Decode(_) => "decode",
                             _ => "other",
@@ -468,10 +474,12 @@ mod continuity {
     use super::*;
 
     const PPS: u32 = 2000;
-    const RUN: Duration = Duration::from_secs(3);
+    const RUN: Duration = Duration::from_secs(5);
     /// Short enough for many rotations in [`RUN`], long against a loopback
-    /// round trip.
-    const OVERLAP: Duration = Duration::from_millis(150);
+    /// round trip and a busy scheduler: replies the exit sealed under the
+    /// previous epoch must have landed before it goes, as the 5 s default
+    /// guarantees on a real path.
+    const OVERLAP: Duration = Duration::from_millis(400);
     /// A delivery gap above this is a stall, not scheduling noise.
     const STALL: Duration = Duration::from_millis(500);
 

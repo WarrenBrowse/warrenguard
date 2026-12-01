@@ -35,6 +35,9 @@ pub mod migration_watchdog;
 pub mod multi_hop_pump;
 pub mod multihop;
 pub mod path_health;
+// The rotation continuity load measurement against the real exit loop.
+#[cfg(test)]
+mod rekey_continuity_tests;
 // Single home of the "host moved to another network" detection (route/source
 // change watcher); consumers react through their own redial machinery.
 pub mod network_monitor;
@@ -57,8 +60,6 @@ pub mod supervisor;
 // decides when a UDP-blocked dial is retried over the carrier. The heavy dial
 // logic lives on the multihop client (needs its private config seam); this
 // module is the pure policy + cover-config helpers.
-#[cfg(test)]
-mod rekey_continuity_tests;
 mod tcp_fallback;
 #[cfg(test)]
 mod test_support;
