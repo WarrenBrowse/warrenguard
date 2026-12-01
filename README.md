@@ -88,6 +88,7 @@ teardown policy:
 | `warrenguard-killswitch-os` (OS firewall killswitch) | | yes |
 | `warrenguard-daita` (traffic-analysis defenses) | | yes (opt-in) |
 | `warrenguard-natpmp-client` (port forwarding) | | yes |
+| `warrenguard-natpmp-consent` (source-stable mappings for local sockets) | | yes (opt-in) |
 
 ## Layout
 
