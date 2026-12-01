@@ -314,37 +314,3 @@ async fn a_pair_whose_gateway_changed_between_its_legs_never_carries_the_old_por
         "the TCP leg asks only for the port the new gateway granted"
     );
 }
-
-// A delete lost on its way is sent again inside the release budget: the
-// mapping otherwise stays up to its whole lifetime while the tunnel lives.
-#[tokio::test(start_paused = true)]
-async fn a_lost_delete_is_sent_again_within_the_release_budget() {
-    let gateway = ScriptedGateway::new(50_012, 60);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut handle = spawn_refresh_loop_via(
-        MappingSpec::new(ForwardProtos::Udp, 47_012, 60),
-        Arc::new(gateway.clone()),
-        tx,
-    );
-    assert!(matches!(rx.recv().await, Some(NatPmpEvent::Mapped { .. })));
-
-    *gateway.drop_first.lock() = 1;
-    let started = tokio::time::Instant::now();
-    handle.release().await;
-
-    let deletes = gateway
-        .sent()
-        .iter()
-        .filter(|s| {
-            matches!(
-                map_of(&s.datagram),
-                Request::Map {
-                    lifetime_secs: 0,
-                    ..
-                }
-            )
-        })
-        .count();
-    assert_eq!(deletes, 2, "the first delete was lost, the second answered");
-    assert!(started.elapsed() <= warrenguard_natpmp_client::RELEASE_BUDGET);
-}

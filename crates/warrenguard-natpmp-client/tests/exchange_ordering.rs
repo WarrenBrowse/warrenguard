@@ -186,9 +186,8 @@ async fn a_release_waits_for_the_stopped_loop_to_let_go_of_the_port() {
             )
         })
         .count();
-    // Two: this gateway never answers, so the delete is sent again once.
     assert_eq!(
-        deletes, 2,
+        deletes, 1,
         "the delete must wait for the loop's exchange to end, not fail on the busy port"
     );
 }

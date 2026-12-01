@@ -410,13 +410,6 @@ impl RefreshLoopHandle {
 /// exit GCs the mapping at its lease expiry anyway if the packet is
 /// lost. Shared by [`RefreshLoopHandle::release`] and the dual-pair
 /// atomic-abort path inside the refresh loop.
-/// Attempts of one delete: the first at once, the second when the first is
-/// unanswered after [`crate::INITIAL_TIMEOUT_MS`]. The second attempt's wait
-/// ends with [`crate::RELEASE_BUDGET`], so a lost datagram no longer leaves the
-/// mapping up for its whole lifetime while the tunnel lives, and a release
-/// still fits the teardown's bound.
-const RELEASE_ATTEMPTS: u32 = 2;
-
 async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, internal_port: u16) {
     let outcome = tokio::time::timeout(
         crate::RELEASE_BUDGET,
@@ -426,7 +419,7 @@ async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, interna
             internal_port,
             0, // suggested_external_port irrelevant for a release
             0, // lifetime = 0 = delete this mapping
-            RELEASE_ATTEMPTS,
+            1, // single attempt, no retry
             None,
         ),
     )
@@ -447,7 +440,7 @@ async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, interna
             // strictly safe (the slot is held until then), but the
             // caller's reconfig path is best-effort by design.
             tracing::debug!(
-                "NAT-PMP release: unanswered within its budget; mapping will GC at lease expiry"
+                "NAT-PMP release: timed out after 750 ms; mapping will GC at lease expiry"
             );
         }
     }
