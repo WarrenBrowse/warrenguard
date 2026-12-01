@@ -405,7 +405,8 @@ impl RefreshLoopHandle {
 }
 
 /// Best-effort `lifetime = 0` Map (RFC 6886 §3.3.2) for one leg. Single
-/// attempt, ~750 ms bound: a stuck server is not worth holding the
+/// attempt that waits 250 ms for its answer, the whole release, opening
+/// included, bounded by [`crate::RELEASE_BUDGET`]: a stuck server is not worth holding the
 /// caller for the full RFC §3.1 exponential backoff (~7.75 s), and the
 /// exit GCs the mapping at its lease expiry anyway if the packet is
 /// lost. Shared by [`RefreshLoopHandle::release`] and the dual-pair
@@ -431,16 +432,21 @@ async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, interna
         Ok(Err(e)) => {
             // Anything other than Success is acceptable here: a
             // release for a mapping we don't own (mid-rotation race,
-            // server already GC'd it, …) still does its job. We log so
-            // an operator can correlate if needed.
-            tracing::debug!("NAT-PMP release: server reply {e}; ignoring");
+            // server already GC'd it, …) still does its job, and an
+            // attempt unanswered within its 250 ms window ends here too.
+            // We log so an operator can correlate if needed.
+            tracing::debug!(
+                "NAT-PMP release: {e}; the mapping ends with its lifetime if it stayed"
+            );
         }
         Err(_elapsed) => {
-            // The mapping will GC on its own at lease expiry. Not
-            // strictly safe (the slot is held until then), but the
-            // caller's reconfig path is best-effort by design.
+            // Opening the exchange took the rest of the budget (a
+            // transport that waits for the port). The mapping will GC on
+            // its own at lease expiry. Not strictly safe (the slot is held
+            // until then), but the caller's reconfig path is best-effort
+            // by design.
             tracing::debug!(
-                "NAT-PMP release: timed out after 750 ms; mapping will GC at lease expiry"
+                "NAT-PMP release: not sent within the release budget; mapping will GC at lease expiry"
             );
         }
     }
