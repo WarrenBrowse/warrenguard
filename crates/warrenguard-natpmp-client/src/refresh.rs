@@ -412,7 +412,7 @@ impl RefreshLoopHandle {
 /// atomic-abort path inside the refresh loop.
 async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, internal_port: u16) {
     let outcome = tokio::time::timeout(
-        Duration::from_millis(750),
+        crate::RELEASE_BUDGET,
         crate::request_map_via(
             transport,
             proto,

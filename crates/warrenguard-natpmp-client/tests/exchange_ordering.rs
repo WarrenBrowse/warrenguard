@@ -191,3 +191,22 @@ async fn a_release_waits_for_the_stopped_loop_to_let_go_of_the_port() {
         "the delete must wait for the loop's exchange to end, not fail on the busy port"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_external_address_answer_in_the_pipe_is_skipped_too() {
+    let tuple = SharedTuple::default();
+    tuple
+        .stale
+        .lock()
+        .push_back(serialize_response(&Response::ExternalAddress {
+            result_code: ResultCode::Success,
+            epoch_secs: 9,
+            external_ip: std::net::Ipv4Addr::new(203, 0, 113, 9),
+        }));
+
+    let mapping = request_map_via(&tuple, MapProto::Udp, 47_001, 0, 600, 1, None)
+        .await
+        .expect("the Map's own answer still arrives");
+
+    assert_eq!(mapping.external_port, 50_500);
+}

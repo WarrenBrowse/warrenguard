@@ -135,6 +135,11 @@ pub fn default_server_addr() -> SocketAddr {
 /// service.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 
+/// How long a release (a `lifetime = 0` Map, single attempt) may take,
+/// opening its exchange included, before it is abandoned to the exit's lease
+/// expiry.
+pub const RELEASE_BUDGET: Duration = Duration::from_millis(750);
+
 /// Initial timeout before retry, RFC §3.1 ("client should give up
 /// receiving the response after 250ms"). Doubled on each retry.
 pub const INITIAL_TIMEOUT_MS: u64 = 250;
@@ -330,7 +335,13 @@ pub async fn request_map_with_credential(
 
 /// [`request_map_with_credential`] over a caller-supplied transport: the
 /// request, its RFC 6886 section 3.1 retransmissions and the answer travel
-/// on one flow opened for `internal_port`. A transport that writes the
+/// on one flow opened for `internal_port`.
+///
+/// An answer that cannot be this request's is skipped, without spending an
+/// attempt: another protocol or port, an `ExternalAddress` answer, a
+/// successful delete answering a map, or a grant answering a delete. On the
+/// kernel path too, so a server that grants a map with lifetime 0 is now
+/// waited on until the attempts run out rather than taken at its word. A transport that writes the
 /// datagram into a tunnel from that port lets the server read the request's
 /// source port as the requester's proof that it holds the mapped socket.
 ///
@@ -475,7 +486,7 @@ fn answers(response: &Response, proto: MapProto, internal_port: u16, lifetime_se
                 && (answered_port == internal_port || (!success && answered_port == 0))
                 && (!success || (granted == 0) == (lifetime_secs == 0))
         }
-        Response::ExternalAddress { .. } => true,
+        Response::ExternalAddress { .. } => false,
     }
 }
 
@@ -652,10 +663,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_map_rejects_external_address_response() {
-        // If the server replies with an ExternalAddress when a Map was
-        // requested, the client must signal a clear error (not silently
-        // confuse the two).
+    async fn request_map_skips_an_external_address_response() {
+        // An ExternalAddress answer is never the answer to a Map: on a
+        // transport that reuses one tuple per port it can be another
+        // exchange's, so it is skipped and the Map keeps waiting.
         let stub = spawn_one_shot_stub(ServerResponse::ExternalAddress {
             result_code: ResultCode::Success,
             epoch_secs: 0,
@@ -663,10 +674,10 @@ mod tests {
         })
         .await;
 
-        let err = request_map(stub, MapProto::Udp, 22, 0, 60)
+        let err = request_map_with_retries(stub, MapProto::Udp, 22, 0, 60, 1)
             .await
-            .expect_err("opcode mismatch");
-        assert!(matches!(err, NatPmpClientError::UnexpectedOpcode));
+            .expect_err("no answer to the Map");
+        assert!(matches!(err, NatPmpClientError::Timeout));
     }
 
     #[tokio::test]
