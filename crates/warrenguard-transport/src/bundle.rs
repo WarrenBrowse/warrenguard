@@ -437,6 +437,16 @@ impl MultiHopBundle {
         self.clients.read()[0].exit_id()
     }
 
+    /// The relay the primary session entered the circuit through: with
+    /// [`Self::exit_id`], the circuit the bundle carries traffic on. A
+    /// deployer reads it off the published session to tell which circuit is
+    /// live, since a cold redial after a retarget moves the session without
+    /// any swap to report.
+    #[must_use]
+    pub fn relay_id(&self) -> Option<[u8; 16]> {
+        self.clients.read()[0].relay_id()
+    }
+
     /// Snapshot of the bonded sessions, primary first.
     #[must_use]
     pub fn clients(&self) -> Vec<Arc<MultiHopClient>> {

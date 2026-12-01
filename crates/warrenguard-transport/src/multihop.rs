@@ -796,6 +796,9 @@ pub struct MultiHopClient {
     /// MTU accordingly so the MSS clamp / PTB stop full-size uplink black-holing.
     /// Set once at construction; never mutated after the client is shared.
     over_carrier: bool,
+    /// The relay this session entered the circuit through, as the dial named
+    /// it. `None` for a session built over a connection dialled elsewhere.
+    relay_id: Option<[u8; 16]>,
     session: ClientSessionKind,
     seq_send: AtomicU64,
     frames_in_epoch: AtomicU64,
@@ -1114,6 +1117,7 @@ impl MultiHopClient {
             relay_auth_pubkey,
         )?;
         client.over_carrier = over_carrier;
+        client.relay_id = Some(relay.relay_id);
         Ok(client)
     }
 
@@ -1167,6 +1171,7 @@ impl MultiHopClient {
             relay_auth_pubkey,
         )?;
         client.over_carrier = over_carrier;
+        client.relay_id = Some(relay.relay_id);
         Ok(client)
     }
 
@@ -1617,6 +1622,7 @@ impl MultiHopClient {
             endpoint,
             conn,
             over_carrier: false,
+            relay_id: None,
             session: ClientSessionKind::V1(RwLock::new(session)),
             seq_send: AtomicU64::new(0),
             frames_in_epoch: AtomicU64::new(0),
@@ -1716,6 +1722,7 @@ impl MultiHopClient {
             endpoint,
             conn,
             over_carrier: false,
+            relay_id: None,
             session: ClientSessionKind::V2 {
                 session: RwLock::new(pq_session),
                 recipient: Box::new(recipient),
@@ -2041,6 +2048,15 @@ impl MultiHopClient {
         }
         self.endpoint.rebind(socket)?;
         Ok(())
+    }
+
+    /// The relay this session entered the circuit through: with
+    /// [`Self::exit_id`], the circuit it runs on. `None` for a session built
+    /// over a connection dialled outside this type
+    /// ([`Self::from_established_connection`]).
+    #[must_use]
+    pub fn relay_id(&self) -> Option<[u8; 16]> {
+        self.relay_id
     }
 
     /// `true` when this session is carried by the TLS-over-TCP fallback

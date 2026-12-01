@@ -5427,6 +5427,69 @@ mod run_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
 
+    /// A deployer tells which circuit carries traffic from the published
+    /// session. A migration whose overlap fails still retargets the
+    /// supervisor, so the next cold redial lands on the new circuit, and no
+    /// swap is reported for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_published_session_names_its_circuit_after_a_cold_redial_onto_a_retarget() {
+        let operational_key = SigningKey::from_bytes(&[0x51; 32]);
+        let serving = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x68; 16]));
+        let next = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x69; 16]));
+        let config = config_with_fake_exit(&serving, &operational_key);
+        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let handle = supervisor.handle();
+        let task = tokio::spawn(supervisor.run());
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("the cold dial publishes a session")
+            .expect("watch sender alive");
+        let first = rx.borrow().clone().expect("a session is published");
+        assert_eq!(
+            (first.relay_id(), first.exit_id()),
+            (Some(serving.relay.relay_id), serving.exit_id)
+        );
+
+        refuse_handshakes(&next);
+        // Another relay id than the serving one, so the entry is told apart
+        // and not only the exit.
+        let next_relay = [0x77; 16];
+        handle.migrate_to(circuit_to(&next, next_relay, &operational_key));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            rx.borrow()
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(live, &first)),
+            "the refused overlap keeps the session where it was"
+        );
+        next.refuse_handshake
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        first.force_close_for_reconnect();
+
+        let landed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let live = rx.borrow_and_update().clone();
+                if let Some(live) = live
+                    && !Arc::ptr_eq(&live, &first)
+                {
+                    return live;
+                }
+                rx.changed().await.expect("watch sender alive");
+            }
+        })
+        .await
+        .expect("the supervisor redials");
+        assert_eq!(
+            (landed.relay_id(), landed.exit_id()),
+            (Some(next_relay), next.exit_id),
+            "the redial ran on the retargeted circuit"
+        );
+
+        drop(rx);
+        drop(handle);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
     /// A session an overlap swaps in is judged by the one-way watch like a
     /// cold-dialled one: only what the exit can answer counts as uplink.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
