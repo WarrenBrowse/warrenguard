@@ -271,6 +271,36 @@ fn apply_bdp_buffer_values(cfg: &mut TransportConfig, enabled: bool, mult: u64, 
     cfg.datagram_send_buffer_bdp(Some(bdp));
 }
 
+/// How long DPLPMTUD waits after a black-hole verdict before it probes again.
+///
+/// The verdict resets the path MTU to [`TUNNEL_MIN_MTU`], and a few bursts of
+/// full-size packets lost to a congested queue while the small ones get
+/// through produce it on a healthy path. At that floor the inner budget is
+/// below 1200 bytes: a QUIC connection inside the tunnel (a direct iroh path,
+/// a browser's HTTP/3) cannot send at all, and a system VPN client's
+/// full-size inner packets are dropped. quinn's one-minute default kept a
+/// healthy path there for a minute, long enough for every inner flow to give
+/// up on it. A probe of a size the path does not carry costs one lost
+/// datagram, so retrying soon is cheap on a path whose MTU really dropped.
+pub const BLACK_HOLE_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// How long DPLPMTUD waits before searching again once a search ended,
+/// including a search ended early because its probe was lost while the path
+/// was dropping packets of every size (the fork's RFC 8899 rule). quinn's
+/// ten-minute default made such a search, run just after a black-hole
+/// verdict on a still congested link, leave the MTU at its floor for ten
+/// minutes. One probe a minute is negligible traffic.
+pub const MTU_SEARCH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The DPLPMTUD settings every Warren profile shares.
+#[must_use]
+fn warren_mtu_discovery() -> MtuDiscoveryConfig {
+    let mut cfg = MtuDiscoveryConfig::default();
+    cfg.black_hole_cooldown(BLACK_HOLE_COOLDOWN)
+        .interval(MTU_SEARCH_INTERVAL);
+    cfg
+}
+
 fn warren_transport_config_base_with_pad(enable_gso: bool, pad_to_mtu: bool) -> TransportConfig {
     let mut cfg = TransportConfig::default();
     apply_congestion_controller(&mut cfg);
@@ -280,7 +310,7 @@ fn warren_transport_config_base_with_pad(enable_gso: bool, pad_to_mtu: bool) -> 
     apply_bdp_buffer(&mut cfg, SERVER_DATAGRAM_BDP_FLOOR);
     cfg.initial_mtu(TUNNEL_INITIAL_MTU)
         .min_mtu(TUNNEL_MIN_MTU)
-        .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
+        .mtu_discovery_config(Some(warren_mtu_discovery()))
         .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECV_WINDOW))
         .receive_window(VarInt::from_u32(QUIC_RECV_WINDOW))
         .send_window(QUIC_SEND_WINDOW)

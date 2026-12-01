@@ -35,6 +35,9 @@ pub mod migration_watchdog;
 pub mod multi_hop_pump;
 pub mod multihop;
 pub mod path_health;
+// The outer datagram budget after a false black-hole verdict.
+#[cfg(test)]
+mod black_hole_tests;
 // The rotation continuity load measurement against the real exit loop.
 #[cfg(test)]
 mod rekey_continuity_tests;
