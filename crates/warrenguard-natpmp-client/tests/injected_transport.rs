@@ -32,6 +32,11 @@ struct ScriptedGateway {
     lifetime_secs: u32,
     /// Attempts swallowed before the gateway starts answering.
     drop_first: Arc<Mutex<u32>>,
+    /// The gateway's epoch; every grant hands out `external_port + epoch`.
+    epoch: Arc<Mutex<u64>>,
+    /// Moves the epoch once, right after the first grant, like an exit
+    /// change landing between the two legs of a pair.
+    bump_epoch_after_first_grant: Arc<Mutex<bool>>,
 }
 
 impl ScriptedGateway {
@@ -41,6 +46,8 @@ impl ScriptedGateway {
             external_port,
             lifetime_secs,
             drop_first: Arc::default(),
+            epoch: Arc::default(),
+            bump_epoch_after_first_grant: Arc::default(),
         }
     }
 
@@ -63,6 +70,10 @@ impl GatewayTransport for ScriptedGateway {
             pending: None,
         });
         Box::pin(async move { Ok(flow) })
+    }
+
+    fn epoch(&self) -> u64 {
+        *self.epoch.lock()
     }
 }
 
@@ -94,15 +105,24 @@ impl GatewayFlow for ScriptedFlow {
             } else {
                 self.gateway.lifetime_secs
             };
+            let epoch = *self.gateway.epoch.lock();
+            let offset = u16::try_from(epoch).expect("small epoch");
             self.pending = Some(serialize_response(&Response::Map {
                 proto,
                 result_code: ResultCode::Success,
                 epoch_secs: 100,
                 internal_port,
-                external_port: self.gateway.external_port,
+                external_port: self.gateway.external_port + offset,
                 lifetime_secs: granted,
                 rate_limit: None,
             }));
+            if granted != 0 {
+                let mut bump = self.gateway.bump_epoch_after_first_grant.lock();
+                if *bump {
+                    *bump = false;
+                    *self.gateway.epoch.lock() += 1;
+                }
+            }
             Ok(())
         })
     }
@@ -249,4 +269,82 @@ async fn dropping_the_handle_stops_the_loop() {
         1,
         "no renewal may leave once the handle is gone, even with the receiver still alive"
     );
+}
+
+// A Both pair whose gateway changes between its legs starts the cycle over:
+// the second leg would otherwise suggest the port the first got from the
+// previous gateway, and the new one would hand it out again.
+#[tokio::test(start_paused = true)]
+async fn a_pair_whose_gateway_changed_between_its_legs_never_carries_the_old_port() {
+    let gateway = ScriptedGateway::new(50_010, 60);
+    *gateway.bump_epoch_after_first_grant.lock() = true;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _handle = spawn_refresh_loop_via(
+        MappingSpec::new(ForwardProtos::Both, 47_010, 60),
+        Arc::new(gateway.clone()),
+        tx,
+    );
+    let mapped = rx.recv().await;
+    assert!(
+        matches!(
+            mapped,
+            Some(NatPmpEvent::Mapped {
+                external_port: 50_011,
+                ..
+            })
+        ),
+        "mapped on the new gateway: {mapped:?}"
+    );
+
+    let tcp_suggestions: Vec<u16> = gateway
+        .sent()
+        .iter()
+        .filter_map(|s| match map_of(&s.datagram) {
+            Request::Map {
+                proto: MapProto::Tcp,
+                suggested_external_port,
+                ..
+            } => Some(suggested_external_port),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tcp_suggestions,
+        vec![50_011],
+        "the TCP leg asks only for the port the new gateway granted"
+    );
+}
+
+// A delete lost on its way is sent again inside the release budget: the
+// mapping otherwise stays up to its whole lifetime while the tunnel lives.
+#[tokio::test(start_paused = true)]
+async fn a_lost_delete_is_sent_again_within_the_release_budget() {
+    let gateway = ScriptedGateway::new(50_012, 60);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handle = spawn_refresh_loop_via(
+        MappingSpec::new(ForwardProtos::Udp, 47_012, 60),
+        Arc::new(gateway.clone()),
+        tx,
+    );
+    assert!(matches!(rx.recv().await, Some(NatPmpEvent::Mapped { .. })));
+
+    *gateway.drop_first.lock() = 1;
+    let started = tokio::time::Instant::now();
+    handle.release().await;
+
+    let deletes = gateway
+        .sent()
+        .iter()
+        .filter(|s| {
+            matches!(
+                map_of(&s.datagram),
+                Request::Map {
+                    lifetime_secs: 0,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(deletes, 2, "the first delete was lost, the second answered");
+    assert!(started.elapsed() <= warrenguard_natpmp_client::RELEASE_BUDGET);
 }

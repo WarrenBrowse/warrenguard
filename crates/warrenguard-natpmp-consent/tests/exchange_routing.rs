@@ -290,3 +290,17 @@ async fn a_new_exchange_waits_for_the_previous_one_on_its_port_to_end() {
     );
     ender.await.expect("ender");
 }
+
+// The transport's epoch tells a refresh loop that its requests now reach
+// another exit, so a pair started on the old one starts over.
+#[tokio::test]
+async fn the_transport_epoch_moves_on_an_exit_change_and_nowhere_else() {
+    let (path, _observations) = ConsentPath::new();
+    path.session_up(session());
+    let transport = path.transport();
+    let before = transport.epoch();
+    let _flow = transport.open(47_001).await.expect("open");
+    assert_eq!(transport.epoch(), before, "an exchange does not move it");
+    path.exit_changed();
+    assert_ne!(transport.epoch(), before, "an exit change does");
+}

@@ -29,6 +29,15 @@ pub trait GatewayTransport: Send + Sync + 'static {
     /// The flow cannot be opened (no socket, no tunnel, too many exchanges
     /// in flight). The caller treats it as a transient failure.
     fn open(&self, internal_port: u16) -> BoxFuture<'_, io::Result<Box<dyn GatewayFlow>>>;
+
+    /// Moves whenever the requests may start reaching another gateway (the
+    /// tunnel changed exits). The two legs of a TCP+UDP pair are one cycle:
+    /// one that sees this move between its legs starts over, or its second
+    /// leg would suggest a port the first got from the previous gateway. The
+    /// kernel path never moves.
+    fn epoch(&self) -> u64 {
+        0
+    }
 }
 
 /// One request's channel to the gateway.

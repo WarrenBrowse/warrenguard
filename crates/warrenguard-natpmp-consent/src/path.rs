@@ -592,6 +592,12 @@ impl GatewayTransport for InTunnelTransport {
     fn open(&self, internal_port: u16) -> BoxFuture<'_, io::Result<Box<dyn GatewayFlow>>> {
         Box::pin(self.open_flow(internal_port))
     }
+
+    /// The exchanges' generation: it moves on a new session, an exit change
+    /// and the session's end.
+    fn epoch(&self) -> u64 {
+        self.shared.exchanges.lock().generation
+    }
 }
 
 impl InTunnelTransport {
