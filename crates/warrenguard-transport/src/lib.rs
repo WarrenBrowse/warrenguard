@@ -57,6 +57,8 @@ pub mod supervisor;
 // decides when a UDP-blocked dial is retried over the carrier. The heavy dial
 // logic lives on the multihop client (needs its private config seam); this
 // module is the pure policy + cover-config helpers.
+#[cfg(test)]
+mod rekey_continuity_tests;
 mod tcp_fallback;
 #[cfg(test)]
 mod test_support;

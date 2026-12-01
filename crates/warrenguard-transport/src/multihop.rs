@@ -437,7 +437,9 @@ fn carrier_cover_endpoint(relay_endpoint: SocketAddr) -> SocketAddr {
 }
 
 /// Rekey trigger thresholds. The session rotates the HPKE context as
-/// soon as either limit is hit.
+/// soon as either limit is hit and the previous rotation is over: rotations
+/// are therefore at least [`PENDING_OLD_EPOCH_TTL`] apart, whatever the
+/// thresholds.
 ///
 /// The design mandates a context rotation within 8 h of session
 /// lifetime to keep the AEAD key well below the NIST SP 800-38D 2^32
@@ -478,7 +480,10 @@ pub const MAX_MULTIHOP_SETUP_FRAME_BYTES: usize = 64 * 1024;
 /// frames can still decrypt. Set to the upper bound of the 2-5 s envelope.
 /// It runs from the rekey but never ends before the exit acknowledged the new
 /// epoch: until then the previous one carries the data. That wait is bounded
-/// by [`REKEY_ACK_DEADLINE`].
+/// by [`REKEY_ACK_DEADLINE`]. No rotation starts before it ends: the exit
+/// answers a new epoch's bootstrap at once, possibly ahead of replies it had
+/// already sealed under the previous one, and a rotation then would discard
+/// the key that opens them.
 const PENDING_OLD_EPOCH_TTL: Duration = Duration::from_secs(5);
 
 /// Minimum spacing between resent epoch bootstraps (the rekey announcement
@@ -594,13 +599,14 @@ where
     Ok((plaintext, is_pending))
 }
 
-/// What [`MultiHopClient::rekey_unless_unacked`] did.
+/// What [`MultiHopClient::rekey_unless_rotating`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RekeyDecision {
     /// Installed this new epoch.
     Rekeyed(u32),
-    /// Kept this epoch: the exit has not acknowledged it yet.
-    Unacked(u32),
+    /// Kept this epoch: the previous rotation is not over (the exit has not
+    /// acknowledged it, or the previous epoch is still inside its overlap).
+    Rotating(u32),
     /// The policy no longer asked for a rekey.
     NotDue,
 }
@@ -831,6 +837,10 @@ pub struct MultiHopClient {
     /// [`REKEY_BOOTSTRAP_RESEND_INTERVAL`] instead of resending on every
     /// `send_packet` call while unacked.
     rekey_bootstrap_last_sent: Mutex<Option<Instant>>,
+    /// Test seam: the next this-many epoch bootstraps are built and counted
+    /// but never handed to quinn, as if the path lost them.
+    #[cfg(test)]
+    lose_rekey_bootstraps: std::sync::atomic::AtomicU32,
 }
 
 /// Atomic counters that aggregate per-session activity. Mutation paths
@@ -1618,6 +1628,8 @@ impl MultiHopClient {
             assignment: Mutex::new(None),
             acked_epochs: AtomicU64::new(1),
             rekey_bootstrap_last_sent: Mutex::new(None),
+            #[cfg(test)]
+            lose_rekey_bootstraps: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -1718,6 +1730,8 @@ impl MultiHopClient {
             assignment: Mutex::new(None),
             acked_epochs: AtomicU64::new(0),
             rekey_bootstrap_last_sent: Mutex::new(None),
+            #[cfg(test)]
+            lose_rekey_bootstraps: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -2171,7 +2185,7 @@ impl MultiHopClient {
         // first; the decision is retaken under the session write lock.
         let frames_so_far = self.frames_in_epoch.load(Ordering::Acquire);
         if self.should_rekey(frames_so_far) {
-            self.rekey_unless_unacked(|client| {
+            self.rekey_unless_rotating(|client| {
                 client.rekey_policy_due(client.frames_in_epoch.load(Ordering::Acquire))
             })?;
         }
@@ -2787,6 +2801,26 @@ impl MultiHopClient {
         warrenguard_transport_core::carrier_capped_inner_mtu(inner, self.over_carrier)
     }
 
+    /// Test seam: shorten the previous epoch's overlap so a test can rotate
+    /// many times in a few seconds.
+    #[cfg(test)]
+    pub(crate) fn set_overlap_for_test(&mut self, ttl: Duration) {
+        self.pending_old_epoch_ttl = ttl;
+    }
+
+    /// Test seam: why the connection closed, if it did.
+    #[cfg(test)]
+    pub(crate) fn close_reason_for_test(&self) -> Option<quinn::ConnectionError> {
+        self.conn.close_reason()
+    }
+
+    /// Test seam: lose the next `n` epoch bootstraps (announcement and
+    /// bootstrap frame together) on the way out.
+    #[cfg(test)]
+    pub(crate) fn lose_next_rekey_bootstraps(&self, n: u32) {
+        self.lose_rekey_bootstraps.store(n, Ordering::Release);
+    }
+
     /// The current HPKE epoch (starts at `0`, `+1` per [`Self::rekey`]).
     #[must_use]
     pub fn current_epoch(&self) -> u32 {
@@ -2850,29 +2884,33 @@ impl MultiHopClient {
     /// the new one, and restarting the counter would reuse its (key, nonce)
     /// pairs.
     ///
-    /// Returns the new epoch number on success. While the previous rekey is
-    /// unacknowledged this changes nothing and returns the current epoch:
-    /// another rekey would replace the only epoch the exit holds with one it
-    /// was never told about.
+    /// Returns the new epoch number on success. While the previous rotation
+    /// is not over this changes nothing and returns the current epoch: until
+    /// the exit acknowledges it, another rekey would replace the only epoch
+    /// the exit holds with one it was never told about, and until the
+    /// previous epoch leaves its overlap ([`Self::prune_old_epoch`] or
+    /// [`PENDING_OLD_EPOCH_TTL`]), replies the exit sealed under it can still
+    /// be in flight behind its acknowledgement, and a rekey would discard the
+    /// key that opens them.
     ///
     /// # Errors
     ///
     /// - [`MultiHopError::Session`] if the underlying HPKE rekey fails
     ///   (KEM ECDH error or epoch overflow at `u32::MAX`).
     pub fn rekey(&self) -> Result<u32, MultiHopError> {
-        match self.rekey_unless_unacked(|_| true)? {
-            RekeyDecision::Rekeyed(epoch) | RekeyDecision::Unacked(epoch) => Ok(epoch),
+        match self.rekey_unless_rotating(|_| true)? {
+            RekeyDecision::Rekeyed(epoch) | RekeyDecision::Rotating(epoch) => Ok(epoch),
             RekeyDecision::NotDue => Ok(self.current_epoch()),
         }
     }
 
-    /// Rekey when `due` holds and the previous rekey was acknowledged, both
-    /// decided under the session write lock, and install every piece of the
-    /// new epoch's state before that lock is released. Two senders crossing
-    /// the policy threshold together would otherwise both rekey, moving the
-    /// client to an epoch the exit never heard of. `due` runs under the lock:
-    /// it must not touch the session.
-    fn rekey_unless_unacked(
+    /// Rekey when `due` holds and the previous rotation is over (no previous
+    /// epoch retained), both decided under the session write lock, and
+    /// install every piece of the new epoch's state before that lock is
+    /// released. Two senders crossing the policy threshold together would
+    /// otherwise both rekey, moving the client to an epoch the exit never
+    /// heard of. `due` runs under the lock: it must not touch the session.
+    fn rekey_unless_rotating(
         &self,
         due: impl FnOnce(&Self) -> bool,
     ) -> Result<RekeyDecision, MultiHopError> {
@@ -2880,8 +2918,8 @@ impl MultiHopClient {
             ClientSessionKind::V1(session) => {
                 let mut sess = session.write();
                 let epoch = sess.epoch();
-                if sess.has_pending_old_epoch() && !self.epoch_is_acked(epoch) {
-                    return Ok(RekeyDecision::Unacked(epoch));
+                if sess.has_pending_old_epoch() {
+                    return Ok(RekeyDecision::Rotating(epoch));
                 }
                 if !due(self) {
                     return Ok(RekeyDecision::NotDue);
@@ -2898,8 +2936,8 @@ impl MultiHopClient {
             ClientSessionKind::V2 { session, recipient } => {
                 let mut sess = session.write();
                 let epoch = sess.epoch();
-                if sess.has_pending_old_epoch() && !self.epoch_is_acked(epoch) {
-                    return Ok(RekeyDecision::Unacked(epoch));
+                if sess.has_pending_old_epoch() {
+                    return Ok(RekeyDecision::Rotating(epoch));
                 }
                 if !due(self) {
                     return Ok(RekeyDecision::NotDue);
@@ -3019,6 +3057,15 @@ impl MultiHopClient {
                 )
             }
         };
+        #[cfg(test)]
+        if self
+            .lose_rekey_bootstraps
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            *self.rekey_bootstrap_last_sent.lock() = Some(Instant::now());
+            return Ok(());
+        }
         // The announcement first: an exit that binds the connection drops the
         // bootstrap frame of a key it was not told about.
         if let Some(announce) = announce {
@@ -3113,13 +3160,18 @@ impl MultiHopClient {
         pending && !self.epoch_is_acked(epoch)
     }
 
+    /// Whether the policy asks for a rekey and the previous rotation is over.
+    /// The previous epoch is retained until the exit acknowledged the new one
+    /// AND its overlap closed: rotating while it is retained would discard
+    /// the key of replies still in flight.
     fn should_rekey(&self, frames_sent: u64) -> bool {
-        !self.rekey_unacked() && self.rekey_policy_due(frames_sent)
+        let (_, rotating) = self.session.epoch_and_pending();
+        !rotating && self.rekey_policy_due(frames_sent)
     }
 
-    /// The [`RekeyPolicy`] alone, without the acknowledgement gate. Touches
-    /// no session lock, so [`Self::rekey_unless_unacked`] can run it under
-    /// the write lock.
+    /// The [`RekeyPolicy`] alone, without the rotation gate. Touches no
+    /// session lock, so [`Self::rekey_unless_rotating`] can run it under the
+    /// write lock.
     fn rekey_policy_due(&self, frames_sent: u64) -> bool {
         if frames_sent >= self.rekey_policy.max_frames {
             return true;
@@ -5125,7 +5177,66 @@ mod tests {
             .await
             .expect("must not time out")
             .expect("the ack opens");
-        assert!(pair.client.should_rekey(u64::MAX), "acked again");
+        assert!(
+            !pair.client.should_rekey(u64::MAX),
+            "acked, but the previous epoch is still inside its overlap"
+        );
+        pair.client.prune_old_epoch();
+        assert!(
+            pair.client.should_rekey(u64::MAX),
+            "the rotation is over once the previous epoch is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotation_never_discards_the_epoch_a_late_reply_was_sealed_under() {
+        // The exit switches its downlink to the new epoch on the bootstrap
+        // and answers it at once, while replies it sealed just before under
+        // the previous epoch can still be in flight behind that answer. A
+        // policy already due again on the next send must not rotate the
+        // previous epoch away under them.
+        let mut pair =
+            crate::test_support::spawn_loopback_multihop(ExitId::from_bytes([0x6A; 16])).await;
+        Arc::get_mut(&mut pair.client)
+            .expect("sole owner before any clone")
+            .set_rekey_policy(RekeyPolicy {
+                max_frames: 1,
+                max_age: Duration::from_secs(3600),
+            });
+        let late = pair
+            .exit_session
+            .seal_response(b"\x45late", 0, 10)
+            .expect("seal under epoch 0");
+        let new_epoch = pair.client.rekey().expect("rekey");
+        pair.rebuild_exit_session_for_current_epoch();
+        let ack = pair
+            .exit_session
+            .seal_response(b"\x45ack", new_epoch, 11)
+            .expect("seal the ack");
+        pair.exit_conn
+            .send_datagram(bytes::Bytes::from(encode_frame(&ack).expect("encode")))
+            .expect("send the ack");
+        tokio::time::timeout(Duration::from_secs(2), pair.client.recv())
+            .await
+            .expect("must not time out")
+            .expect("the ack opens");
+
+        for _ in 0..3 {
+            pair.client.send_packet(b"\x45more").expect("send");
+        }
+        pair.exit_conn
+            .send_datagram(bytes::Bytes::from(encode_frame(&late).expect("encode")))
+            .expect("send the late reply");
+        let opened = tokio::time::timeout(Duration::from_secs(2), pair.client.recv())
+            .await
+            .expect("must not time out")
+            .expect("a reply of the previous epoch still opens inside its overlap");
+        assert_eq!(opened, b"\x45late");
+        assert_eq!(
+            pair.client.current_epoch(),
+            new_epoch,
+            "no rotation while the previous epoch is still retained"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5624,6 +5735,50 @@ mod tests {
                 );
                 note(frame);
             }
+        }
+
+        #[tokio::test]
+        async fn a_rotation_never_discards_the_epoch_a_late_reply_was_sealed_under_pq() {
+            // `/v2` twin of the classical test of the same name.
+            let mut pair =
+                crate::test_support::spawn_loopback_multihop_pq(ExitId::from_bytes([0x7A; 16]))
+                    .await;
+            Arc::get_mut(&mut pair.client)
+                .expect("sole owner before any clone")
+                .set_rekey_policy(RekeyPolicy {
+                    max_frames: 1,
+                    max_age: Duration::from_secs(3600),
+                });
+            let late = pair
+                .exit_session
+                .seal_response(b"\x45late", 0, 10)
+                .expect("seal under epoch 0");
+            let new_epoch = pair.client.rekey().expect("rekey");
+            pair.rebuild_exit_session_for_current_epoch();
+            let ack = pair
+                .exit_session
+                .seal_response(b"\x45ack", new_epoch, 11)
+                .expect("seal the ack");
+            pair.exit_conn
+                .send_datagram(bytes::Bytes::from(encode_frame_v2(&ack).expect("encode")))
+                .expect("send the ack");
+            tokio::time::timeout(Duration::from_secs(2), pair.client.recv())
+                .await
+                .expect("must not time out")
+                .expect("the ack opens");
+
+            for _ in 0..3 {
+                pair.client.send_packet(b"\x45more").expect("send");
+            }
+            pair.exit_conn
+                .send_datagram(bytes::Bytes::from(encode_frame_v2(&late).expect("encode")))
+                .expect("send the late reply");
+            let opened = tokio::time::timeout(Duration::from_secs(2), pair.client.recv())
+                .await
+                .expect("must not time out")
+                .expect("a reply of the previous epoch still opens inside its overlap");
+            assert_eq!(opened, b"\x45late");
+            assert_eq!(pair.client.current_epoch(), new_epoch);
         }
 
         #[tokio::test]
