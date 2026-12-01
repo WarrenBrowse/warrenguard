@@ -341,9 +341,11 @@ pub async fn request_map_with_credential(
 /// attempt: another protocol or port, an `ExternalAddress` answer, a
 /// successful delete answering a map, or a grant answering a delete. On the
 /// kernel path too, so a server that grants a map with lifetime 0 is now
-/// waited on until the attempts run out rather than taken at its word. A transport that writes the
-/// datagram into a tunnel from that port lets the server read the request's
-/// source port as the requester's proof that it holds the mapped socket.
+/// waited on until the attempts run out rather than taken at its word.
+///
+/// A transport that writes the datagram into a tunnel from that port lets
+/// the server read the request's source port as the requester's proof that
+/// it holds the mapped socket.
 ///
 /// # Errors
 ///

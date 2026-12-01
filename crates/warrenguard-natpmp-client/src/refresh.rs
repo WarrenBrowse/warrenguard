@@ -298,10 +298,10 @@ impl NatPmpFailureReason {
     }
 }
 
-/// Handle returned by [`spawn_refresh_loop`]. Drop it without calling
-/// `cancel` is OK: the loop keeps running until the event receiver is
-/// dropped (the channel close detection terminates the loop on the next
-/// send). For deterministic shutdown, call `cancel` then `join`.
+/// Handle returned by [`spawn_refresh_loop`]. Dropping it stops the loop
+/// at its next checkpoint, as [`Self::cancel`] does: the cancel channel
+/// closes with the handle. Nothing is released at the exit; for that, call
+/// [`Self::release`]. For a deterministic shutdown, call [`Self::stop`].
 ///
 /// The struct also remembers the request shape so [`release`] can
 /// issue a final `lifetime = 0` Map (RFC 6886 §3.3.2) without

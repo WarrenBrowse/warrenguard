@@ -229,3 +229,24 @@ async fn the_refresh_loop_maps_renews_and_releases_through_the_transport() {
         "map, renewal, then the RFC 6886 delete (lifetime 0), all on the injected path"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_handle_stops_the_loop() {
+    let gateway = ScriptedGateway::new(50_004, 60);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = spawn_refresh_loop_via(
+        MappingSpec::new(ForwardProtos::Udp, 47_004, 60),
+        Arc::new(gateway.clone()),
+        tx,
+    );
+    assert!(matches!(rx.recv().await, Some(NatPmpEvent::Mapped { .. })));
+
+    drop(handle);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+
+    assert_eq!(
+        gateway.sent().len(),
+        1,
+        "no renewal may leave once the handle is gone, even with the receiver still alive"
+    );
+}
