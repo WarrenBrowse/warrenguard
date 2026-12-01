@@ -269,9 +269,10 @@ fn leg(p: &Pair) -> Arc<crate::multihop::MultiHopClient> {
 async fn a_bond_moves_a_full_size_packet_off_a_leg_whose_mtu_fell_since_its_last_routing_plan() {
     // A flow pinned to a leg that a black-hole verdict just shrank keeps
     // being sent there while the bond's cached plan says the leg can carry
-    // it. The plan is refreshed every 256 uplink packets, which a stalled
-    // flow, sending one retransmission per timeout, never reaches: measured
-    // on a real exit, an inner TCP upload sat at zero for 110 s.
+    // it. The plan is refreshed every 256 uplink packets counted across the
+    // whole bond, which a bond whose only traffic is that stalled flow (one
+    // retransmission per timeout) does not reach for minutes: measured on a
+    // real exit, an inner TCP upload sat at zero for 110 s.
     let healthy = pair().await;
     let shrinking = pair().await;
     for p in [&healthy, &shrinking] {
@@ -316,4 +317,86 @@ async fn a_bond_moves_a_full_size_packet_off_a_leg_whose_mtu_fell_since_its_last
     bond.send(&inner_udp(flow, 1280))
         .await
         .expect("the healthy leg carries what the shrunk one no longer can");
+}
+
+/// Squeeze `p` until its connection declares a black hole.
+async fn squeeze_to_verdict(p: &Pair) {
+    let sender = spawn_bulk_sender(p.client.clone());
+    for _ in 0..10 {
+        p.outage.blackout.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p.outage.blackout.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if p.client.stats().path.black_holes_detected > 0 {
+            break;
+        }
+    }
+    sender.abort();
+    assert!(
+        p.client.stats().path.black_holes_detected > 0,
+        "the squeezes never read as a black hole"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_leg_bond_publishes_its_live_budget_after_a_black_hole() {
+    // Every supervised session is a bond, most of them of one leg: the
+    // budget its pump clamps and reflects against must follow the leg down,
+    // or the reflection names an MTU the inner stack ignores.
+    let only = pair().await;
+    let up = wait_for(Duration::from_secs(20), || {
+        only.client.stats().path.current_mtu >= SEARCH_CEILING
+    })
+    .await;
+    assert!(up.is_some(), "the MTU was never probed up to the ceiling");
+    let only_leg = leg(&only);
+    let bond = crate::bundle::MultiHopBundle::new(vec![Arc::clone(&only_leg)]);
+    bond.send(&inner_udp(1000, 1280))
+        .await
+        .expect("a healthy leg carries it");
+    squeeze_to_verdict(&only).await;
+    assert!(only_leg.max_inner_payload() < 1280);
+
+    let sent = bond.send(&inner_udp(1000, 1280)).await;
+    assert!(
+        matches!(
+            sent,
+            Err(crate::multihop::MultiHopError::Send(
+                quinn::SendDatagramError::TooLarge
+            ))
+        ),
+        "no leg carries it: {sent:?}"
+    );
+    assert_eq!(
+        bond.max_inner_payload(),
+        only_leg.max_inner_payload(),
+        "the published budget is the leg's live one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_packet_the_plan_already_knew_no_leg_carries_costs_no_replan() {
+    let only = pair().await;
+    let bond = crate::bundle::MultiHopBundle::new(vec![leg(&only)]);
+    bond.send(&inner_udp(1000, 100))
+        .await
+        .expect("a small packet goes");
+    // Wider than any datagram the path carries, at any MTU it may reach.
+    for _ in 0..10 {
+        let sent = bond.send(&inner_udp(1000, 1500)).await;
+        assert!(
+            matches!(
+                sent,
+                Err(crate::multihop::MultiHopError::Send(
+                    quinn::SendDatagramError::TooLarge
+                ))
+            ),
+            "{sent:?}"
+        );
+    }
+    assert_eq!(
+        bond.replans_for_test(),
+        0,
+        "a packet wider than every planned leg is not worth a lock on every leg"
+    );
 }

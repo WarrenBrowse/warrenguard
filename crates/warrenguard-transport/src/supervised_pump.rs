@@ -432,12 +432,22 @@ fn clamp_downlink_to_budget(client: &MultiHopBundle, pkt: &mut [u8]) {
 /// local stack's PMTUD converges per-destination instead of black-holing
 /// non-TCP flows (inner QUIC, UDP) that the MSS clamp cannot cover.
 async fn reflect_frag_needed<T: PacketDevice>(tun: &T, client: &MultiHopBundle, dropped: &[u8]) {
-    let eff = u16::try_from(client.max_inner_payload()).unwrap_or(u16::MAX);
-    if let Some(ptb) = uplink_frag_needed(dropped, eff)
+    if let Some(ptb) = frag_needed_reduction(dropped, client.max_inner_payload())
         && let Err(e) = tun.send(&ptb).await
     {
         tracing::trace!(error = %e, "frag-needed reflection tun write failed");
     }
+}
+
+/// The fragmentation-needed answer to `dropped` when `budget` is a reduction
+/// below its length, else nothing. A message naming an MTU at or above the
+/// packet it answers is ignored by the inner stack, and the budget can read
+/// that high after a race between the bond's re-plan and the drop.
+fn frag_needed_reduction(dropped: &[u8], budget: usize) -> Option<Vec<u8>> {
+    if budget >= dropped.len() {
+        return None;
+    }
+    uplink_frag_needed(dropped, u16::try_from(budget).unwrap_or(u16::MAX))
 }
 
 /// Answers a packet whose source the exit refuses (a socket connected before
@@ -1041,6 +1051,32 @@ mod tests {
     use warrenguard_multihop::ExitId;
 
     use super::*;
+
+    /// A 1280-byte IPv4/UDP packet with DF set.
+    fn full_size_udp() -> Vec<u8> {
+        let mut pkt = vec![0u8; 1280];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1280u16.to_be_bytes());
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[10, 66, 0, 2]);
+        pkt[16..20].copy_from_slice(&[198, 51, 100, 7]);
+        pkt
+    }
+
+    #[test]
+    fn a_fragmentation_needed_is_reflected_only_when_it_is_a_reduction() {
+        let pkt = full_size_udp();
+        // The builder itself writes any MTU it is given, a budget at or above
+        // the packet included: what the pump wrote after a re-plan race.
+        assert!(uplink_frag_needed(&pkt, 1400).is_some());
+        assert!(frag_needed_reduction(&pkt, 1400).is_none());
+        assert!(frag_needed_reduction(&pkt, 1280).is_none());
+        let ptb = frag_needed_reduction(&pkt, 1076).expect("a reduction is reflected");
+        assert_eq!((ptb[20], ptb[21]), (3, 4), "ICMP fragmentation needed");
+        assert_eq!(u16::from_be_bytes([ptb[26], ptb[27]]), 1076);
+    }
 
     #[test]
     fn ip_assign_v4_only_reads_back_without_v6() {

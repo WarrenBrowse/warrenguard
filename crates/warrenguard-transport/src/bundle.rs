@@ -221,6 +221,9 @@ pub struct MultiHopBundle {
     routing: RwLock<RoutingPlan>,
     /// Uplink packets since the last [`Self::refresh_routing_plan`].
     routing_tick: AtomicU64,
+    /// Test seam: plans resampled after a too-large send.
+    #[cfg(test)]
+    replans: AtomicU64,
     /// Legs the path-health prober last heard nothing back from, which the
     /// routing plan keeps user traffic off. Indexed like `clients`, which
     /// only ever grows, so an index keeps naming the same leg.
@@ -293,6 +296,8 @@ impl MultiHopBundle {
             lease_tap: RwLock::new(None),
             routing: RwLock::new(plan),
             routing_tick: AtomicU64::new(0),
+            #[cfg(test)]
+            replans: AtomicU64::new(0),
             unresponsive: PlMutex::new(Vec::new()),
             sealed_tx: watch::channel(false).0,
             drain_announced: PlMutex::new(None),
@@ -486,7 +491,7 @@ impl MultiHopBundle {
     /// quarantine may re-pin flows once, exactly like a reconnect re-pins
     /// them, which QUIC datagram delivery tolerates (no per-flow ordering
     /// promise across different sessions is ever made to the exit).
-    fn pick(&self, pkt: &[u8]) -> Arc<MultiHopClient> {
+    fn pick(&self, pkt: &[u8]) -> (Arc<MultiHopClient>, usize) {
         if self
             .routing_tick
             .fetch_add(1, Ordering::Relaxed)
@@ -502,14 +507,25 @@ impl MultiHopBundle {
         } else {
             0
         };
-        let idx = self.routing.read().route(hash, rr, pkt.len());
+        let (idx, planned) = {
+            let plan = self.routing.read();
+            let idx = plan.route(hash, rr, pkt.len());
+            (idx, plan.budgets.get(idx).copied().unwrap_or(0))
+        };
         let clients = self.clients.read();
         // The plan can lag a width change by up to one refresh, so an index
         // it produced is not guaranteed to still exist.
-        clients
+        let client = clients
             .get(idx)
             .unwrap_or_else(|| &clients[clients.len() - 1])
-            .clone()
+            .clone();
+        (client, planned)
+    }
+
+    /// Test seam: how many times a too-large send resampled the plan.
+    #[cfg(test)]
+    pub(crate) fn replans_for_test(&self) -> u64 {
+        self.replans.load(Ordering::Relaxed)
     }
 
     /// Seals and sends one inner packet on its flow-pinned session.
@@ -518,19 +534,27 @@ impl MultiHopBundle {
     ///
     /// Propagates [`MultiHopClient::send`] errors of the picked session.
     pub async fn send(&self, payload: &[u8]) -> Result<(), MultiHopError> {
-        let mut sent = self.pick(payload).send(payload).await;
-        if matches!(
-            sent,
-            Err(MultiHopError::Send(quinn::SendDatagramError::TooLarge))
-        ) {
+        let (client, planned) = self.pick(payload);
+        let mut sent = client.send(payload).await;
+        if planned >= payload.len()
+            && matches!(
+                sent,
+                Err(MultiHopError::Send(quinn::SendDatagramError::TooLarge))
+            )
+        {
             // The cached plan said the picked leg could carry this packet, and
-            // its MTU has fallen since (a black-hole verdict). Waiting for the
-            // next scheduled refresh is waiting forever for a flow that stalls
-            // on exactly this drop: it sends one retransmission per timeout.
+            // its MTU has fallen since (a black-hole verdict). The scheduled
+            // refresh counts uplink packets across the whole bond, which a
+            // bond whose only traffic is a flow stalled on exactly this drop
+            // (one retransmission per timeout) does not reach for minutes.
             // Resample now and route once more; a packet no leg can carry
             // still fails, and the pump then reflects the refreshed budget.
+            // A plan that already knew no leg fits is not resampled: that
+            // costs a lock on every leg's connection, on every such packet.
             self.refresh_routing_plan();
-            sent = self.pick(payload).send(payload).await;
+            #[cfg(test)]
+            self.replans.fetch_add(1, Ordering::Relaxed);
+            sent = self.pick(payload).0.send(payload).await;
         }
         // Padding rides `send_daita_padding`, so everything sent here is
         // real user traffic: feed the liveness accounting directly (see
