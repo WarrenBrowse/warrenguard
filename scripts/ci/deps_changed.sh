@@ -16,24 +16,25 @@
 # byte-identical copy at `scripts/ci/deps_changed.sh`.
 set -euo pipefail
 
+# The answer goes to stdout for $GITHUB_OUTPUT, and its reason to the log.
+emit() { echo "changed=$1"; echo "deps_changed: $1, $2" >&2; exit 0; }
+
 base="${1:-}"
 if [ -z "$base" ] || [ -z "${base//0/}" ]; then
-  echo "changed=true"
-  exit 0
+  emit true "no base commit to compare with"
 fi
 if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
   git fetch --no-tags --quiet --depth=1 origin "$base" 2>/dev/null || true
 fi
 if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-  echo "changed=true"
-  exit 0
+  emit true "base ${base:0:12} is unreachable"
 fi
 if git diff --quiet "$base" HEAD -- \
   ':(glob)**/Cargo.lock' ':(glob)**/Cargo.toml' \
   ':(glob)**/deny.toml' ':(glob)**/.cargo/audit.toml' ':(glob)**/osv-scanner.toml' \
   ':(glob)**/package-lock.json' ':(glob)**/pnpm-lock.yaml' \
   ':(glob)**/Gemfile.lock' ':(glob)**/verification-metadata.xml'; then
-  echo "changed=false"
+  emit false "no lockfile, manifest or advisory config moved since ${base:0:12}"
 else
-  echo "changed=true"
+  emit true "the dependency set moved since ${base:0:12}"
 fi
