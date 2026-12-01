@@ -168,8 +168,12 @@ impl SetupFreshness {
         // start closes that for a client whose clock is not ahead of the
         // exit's; a client ahead by `d` seconds stays exposed for the last
         // `d` seconds before a restart.
+        // The age rounds up: both clocks read whole seconds here, and a
+        // floored age put the start one second late, so a setup made in the
+        // exit's first second was refused as predating it.
         let age = now.saturating_duration_since(self.started_at);
-        let started_unix_secs = exit_unix_secs.saturating_sub(age.as_secs());
+        let age_secs = age.as_secs() + u64::from(age.subsec_nanos() > 0);
+        let started_unix_secs = exit_unix_secs.saturating_sub(age_secs);
         if age < Duration::from_secs(RECENT_SETUP_RETENTION_SECS)
             && client_unix_secs < started_unix_secs
         {
@@ -479,6 +483,23 @@ mod tests {
             freshness.check(&K1, started_unix + 9, started_unix + 10, at),
             None,
             "a setup made since the start is admitted"
+        );
+    }
+
+    #[test]
+    fn a_setup_dated_in_the_exit_s_first_second_is_admitted() {
+        // The exit started at x.10 s of wall time and reads the setup at
+        // (x+1).05 s, 0.95 s old. The client dated it at x.20 s, after the
+        // start, which whole seconds write as x. Flooring the age put the
+        // start at x+1 and refused it as predating the start.
+        let start_second = 1_800_000_000;
+        let started = Instant::now();
+        let freshness = SetupFreshness::with_parts(RecentSetupKeys::new(), started);
+        let at = started + Duration::from_millis(950);
+        assert_eq!(
+            freshness.check(&K0, start_second, start_second + 1, at),
+            None,
+            "a setup made after the start must not read as predating it"
         );
     }
 
