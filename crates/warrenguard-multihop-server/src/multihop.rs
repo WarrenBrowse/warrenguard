@@ -945,7 +945,9 @@ async fn process_setup_frame(
             let refusal = freshness.check(
                 &encapsulated_key,
                 client_unix_secs,
-                warrenguard_config::unix_now(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default(),
                 Instant::now(),
             );
             if let Some((result, code)) = refusal {

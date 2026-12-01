@@ -148,32 +148,35 @@ impl SetupFreshness {
     }
 
     /// The refusal a dated setup under `key`, dated `client_unix_secs`, gets
-    /// on an exit whose clock reads `exit_unix_secs`, or `None` to admit it.
+    /// on an exit whose wall clock reads `exit_wall` since the Unix epoch, or
+    /// `None` to admit it.
     /// A key that reaches the recent set stays claimed whatever follows.
     pub(super) fn check(
         &self,
         key: &EncapsulatedKeyBytes,
         client_unix_secs: u64,
-        exit_unix_secs: u64,
+        exit_wall: Duration,
         now: Instant,
     ) -> Option<(SetupFreshnessResult, SetupRefusalCode)> {
         use SetupFreshnessResult as R;
         use SetupRefusalCode as C;
+        let exit_unix_secs = exit_wall.as_secs();
         if !warrenguard_multihop::within_setup_skew(client_unix_secs, exit_unix_secs) {
             return Some((R::ClockSkew, C::ClockSkew));
         }
         // The recent set lives in memory: a process younger than the
         // retention never saw the setups made just before it started, and a
-        // relay holding one could replay it once. Refusing what predates the
-        // start closes that for a client whose clock is not ahead of the
-        // exit's; a client ahead by `d` seconds stays exposed for the last
-        // `d` seconds before a restart.
-        // The age rounds up: both clocks read whole seconds here, and a
-        // floored age put the start one second late, so a setup made in the
-        // exit's first second was refused as predating it.
+        // relay holding one could replay it once. Refusing what is dated
+        // before the start's own second leaves the part of that second that
+        // preceded the start (under one second, the least whole-second dates
+        // allow), plus `d` seconds for a client whose clock runs `d` ahead.
+        // The start is the exit's sub-second wall clock minus its monotonic
+        // age, read now rather than sampled at boot so an NTP step since then
+        // moves it too. Whole seconds on both sides put it up to one second
+        // off either way: late refused a genuine setup made in the exit's
+        // first second, early admitted a replay from the second before.
         let age = now.saturating_duration_since(self.started_at);
-        let age_secs = age.as_secs() + u64::from(age.subsec_nanos() > 0);
-        let started_unix_secs = exit_unix_secs.saturating_sub(age_secs);
+        let started_unix_secs = exit_wall.saturating_sub(age).as_secs();
         if age < Duration::from_secs(RECENT_SETUP_RETENTION_SECS)
             && client_unix_secs < started_unix_secs
         {
@@ -320,6 +323,10 @@ mod tests {
     const K1: EncapsulatedKeyBytes = [0x11; 32];
     const RELAY: EncapsulatedKeyBytes = [0xEE; 32];
 
+    fn secs(unix: u64) -> Duration {
+        Duration::from_secs(unix)
+    }
+
     fn window() -> SharedReplayWindows {
         std::sync::Arc::new(Mutex::new(super::super::EpochReplayWindows::default()))
     }
@@ -458,9 +465,12 @@ mod tests {
             started,
         );
         let at = started + Duration::from_secs(600);
-        assert_eq!(freshness.check(&K0, 1_800_000_600, 1_800_000_600, at), None);
         assert_eq!(
-            freshness.check(&K1, 1_800_000_600, 1_800_000_600, at),
+            freshness.check(&K0, 1_800_000_600, secs(1_800_000_600), at),
+            None
+        );
+        assert_eq!(
+            freshness.check(&K1, 1_800_000_600, secs(1_800_000_600), at),
             Some((R::Saturated, C::Busy)),
             "a full set is this exit's load, never the account's verdict"
         );
@@ -475,12 +485,12 @@ mod tests {
         let freshness = SetupFreshness::with_parts(RecentSetupKeys::new(), started);
         let at = started + Duration::from_secs(10);
         assert_eq!(
-            freshness.check(&K0, started_unix - 1, started_unix + 10, at),
+            freshness.check(&K0, started_unix - 1, secs(started_unix + 10), at),
             Some((R::RestartFloor, C::Busy)),
             "SECURITY: the set that would have caught its replay died with the previous process"
         );
         assert_eq!(
-            freshness.check(&K1, started_unix + 9, started_unix + 10, at),
+            freshness.check(&K1, started_unix + 9, secs(started_unix + 10), at),
             None,
             "a setup made since the start is admitted"
         );
@@ -497,9 +507,34 @@ mod tests {
         let freshness = SetupFreshness::with_parts(RecentSetupKeys::new(), started);
         let at = started + Duration::from_millis(950);
         assert_eq!(
-            freshness.check(&K0, start_second, start_second + 1, at),
+            freshness.check(
+                &K0,
+                start_second,
+                secs(start_second + 1) + Duration::from_millis(50),
+                at
+            ),
             None,
             "a setup made after the start must not read as predating it"
+        );
+    }
+
+    #[test]
+    fn a_setup_dated_a_second_before_the_start_second_is_refused() {
+        // SECURITY: the exit started at x.10 s and reads the setup at
+        // (x+1).50 s, 1.40 s old. A setup dated x-1 was made between 1.1 s
+        // and 0.1 s before the start, so its replay was never seen by this
+        // process. Rounding the age up to 2 s put the start at x-1 and
+        // admitted it.
+        use crate::metrics::SetupFreshnessResult as R;
+        use warrenguard_multihop::SetupRefusalCode as C;
+        let start_second = 1_800_000_000;
+        let started = Instant::now();
+        let freshness = SetupFreshness::with_parts(RecentSetupKeys::new(), started);
+        let at = started + Duration::from_millis(1_400);
+        let exit_wall = secs(start_second + 1) + Duration::from_millis(500);
+        assert_eq!(
+            freshness.check(&K0, start_second - 1, exit_wall, at),
+            Some((R::RestartFloor, C::Busy)),
         );
     }
 
@@ -515,12 +550,12 @@ mod tests {
         let freshness = SetupFreshness::with_parts(RecentSetupKeys::new(), started);
         let at = started + Duration::from_secs(10);
         assert_eq!(
-            freshness.check(&K0, exit_now - 5, exit_now, at),
+            freshness.check(&K0, exit_now - 5, secs(exit_now), at),
             None,
             "made five seconds ago, after the start"
         );
         assert_eq!(
-            freshness.check(&K1, exit_now - 11, exit_now, at),
+            freshness.check(&K1, exit_now - 11, secs(exit_now), at),
             Some((R::RestartFloor, C::Busy)),
             "made before the start"
         );
