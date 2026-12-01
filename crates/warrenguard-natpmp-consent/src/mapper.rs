@@ -942,6 +942,16 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
         }
         // First packets are examined strictly in arrival order: while any
         // waits, a newcomer joins the end of the list, token or not.
+        //
+        // No test shows the overtaking this prevents, on any runtime: a
+        // newcomer can only overtake when its report and the drain tick
+        // that would spend the refilled token are both ready in the same
+        // poll of the mapper's `select!`, and the mapper is one task, so
+        // which of two ready branches a multi-thread runtime runs first is
+        // the `select!` order, not a race between threads; the test's own
+        // timing cannot place a report inside that poll. The guard is a
+        // property of this one condition (a token is spent on a first
+        // packet only when the list is empty), checked by review.
         let admitted = self.may_start()
             && match trigger {
                 Trigger::FirstPacket => self.waiting.is_empty() && self.observed_bucket.take(),
