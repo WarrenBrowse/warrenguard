@@ -45,9 +45,10 @@ use std::num::NonZeroU16;
 
 pub use mapper::{
     AUTHORIZE_BURST, AUTHORIZE_PER_SECOND, AUTHORIZER_TIMEOUT, Authorizer, ConfigError,
-    ConsentConfig, ConsentEvent, ConsentHandle, ConsentMapper, EntitlementSlot, HandleBusy,
-    LEASE_STARTS_PER_MINUTE, MAX_LEASES, MapperCounters, MapperParts, RefusalReason, SlotProvider,
-    Trigger, UnmapReason,
+    ConsentConfig, ConsentHandle, ConsentMapper, DRAIN_EVERY, ENDED_KEPT, EndedLease,
+    EntitlementSlot, HandleBusy, LEASE_STARTS_PER_MINUTE, LeaseState, LeaseTable, MAX_LEASES,
+    MapperCounters, MapperParts, REQUEST_BURST, REQUEST_PER_SECOND, Refusal, RefusalReason,
+    SlotProvider, Trigger, UnmapReason, WAITING_CAPACITY,
 };
 pub use path::{ConsentDevice, ConsentPath, Observations, PathCounters, TunnelSession};
 

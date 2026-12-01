@@ -46,12 +46,19 @@ const MAX_TOMBSTONES: usize = 64;
 /// never reaches the application's socket on that port.
 const TOMBSTONE_FOR: Duration = Duration::from_secs(2);
 /// How long an exchange waits for the previous one on its port to end.
-const OPEN_WAIT: Duration = Duration::from_secs(1);
+const OPEN_WAIT: Duration = Duration::from_millis(400);
+// A release opens its exchange and makes one attempt within the client's
+// release budget: the wait for the port must leave room for that attempt.
+const _: () = assert!(
+    OPEN_WAIT.as_millis() + (warrenguard_natpmp_client::INITIAL_TIMEOUT_MS as u128)
+        < warrenguard_natpmp_client::RELEASE_BUDGET.as_millis()
+);
 /// The largest datagram an exchange may send: what fits a 1280-byte packet.
 pub(crate) const MAX_REQUEST_LEN: usize = 1280 - 28;
 
-/// The addresses of one tunnel session.
+/// The addresses of one tunnel session. Built with [`TunnelSession::new`].
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TunnelSession {
     /// This client's address inside the tunnel, the source of every request.
     pub tunnel_ip: Ipv4Addr,
@@ -139,6 +146,10 @@ struct Exchanges {
 
 pub(crate) struct Shared {
     flags: AtomicU8,
+    /// Milliseconds since `epoch` at which the latest tombstone expires, so
+    /// the downlink can drop its guard without parsing a packet.
+    tombstoned_until: AtomicU64,
+    epoch: Instant,
     /// Tunnel address in the high half, gateway in the low half: one load
     /// reads a consistent pair.
     addrs: AtomicU64,
@@ -207,7 +218,11 @@ impl Shared {
     /// flight on that exact port, or for one that has just ended. `false`
     /// leaves the packet to the host.
     fn take_answer(&self, packet: &[u8]) -> bool {
-        if self.flags() & (IN_FLIGHT | TOMBSTONED) == 0 {
+        let flags = self.flags();
+        if flags & (IN_FLIGHT | TOMBSTONED) == 0 {
+            return false;
+        }
+        if flags & IN_FLIGHT == 0 && self.tombstones_expired() {
             return false;
         }
         let Some(udp) = parse_udp4(packet) else {
@@ -254,6 +269,25 @@ impl Shared {
         duplicate
     }
 
+    fn millis_since_epoch(&self) -> u64 {
+        u64::try_from(Instant::now().duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// With no exchange in flight: whether every tombstone has expired, in
+    /// which case the downlink guard is dropped. Read before any parsing.
+    fn tombstones_expired(&self) -> bool {
+        if self.millis_since_epoch() < self.tombstoned_until.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut exchanges = self.exchanges.lock();
+        // Re-read under the lock: an exchange that ended meanwhile moved it.
+        if self.millis_since_epoch() >= self.tombstoned_until.load(Ordering::Acquire) {
+            exchanges.tombstones.clear();
+            self.flags.fetch_and(!TOMBSTONED, Ordering::AcqRel);
+        }
+        true
+    }
+
     /// The next injected request, if any.
     fn take_queued(&self) -> Option<Vec<u8>> {
         let mut exchanges = self.exchanges.lock();
@@ -298,6 +332,10 @@ impl Shared {
                     exchanges
                         .tombstones
                         .push_back((port, Instant::now() + TOMBSTONE_FOR));
+                    let until = self.millis_since_epoch().saturating_add(
+                        u64::try_from(TOMBSTONE_FOR.as_millis()).unwrap_or(u64::MAX),
+                    );
+                    self.tombstoned_until.fetch_max(until, Ordering::AcqRel);
                     self.flags.fetch_or(TOMBSTONED, Ordering::AcqRel);
                 }
             }
@@ -412,6 +450,8 @@ impl ConsentPath {
         });
         let shared = Arc::new(Shared {
             flags: AtomicU8::new(0),
+            tombstoned_until: AtomicU64::new(0),
+            epoch: Instant::now(),
             addrs: AtomicU64::new(0),
             pool_prefix: AtomicU8::new(32),
             seen: SeenPorts::new(),
@@ -443,6 +483,12 @@ impl ConsentPath {
 
     /// The transport whose requests leave from the mapped port inside this
     /// tunnel. A refresh loop over it sends a consenting Map request.
+    ///
+    /// No ownership check stands behind it: whatever binds the port gets a
+    /// source-stable public port, linkable across every destination it talks
+    /// to. Use it only for a port the user chose to make consenting, and
+    /// never for a port another loop keeps mapped without consent (the exit
+    /// obeys the latest request, and the two would flip the mapping).
     #[must_use]
     pub fn transport(&self) -> Arc<dyn GatewayTransport> {
         Arc::new(InTunnelTransport {
@@ -470,6 +516,10 @@ impl ConsentPath {
     /// The tunnel now egresses through another exit, its addresses
     /// unchanged. Every exchange with the previous exit ends, and nothing it
     /// queued is sent.
+    ///
+    /// Call it before the datapath switches exits: a request queued for the
+    /// old exit and still in the queue when the switch happens would reach
+    /// the new one.
     pub fn exit_changed(&self) {
         let up = self.shared.is_up();
         self.shared.new_generation(up, true);

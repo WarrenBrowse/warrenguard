@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use tokio::sync::{mpsc, watch};
 use warrenguard_natpmp_consent::{
-    Authorizer, ConsentDevice, EntitlementSlot, LocalPort, SlotProvider, Trigger,
+    Authorizer, ConsentDevice, EntitlementSlot, LeaseState, LeaseTable, LocalPort, Refusal,
+    RefusalReason, SlotProvider, Trigger, UnmapReason,
 };
 use warrenguard_natpmp_protocol::{
     MapProto, Request, Response, ResultCode, credential_trailer, parse_request, serialize_response,
@@ -311,4 +313,114 @@ pub(crate) async fn eventually(limit: Duration, mut cond: impl FnMut() -> bool) 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     cond()
+}
+
+/// What the deployer learns, rebuilt from the lease table and the refusals
+/// the way an integration would: a lease seen granted, a lease seen ended,
+/// a requested port refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsentEvent {
+    Mapped {
+        port: LocalPort,
+        external_port: u16,
+    },
+    Unmapped {
+        port: LocalPort,
+        reason: UnmapReason,
+    },
+    Refused {
+        port: LocalPort,
+        reason: RefusalReason,
+    },
+}
+
+pub(crate) struct EventStream {
+    leases: watch::Receiver<LeaseTable>,
+    refusals: mpsc::Receiver<Refusal>,
+    refusals_open: bool,
+    last: LeaseTable,
+    pending: std::collections::VecDeque<ConsentEvent>,
+}
+
+impl EventStream {
+    pub(crate) fn new(
+        leases: watch::Receiver<LeaseTable>,
+        refusals: mpsc::Receiver<Refusal>,
+    ) -> Self {
+        Self {
+            leases,
+            refusals,
+            refusals_open: true,
+            last: LeaseTable::default(),
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn absorb(&mut self) {
+        let table = self.leases.borrow_and_update().clone();
+        for ended in &table.ended {
+            if ended.version > self.last.version {
+                self.pending.push_back(ConsentEvent::Unmapped {
+                    port: ended.port,
+                    reason: ended.reason,
+                });
+            }
+        }
+        for (port, state) in &table.leases {
+            if let LeaseState::Mapped { external_port } = *state
+                && self.last.leases.get(port) != Some(state)
+            {
+                self.pending.push_back(ConsentEvent::Mapped {
+                    port: *port,
+                    external_port,
+                });
+            }
+        }
+        self.last = table;
+    }
+
+    fn refused(&mut self, refusal: Refusal) {
+        self.pending.push_back(ConsentEvent::Refused {
+            port: refusal.port,
+            reason: refusal.reason,
+        });
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<ConsentEvent> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(event);
+            }
+            tokio::select! {
+                changed = self.leases.changed() => {
+                    if changed.is_err() {
+                        if !self.refusals_open {
+                            return None;
+                        }
+                        // The mapper is gone; what it published last is final.
+                        self.absorb();
+                        if self.pending.is_empty() {
+                            return None;
+                        }
+                    } else {
+                        self.absorb();
+                    }
+                }
+                refusal = self.refusals.recv(), if self.refusals_open => match refusal {
+                    Some(refusal) => self.refused(refusal),
+                    None => self.refusals_open = false,
+                },
+            }
+        }
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Result<ConsentEvent, ()> {
+        if self.leases.has_changed().unwrap_or(false) {
+            self.absorb();
+        }
+        while let Ok(refusal) = self.refusals.try_recv() {
+            self.refused(refusal);
+        }
+        self.pending.pop_front().ok_or(())
+    }
 }

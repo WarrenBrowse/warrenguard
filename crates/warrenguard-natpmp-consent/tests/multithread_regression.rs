@@ -18,7 +18,7 @@ use common::*;
 use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 use warrenguard_natpmp_consent::{
-    ConsentConfig, ConsentEvent, ConsentMapper, ConsentPath, TunnelSession,
+    ConsentConfig, ConsentMapper, ConsentPath, MapperParts, TunnelSession,
 };
 use warrenguard_natpmp_server::server::Server;
 use warrenguard_natpmp_server::stub_backend::StubBackend;
@@ -146,7 +146,13 @@ async fn host_traffic_of_every_size_crosses_untouched_while_a_real_server_grants
     path.set_observing(true);
     let tun = FakeTun::new();
     let device = Arc::new(path.wrap(tun.clone()));
-    let (mapper, _handle, mut events) = ConsentMapper::new(
+    let MapperParts {
+        mapper,
+        handle: _handle,
+        leases,
+        refusals,
+        ..
+    } = ConsentMapper::new(
         ConsentConfig::default()
             .with_max_leases(1)
             .with_lifetime_secs(600),
@@ -156,6 +162,7 @@ async fn host_traffic_of_every_size_crosses_untouched_while_a_real_server_grants
         Budget::new(5),
     )
     .expect("a valid configuration");
+    let mut events = EventStream::new(leases, refusals);
     tokio::spawn(mapper.run());
 
     // The far side of the uplink: batched reads, requests relayed from the

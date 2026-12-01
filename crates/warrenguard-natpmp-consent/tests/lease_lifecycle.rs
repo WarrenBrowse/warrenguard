@@ -1,8 +1,7 @@
-//! Lease findings of the first audit and review: stale session views,
-//! dropped lifecycle events, a hanging authoriser, a lease remapped for an
-//! owner that left, release ordering, an aborted mapper, the order leases
-//! leave in, refusal budgets, and the lifecycle paths the first pass left
-//! untested.
+//! How a lease starts, lives and ends: whatever the session view, the
+//! deployer's reading pace, the authoriser's speed or a churn of ports, every
+//! lease is examined within its budget, confirmed, remapped or deleted, and
+//! leaves in a stated order.
 
 mod common;
 
@@ -10,10 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use tokio::sync::mpsc;
 use warrenguard_natpmp_consent::{
-    Authorizer, ConsentConfig, ConsentDevice, ConsentEvent, ConsentHandle, ConsentMapper,
-    ConsentPath, LocalPort, RefusalReason, Trigger, TunnelSession, UnmapReason,
+    Authorizer, ConsentConfig, ConsentDevice, ConsentHandle, ConsentMapper, ConsentPath, LocalPort,
+    MapperParts, RefusalReason, Trigger, TunnelSession, UnmapReason,
 };
 use warrenguard_natpmp_protocol::{Request, ResultCode};
 use warrenguard_transport_core::{FakeTun, PacketDevice};
@@ -50,7 +48,7 @@ struct Rig {
     exit: ScriptedExit,
     budget: Budget,
     handle: Option<ConsentHandle>,
-    events: mpsc::Receiver<ConsentEvent>,
+    events: EventStream,
     mapper: tokio::task::JoinHandle<()>,
 }
 
@@ -72,9 +70,15 @@ fn rig<A: Authorizer>(
         path.session_up(session());
         exit.spawn(Arc::clone(&device));
     }
-    let (mapper, handle, events) =
-        ConsentMapper::new(config, &path, observations, auth, budget.clone())
-            .expect("a valid configuration");
+    let MapperParts {
+        mapper,
+        handle,
+        leases,
+        refusals,
+        ..
+    } = ConsentMapper::new(config, &path, observations, auth, budget.clone())
+        .expect("a valid configuration");
+    let events = EventStream::new(leases, refusals);
     let mapper = tokio::spawn(mapper.run());
     Rig {
         path,
@@ -155,6 +159,12 @@ impl Authorizer for HangsFor {
     }
 }
 
+// A mutant that reads the mapper's own copy of the session state instead of
+// the datapath's survives this test, and is equivalent: the mapper's
+// `select!` is biased with the session branch first, so by the time it
+// handles a report it has always applied every session change already. The
+// check stays on the datapath's state so that the order of branches is not
+// what keeps a report from being lost.
 #[tokio::test(start_paused = true)]
 async fn an_observation_made_before_the_mapper_saw_the_session_still_gets_its_lease() {
     for round in 0..12 {
@@ -277,7 +287,7 @@ async fn a_hanging_authoriser_refuses_by_timeout_and_never_stalls_the_mapper() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lease_whose_owner_left_is_not_mapped_on_the_next_exit() {
+async fn a_lease_whose_owner_left_is_deleted_not_remapped_on_the_next_exit() {
     let auth = TableAuthorizer::allowing(&[47_001]);
     let mut rig = rig(config(), auth.clone(), Budget::new(5), grant(), true);
     rig.app_sends_from(47_001);
@@ -299,8 +309,14 @@ async fn a_lease_whose_owner_left_is_not_mapped_on_the_next_exit() {
     rig.settle().await;
     assert_eq!(
         rig.lifetimes_for(47_001),
-        vec![600],
-        "nothing asked of the new exit"
+        vec![600, 0],
+        "no new map, and a delete in case a request of the old loop already reached the new exit"
+    );
+    let delete = rig.exit.maps_for(47_001).pop().expect("the delete");
+    assert_eq!(
+        delete.source,
+        from_tunnel(47_001),
+        "the delete leaves from the mapped port"
     );
 }
 
@@ -341,6 +357,10 @@ async fn a_release_then_a_new_lease_of_the_same_port_reach_the_exit_in_order() {
     );
 }
 
+// A mutant that removes the cancel from `Lease::drop` survives this test,
+// and is equivalent: dropping a `RefreshLoopHandle` drops its cancel sender,
+// which the refresh loop already reads as a cancel. The explicit cancel keeps
+// that from resting on a side effect of the client crate.
 #[tokio::test(start_paused = true)]
 async fn an_aborted_mapper_stops_every_refresh_loop() {
     let mut rig = rig(
@@ -592,5 +612,201 @@ async fn an_exit_change_during_an_exchange_maps_on_the_new_exit_only() {
     match rig.next_event().await {
         Some(ConsentEvent::Mapped { external_port, .. }) => assert_eq!(external_port, 50_000),
         other => panic!("expected the new exit's grant, got {other:?}"),
+    }
+}
+
+/// Slow to confirm an owner: each `still_owned` takes `delay`.
+#[derive(Clone)]
+struct SlowOwnership {
+    table: TableAuthorizer,
+    delay: Duration,
+}
+
+impl Authorizer for SlowOwnership {
+    type Owner = u32;
+
+    fn authorize(
+        &self,
+        p: LocalPort,
+        trigger: Trigger,
+    ) -> impl Future<Output = Option<u32>> + Send {
+        self.table.authorize(p, trigger)
+    }
+
+    fn still_owned(&self, p: LocalPort, owner: &u32) -> impl Future<Output = bool> + Send {
+        let delay = self.delay;
+        let answer = self.table.still_owned(p, owner);
+        async move {
+            tokio::time::sleep(delay).await;
+            answer.await
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deployer_that_never_reads_delays_nothing_the_mapper_enforces() {
+    let auth = TableAuthorizer::allowing(&[47_001]);
+    // Every renewal moves the public port, so every renewal is news.
+    let mut rig = rig(
+        config().with_recheck_every(Duration::from_secs(5)),
+        auth.clone(),
+        Budget::new(5),
+        ExitPolicy::Grant {
+            base: 50_000,
+            lifetime_secs: 2,
+        },
+        true,
+    );
+    rig.app_sends_from(47_001);
+    // Nobody reads: a hundred renewals' worth of news piles up.
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    let renewals = rig.lifetimes_for(47_001).len();
+    assert!(
+        renewals > 64,
+        "{renewals} renewals: the scenario must outgrow any event queue"
+    );
+
+    auth.owners.lock().clear();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(
+        rig.lifetimes_for(47_001).last(),
+        Some(&0),
+        "the owner left: the exit must hear the delete whether or not the deployer reads"
+    );
+
+    // And a tunnel drop still drops every lease and frees every slot.
+    auth.owners.lock().insert(47_002, 2);
+    rig.app_sends_from(47_002);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    rig.path.session_down();
+    assert!(
+        eventually(LIMIT, || rig.budget.free() == 5).await,
+        "a tunnel drop must free every slot whether or not the deployer reads"
+    );
+    let _ = &mut rig;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_authorised_port_is_examined_later_whatever_the_cooldown_table_holds() {
+    let auth = TableAuthorizer::allowing(&[47_001]);
+    let rig = rig(
+        config().with_refusal_cooldown(Duration::from_secs(36_000)),
+        auth.clone(),
+        Budget::new(5),
+        grant(),
+        true,
+    );
+    // Fill the refusal table to its bound, at a pace the examination budget
+    // allows, so every later entry evicts another.
+    for p in 41_000..41_270 {
+        rig.app_sends_from(p);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    // Spend the examination burst, so the authorised port is only deferred,
+    // then defer a few more ports right behind it.
+    for p in 40_000..40_010 {
+        rig.app_sends_from(p);
+    }
+    rig.app_sends_from(47_001);
+    for p in 42_000..42_010 {
+        rig.app_sends_from(p);
+    }
+    rig.settle().await;
+    assert!(
+        rig.exit.maps_for(47_001).is_empty(),
+        "deferred, not yet examined"
+    );
+
+    // The application keeps sending from its socket.
+    for _ in 0..30 {
+        rig.app_sends_from(47_001);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(
+        !rig.exit.maps_for(47_001).is_empty(),
+        "a port that was only deferred must be examined again, never silenced"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_authorised_port_amid_a_churn_of_sixteen_thousand_ports_is_mapped_within_the_bound() {
+    let auth = TableAuthorizer::allowing(&[47_001]);
+    let mut rig = rig(config(), auth.clone(), Budget::new(5), grant(), true);
+    // Burned ports: bind, send once, close.
+    for p in 1_000u16..9_000 {
+        rig.app_sends_from(p);
+    }
+    rig.app_sends_from(47_001);
+    for p in 9_000u16..17_000 {
+        rig.app_sends_from(p);
+    }
+    // The application keeps sending, once a second.
+    let started = tokio::time::Instant::now();
+    let mut mapped = false;
+    for _ in 0..40 {
+        rig.app_sends_from(47_001);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while let Ok(event) = rig.events.try_recv() {
+            mapped |= matches!(event, ConsentEvent::Mapped { .. });
+        }
+        if mapped {
+            break;
+        }
+    }
+    assert!(
+        mapped,
+        "an authorised application must be mapped within the stated bound after a churn"
+    );
+    assert!(started.elapsed() <= Duration::from_secs(40));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_request_does_not_wait_behind_the_datapath_examinations() {
+    let auth = TableAuthorizer::allowing(&[47_001]);
+    let mut rig = rig(config(), auth.clone(), Budget::new(5), grant(), true);
+    for p in 40_000..40_040 {
+        rig.app_sends_from(p);
+    }
+    rig.settle().await;
+    rig.handle().request(port(47_001)).expect("queued");
+    assert!(
+        matches!(rig.next_event().await, Some(ConsentEvent::Mapped { .. })),
+        "the deployer's own requests have their own budget"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exit_change_confirms_every_owner_concurrently() {
+    let ports = [47_001, 47_002, 47_003, 47_004];
+    let auth = SlowOwnership {
+        table: TableAuthorizer::allowing(&ports),
+        delay: Duration::from_millis(1500),
+    };
+    let mut rig = rig(
+        config()
+            .with_max_leases(4)
+            .with_recheck_every(Duration::from_secs(3600)),
+        auth,
+        Budget::new(5),
+        grant(),
+        true,
+    );
+    for p in ports {
+        rig.handle().request(port(p)).expect("queued");
+        assert!(matches!(
+            rig.next_event().await,
+            Some(ConsentEvent::Mapped { .. })
+        ));
+    }
+
+    rig.path.exit_changed();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    for p in ports {
+        assert_eq!(
+            rig.lifetimes_for(p).len(),
+            2,
+            "every lease must be confirmed and remapped within one authoriser delay, not four"
+        );
     }
 }

@@ -1,7 +1,7 @@
-//! Datapath findings of the first audit and review: a request that outlives
-//! its session, a parked reader that misses an injection, oversized
-//! datagrams, batch counts, late duplicate answers, the pool prefix, and the
-//! pump's own read pattern.
+//! How an exchange travels the datapath: it belongs to one session and one
+//! exit, it wakes a parked reader, it is bounded in size, its answers (and
+//! their late duplicates) never reach the host, and a second exchange on the
+//! same port waits for the first.
 
 mod common;
 

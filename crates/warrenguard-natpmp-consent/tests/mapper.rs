@@ -7,9 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use tokio::sync::mpsc;
 use warrenguard_natpmp_consent::{
-    ConsentConfig, ConsentEvent, ConsentHandle, ConsentMapper, ConsentPath, LocalPort,
+    ConsentConfig, ConsentHandle, ConsentMapper, ConsentPath, LocalPort, MapperParts,
     RefusalReason, Trigger, TunnelSession, UnmapReason,
 };
 use warrenguard_natpmp_protocol::{Request, ResultCode};
@@ -24,7 +23,7 @@ struct Rig {
     auth: TableAuthorizer,
     budget: Budget,
     handle: ConsentHandle,
-    events: mpsc::Receiver<ConsentEvent>,
+    events: EventStream,
 }
 
 fn config() -> ConsentConfig {
@@ -48,9 +47,15 @@ fn rig_with(
     let device = Arc::new(path.wrap(tun.clone()));
     let exit = ScriptedExit::new(policy);
     exit.spawn(device);
-    let (mapper, handle, events) =
-        ConsentMapper::new(config, &path, observations, auth.clone(), budget.clone())
-            .expect("a valid configuration");
+    let MapperParts {
+        mapper,
+        handle,
+        leases,
+        refusals,
+        ..
+    } = ConsentMapper::new(config, &path, observations, auth.clone(), budget.clone())
+        .expect("a valid configuration");
+    let events = EventStream::new(leases, refusals);
     tokio::spawn(mapper.run());
     Rig {
         path,
@@ -446,14 +451,17 @@ fn port_zero_is_not_a_local_port() {
 #[test]
 fn renderings_never_name_a_port() {
     let p = port(47_001);
-    let event = ConsentEvent::Mapped {
-        port: p,
-        external_port: 50_123,
-    };
+    let mut table = warrenguard_natpmp_consent::LeaseTable::default();
+    table.leases.insert(
+        p,
+        warrenguard_natpmp_consent::LeaseState::Mapped {
+            external_port: 50_123,
+        },
+    );
     let session = TunnelSession::new(TUNNEL_IP, GATEWAY, 16);
     for rendered in [
         format!("{p:?}"),
-        format!("{event:?}"),
+        format!("{table:?}"),
         format!("{session:?}"),
     ] {
         for secret in ["47001", "50123", "10.66.3.7", "10.66.0.1"] {

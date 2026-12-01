@@ -115,13 +115,59 @@ fn downlink(c: &mut Criterion) {
             .unwrap_or_else(|e| panic!("open: {e}"));
         b.iter(|| path.bench_downlink(black_box(&other_answer)));
     });
+    // The steady state after an exchange: once its tombstone has expired,
+    // the downlink is back to one load, with no packet parsed.
+    g.bench_function("three_seconds_after_an_exchange", |b| {
+        let (path, _obs) = ConsentPath::new();
+        path.session_up(session());
+        let transport = path.transport();
+        drop(
+            runtime
+                .block_on(transport.open(47_001))
+                .unwrap_or_else(|e| panic!("open: {e}")),
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        b.iter(|| path.bench_downlink(black_box(&host_packet)));
+    });
     g.finish();
 }
 
-/// The pump's own uplink read through the decorator, against the bare
-/// device: what a session costs per packet on the read path itself.
+/// Packets read per timed round; they are injected before the clock starts.
+const ROUND: u64 = 1000;
+
+/// Reads `iters` packets of `packet` through `device`, timing the reads only.
+async fn timed_reads<D: warrenguard_transport_core::PacketDevice>(
+    tun: &warrenguard_transport_core::FakeTun,
+    device: &D,
+    packet: &[u8],
+    iters: u64,
+    bufs: &mut [Vec<u8>],
+) -> std::time::Duration {
+    let mut total = std::time::Duration::ZERO;
+    let mut left = iters;
+    while left > 0 {
+        let n = left.min(ROUND);
+        for _ in 0..n {
+            tun.inject_inbound(packet.to_vec());
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            let read = device
+                .recv_batch_into(bufs)
+                .await
+                .unwrap_or_else(|e| panic!("recv: {e}"));
+            black_box(read);
+        }
+        total += start.elapsed();
+        left -= n;
+    }
+    total
+}
+
+/// The pump's own uplink read, `recv_batch_into`, through the decorator and
+/// on the bare device: the difference is the decorator's cost per packet.
 fn device_read(c: &mut Criterion) {
-    use warrenguard_transport_core::{FakeTun, PacketDevice};
+    use warrenguard_transport_core::FakeTun;
     let mut g = c.benchmark_group("consent_device_recv_batch_into");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -131,36 +177,31 @@ fn device_read(c: &mut Criterion) {
         SocketAddrV4::new(PEER, 443),
         1400,
     );
-    let mut run = |name: &str, up: Option<bool>| {
+    g.bench_function("bare_fake_tun", |b| {
+        let tun = FakeTun::new();
+        let mut bufs = vec![Vec::with_capacity(2048)];
+        b.iter_custom(|iters| runtime.block_on(timed_reads(&tun, &tun, &packet, iters, &mut bufs)));
+    });
+    for (name, up) in [
+        ("no_session", None),
+        ("session_up", Some(false)),
+        ("session_up_observing", Some(true)),
+    ] {
         g.bench_function(name, |b| {
             let tun = FakeTun::new();
             let (path, _obs) = ConsentPath::new();
-            if up.is_some() {
+            if let Some(observing) = up {
                 path.session_up(session());
-                path.set_observing(up == Some(true));
+                path.set_observing(observing);
                 path.bench_uplink(&packet);
             }
             let device = path.wrap(tun.clone());
             let mut bufs = vec![Vec::with_capacity(2048)];
             b.iter_custom(|iters| {
-                runtime.block_on(async {
-                    let start = std::time::Instant::now();
-                    for _ in 0..iters {
-                        tun.inject_inbound(packet.clone());
-                        let n = device
-                            .recv_batch_into(&mut bufs)
-                            .await
-                            .unwrap_or_else(|e| panic!("recv: {e}"));
-                        black_box(n);
-                    }
-                    start.elapsed()
-                })
+                runtime.block_on(timed_reads(&tun, &device, &packet, iters, &mut bufs))
             });
         });
-    };
-    run("no_session", None);
-    run("session_up", Some(false));
-    run("session_up_observing", Some(true));
+    }
     g.finish();
 }
 

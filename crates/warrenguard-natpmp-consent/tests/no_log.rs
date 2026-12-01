@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::*;
 use parking_lot::Mutex;
 use warrenguard_natpmp_consent::{
-    ConsentConfig, ConsentEvent, ConsentMapper, ConsentPath, LocalPort, TunnelSession,
+    ConsentConfig, ConsentMapper, ConsentPath, LocalPort, MapperParts, TunnelSession,
 };
 use warrenguard_natpmp_protocol::ResultCode;
 use warrenguard_transport_core::FakeTun;
@@ -52,7 +52,13 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
     });
     exit.spawn(device);
     let auth = TableAuthorizer::allowing(&[47_001]);
-    let (mapper, handle, mut events) = ConsentMapper::new(
+    let MapperParts {
+        mapper,
+        handle,
+        leases,
+        refusals,
+        ..
+    } = ConsentMapper::new(
         ConsentConfig::default(),
         &path,
         observations,
@@ -60,6 +66,7 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
         Budget::new(5),
     )
     .expect("a valid configuration");
+    let mut events = EventStream::new(leases, refusals);
     tokio::spawn(mapper.run());
 
     // Mapped, renewed, refused, moved to another exit, refused by it,
@@ -130,7 +137,7 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
     }
 }
 
-async fn next(events: &mut tokio::sync::mpsc::Receiver<ConsentEvent>) -> Option<ConsentEvent> {
+async fn next(events: &mut EventStream) -> Option<ConsentEvent> {
     tokio::time::timeout(Duration::from_secs(60), events.recv())
         .await
         .ok()

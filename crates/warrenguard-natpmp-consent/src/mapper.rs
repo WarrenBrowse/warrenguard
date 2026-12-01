@@ -2,10 +2,12 @@
 //! loop that keeps each one alive through the in-tunnel transport, and what a
 //! refusal costs.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -23,29 +25,40 @@ pub const MAX_LEASES: usize = 16;
 /// How long the core waits for [`Authorizer::authorize`] or
 /// [`Authorizer::still_owned`] before it takes the silence for a refusal.
 pub const AUTHORIZER_TIMEOUT: Duration = Duration::from_secs(2);
-/// Authoriser calls allowed in a burst; the bucket refills at
+/// First-packet examinations allowed in a burst; the bucket refills at
 /// [`AUTHORIZE_PER_SECOND`].
 pub const AUTHORIZE_BURST: u32 = 8;
-/// Authoriser calls allowed per second once the burst is spent.
+/// First-packet examinations allowed per second once the burst is spent.
 pub const AUTHORIZE_PER_SECOND: u32 = 2;
+/// Examinations of explicit requests allowed in a burst, from a budget of
+/// their own that datapath traffic never spends.
+pub const REQUEST_BURST: u32 = 8;
+/// Examinations of explicit requests allowed per second past the burst.
+pub const REQUEST_PER_SECOND: u32 = 2;
 /// Leases started in any 60 s window at most (remaps on a new exit aside).
 pub const LEASE_STARTS_PER_MINUTE: usize = 4;
-/// Ports remembered as refused at most. Past it the one closest to the end
-/// of its cooldown is dropped from the table but stays silent: its packets
-/// are not reported again before the session changes.
-const MAX_COOLDOWNS: usize = 256;
-/// How long a port left aside by a rate limit waits before its next packet
-/// is reported again.
-const DEFER_FOR: Duration = Duration::from_secs(1);
-/// Events queued for the deployer at most. A refusal past it is dropped and
-/// counted; a lifecycle event waits for room.
-const EVENT_CAPACITY: usize = 64;
+/// First-packet reports that wait for the examination budget at most.
+///
+/// Bound: once a burst of new ports has passed, a port that keeps sending is
+/// examined within `WAITING_CAPACITY / AUTHORIZE_PER_SECOND` (16 s) plus
+/// [`DRAIN_EVERY`] plus its own sending interval, and at most one more
+/// minute if [`LEASE_STARTS_PER_MINUTE`] is spent. While an unprivileged
+/// process keeps opening new sockets faster than that, first packets alone
+/// carry no bound; [`ConsentHandle::request`] does, with its own budget.
+pub const WAITING_CAPACITY: usize = 32;
+/// How often postponed reports are examined and expired cooldowns end.
+pub const DRAIN_EVERY: Duration = Duration::from_millis(250);
+/// Ended leases kept in the [`LeaseTable`].
+pub const ENDED_KEPT: usize = 64;
+/// Refusals queued for the deployer at most; past it one is dropped and
+/// counted.
+const REFUSAL_CAPACITY: usize = 64;
 /// Commands queued at most.
 const COMMAND_CAPACITY: usize = 32;
 /// Refresh-loop events queued for the mapper at most.
 const LEASE_EVENT_CAPACITY: usize = 64;
 /// How long a stopped refresh loop is given to end (it is bounded by the
-/// client's own 750 ms release).
+/// client's own release budget).
 const LOOP_STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// What brought a port to the mapper.
@@ -244,44 +257,81 @@ pub enum UnmapReason {
     ExitRefused,
 }
 
-/// What the deployer hears from the mapper. `Mapped` and `Unmapped` are
-/// never dropped; a `Refused` is sent only for a port the deployer asked
-/// for, and dropped (counted) when the queue is full.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What one live lease looks like to the deployer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ConsentEvent {
-    /// `port` is mapped, on this exit, at `external_port`. Sent again with
-    /// the new port when an exit change or a renewal moves it.
+pub enum LeaseState {
+    /// Asked of the exit, not granted yet (also after an exit change).
+    Requesting,
+    /// Granted by the current exit.
     Mapped {
-        /// The local socket's port.
-        port: LocalPort,
         /// The public port the exit granted.
         external_port: u16,
     },
-    /// The mapping of `port` ended.
-    Unmapped {
-        /// The local socket's port.
-        port: LocalPort,
-        /// Why.
-        reason: UnmapReason,
-    },
-    /// `port`, asked for through [`ConsentHandle::request`], got no mapping.
-    Refused {
-        /// The local socket's port.
-        port: LocalPort,
-        /// Why.
-        reason: RefusalReason,
-    },
 }
 
-// Ports are correlation handles: an event renders its kind and reason only.
-impl std::fmt::Debug for ConsentEvent {
+/// A lease that ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EndedLease {
+    /// The local socket's port.
+    pub port: LocalPort,
+    /// Why it ended.
+    pub reason: UnmapReason,
+    /// The [`LeaseTable::version`] that recorded the end.
+    pub version: u64,
+}
+
+// Ports are correlation handles: never rendered.
+impl std::fmt::Debug for EndedLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Mapped { .. } => f.write_str("Mapped(..)"),
-            Self::Unmapped { reason, .. } => write!(f, "Unmapped({reason:?})"),
-            Self::Refused { reason, .. } => write!(f, "Refused({reason:?})"),
-        }
+        write!(f, "EndedLease({:?})", self.reason)
+    }
+}
+
+/// The mapper's state as the deployer reads it, through a `watch`: the live
+/// leases, and the last [`ENDED_KEPT`] that ended.
+///
+/// The mapper replaces it and never waits for the deployer: a deployer that
+/// reads late sees the latest table, with `version` telling how many changes
+/// it skipped, and an ended lease it never saw may have left `ended`. A
+/// receiver nobody reads delays what the deployer sees, never what the
+/// mapper enforces.
+#[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LeaseTable {
+    /// Moves on every change.
+    pub version: u64,
+    /// Every live lease, by local port.
+    pub leases: BTreeMap<LocalPort, LeaseState>,
+    /// The leases that ended most recently, oldest first.
+    pub ended: VecDeque<EndedLease>,
+}
+
+impl std::fmt::Debug for LeaseTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseTable")
+            .field("version", &self.version)
+            .field("leases", &self.leases.len())
+            .field("ended", &self.ended.len())
+            .finish()
+    }
+}
+
+/// A port the deployer asked for through [`ConsentHandle::request`] that got
+/// no mapping. Dropped, and counted, when the deployer reads too late.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// The local socket's port.
+    pub port: LocalPort,
+    /// Why.
+    pub reason: RefusalReason,
+}
+
+impl std::fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Refusal({:?})", self.reason)
     }
 }
 
@@ -297,14 +347,20 @@ pub struct MapperCounters {
     pub lease_cap: u64,
     /// Refusals for want of a slot.
     pub no_entitlement: u64,
-    /// Ports left aside by the examination or lease-start limits.
+    /// Examinations postponed by the examination or lease-start limits.
     pub rate_limited: u64,
+    /// Postponed reports that found the waiting list full: their port reports
+    /// again on its next packet.
+    pub waiting_full: u64,
     /// Refusals or failures at the exit.
     pub exit_refused: u64,
     /// Reports left alone because their port was cooling down.
     pub cooled_down: u64,
-    /// Refusal events dropped because the deployer's queue was full.
-    pub events_dropped: u64,
+    /// Refusals dropped because the deployer's queue was full.
+    pub refusals_dropped: u64,
+    /// Changes published to the [`LeaseTable`]; a reader that sees `version`
+    /// jump by more than one read late, and missed nothing it needs.
+    pub table_updates: u64,
 }
 
 #[derive(Default)]
@@ -314,9 +370,11 @@ struct Counters {
     lease_cap: AtomicU64,
     no_entitlement: AtomicU64,
     rate_limited: AtomicU64,
+    waiting_full: AtomicU64,
     exit_refused: AtomicU64,
     cooled_down: AtomicU64,
-    events_dropped: AtomicU64,
+    refusals_dropped: AtomicU64,
+    table_updates: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -343,8 +401,14 @@ pub struct ConsentHandle {
 }
 
 impl ConsentHandle {
-    /// Asks for a consenting mapping of `port`, through the authoriser like a
-    /// first packet would, but past any cooldown.
+    /// Asks for a consenting mapping of `port`, through the authoriser with
+    /// [`Trigger::Requested`], past any cooldown, and with an examination
+    /// budget of its own, so the datapath's traffic never delays it.
+    ///
+    /// The authoriser's answer is the only check. An authoriser that approves
+    /// a requested port without resolving its holder (a user's fixed-port
+    /// rule) makes the port consenting for whatever binds it: a source-stable
+    /// public port, linkable across every destination it talks to.
     ///
     /// # Errors
     ///
@@ -384,9 +448,11 @@ impl ConsentHandle {
             lease_cap: get(&c.lease_cap),
             no_entitlement: get(&c.no_entitlement),
             rate_limited: get(&c.rate_limited),
+            waiting_full: get(&c.waiting_full),
             exit_refused: get(&c.exit_refused),
             cooled_down: get(&c.cooled_down),
-            events_dropped: get(&c.events_dropped),
+            refusals_dropped: get(&c.refusals_dropped),
+            table_updates: get(&c.table_updates),
         }
     }
 
@@ -405,8 +471,7 @@ struct Lease<O, T> {
     started: u64,
     trigger: Trigger,
     external_port: Option<u16>,
-    /// A `Mapped` was announced for this lease, on this exit or an earlier
-    /// one: its end is announced too.
+    /// The deployer was shown it mapped, on this exit or an earlier one.
     announced: bool,
 }
 
@@ -426,24 +491,28 @@ struct LeaseEvent {
     event: NatPmpEvent,
 }
 
-/// A token bucket over authoriser calls.
+/// A token bucket.
 struct Bucket {
     tokens: f64,
+    burst: f64,
+    per_second: f64,
     at: Instant,
 }
 
 impl Bucket {
-    fn new() -> Self {
+    fn new(burst: u32, per_second: u32) -> Self {
         Self {
-            tokens: f64::from(AUTHORIZE_BURST),
+            tokens: f64::from(burst),
+            burst: f64::from(burst),
+            per_second: f64::from(per_second),
             at: Instant::now(),
         }
     }
 
     fn take(&mut self) -> bool {
         let now = Instant::now();
-        let refill = now.duration_since(self.at).as_secs_f64() * f64::from(AUTHORIZE_PER_SECOND);
-        self.tokens = (self.tokens + refill).min(f64::from(AUTHORIZE_BURST));
+        let refill = now.duration_since(self.at).as_secs_f64() * self.per_second;
+        self.tokens = (self.tokens + refill).min(self.burst);
         self.at = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -454,17 +523,109 @@ impl Bucket {
     }
 }
 
-/// What [`ConsentMapper::new`] hands back: the mapper to spawn, the handle
-/// to drive it, and its events.
-pub type MapperParts<A, S> = (
-    ConsentMapper<A, S>,
-    ConsentHandle,
-    mpsc::Receiver<ConsentEvent>,
-);
+/// Refused ports and when each may be examined again, with no eviction: one
+/// deadline per possible port (whole seconds since the mapper started), and
+/// the order they expire in.
+struct Cooldowns {
+    start: Instant,
+    until: Box<[u32]>,
+    order: VecDeque<(u16, u32)>,
+}
+
+impl Cooldowns {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            until: vec![0; usize::from(u16::MAX) + 1].into_boxed_slice(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Whole seconds since the start, from 1, so that 0 means "not cooling".
+    fn now(&self) -> u32 {
+        u32::try_from(self.start.elapsed().as_secs())
+            .unwrap_or(u32::MAX - 1)
+            .saturating_add(1)
+    }
+
+    fn cooling(&self, port: LocalPort) -> bool {
+        self.until[usize::from(port.get())] > self.now()
+    }
+
+    fn cool(&mut self, port: LocalPort, period: Duration) {
+        let secs = u32::try_from(period.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+        let until = self.now().saturating_add(secs.max(1));
+        let slot = &mut self.until[usize::from(port.get())];
+        let tracked = *slot != 0;
+        *slot = until;
+        if !tracked {
+            self.order.push_back((port.get(), until));
+        }
+    }
+
+    /// Ends every expired cooldown, calling `forget` for its port.
+    fn expire(&mut self, mut forget: impl FnMut(u16)) {
+        let now = self.now();
+        while let Some(&(port, until)) = self.order.front() {
+            if until > now {
+                break;
+            }
+            self.order.pop_front();
+            let current = self.until[usize::from(port)];
+            if current <= now {
+                self.until[usize::from(port)] = 0;
+                forget(port);
+            } else {
+                // Cooled again since: wait for the later deadline.
+                self.order.push_back((port, current));
+            }
+        }
+    }
+}
+
+/// Polls every future to completion, concurrently, in one task.
+async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut futures: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut pending = false;
+        for (future, output) in futures.iter_mut().zip(outputs.iter_mut()) {
+            if output.is_none() {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(value) => *output = Some(value),
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
+/// What [`ConsentMapper::new`] hands back.
+#[non_exhaustive]
+pub struct MapperParts<A: Authorizer, S: SlotProvider> {
+    /// The mapper: spawn [`ConsentMapper::run`].
+    pub mapper: ConsentMapper<A, S>,
+    /// Drives the mapper; dropping every clone stops it.
+    pub handle: ConsentHandle,
+    /// The live lease table.
+    pub leases: watch::Receiver<LeaseTable>,
+    /// Refusals of ports the deployer asked for.
+    pub refusals: mpsc::Receiver<Refusal>,
+}
 
 /// Holds the consenting mappings of local sockets: one refresh loop per
 /// lease over the in-tunnel transport, so the map, every renewal and the
 /// delete leave from the mapped port itself.
+///
+/// Its loop never waits on the deployer: the lease table is replaced, never
+/// queued, and a refusal the deployer is too slow to read is dropped.
 pub struct ConsentMapper<A: Authorizer, S: SlotProvider> {
     config: ConsentConfig,
     shared: Arc<Shared>,
@@ -473,7 +634,8 @@ pub struct ConsentMapper<A: Authorizer, S: SlotProvider> {
     authorizer: A,
     slots: S,
     commands: mpsc::Receiver<Command>,
-    events: mpsc::Sender<ConsentEvent>,
+    table: watch::Sender<LeaseTable>,
+    refusals: mpsc::Sender<Refusal>,
     lease_tx: mpsc::Sender<LeaseEvent>,
     lease_rx: mpsc::Receiver<LeaseEvent>,
     released_tx: mpsc::Sender<LocalPort>,
@@ -483,8 +645,12 @@ pub struct ConsentMapper<A: Authorizer, S: SlotProvider> {
     releasing: HashSet<LocalPort>,
     /// Ports asked for while their delete was on its way.
     requested_after_release: HashSet<LocalPort>,
-    cooldowns: HashMap<LocalPort, Instant>,
-    bucket: Bucket,
+    cooldowns: Cooldowns,
+    /// First-packet reports postponed by the limits, examined in order.
+    waiting: VecDeque<LocalPort>,
+    waiting_set: HashSet<LocalPort>,
+    observed_bucket: Bucket,
+    requested_bucket: Bucket,
     recent_starts: VecDeque<Instant>,
     next_generation: u64,
     next_start: u64,
@@ -492,12 +658,20 @@ pub struct ConsentMapper<A: Authorizer, S: SlotProvider> {
 }
 
 impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
-    /// A mapper on `path`, fed by its `observations`. Spawn [`Self::run`];
-    /// keep the handle and read the events.
+    /// A mapper on `path`, fed by its `observations`. Spawn [`Self::run`],
+    /// keep the handle, and read the lease table and the refusals.
+    ///
+    /// Neither receiver needs to be read for the mapper to work: an
+    /// undrained receiver delays what the deployer sees, never ownership
+    /// checks, releases, session handling or commands.
     ///
     /// # Errors
     ///
     /// [`ConfigError`] for a configuration it cannot run with.
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "the mapper comes with the handle and the receivers that drive and observe it"
+    )]
     pub fn new(
         config: ConsentConfig,
         path: &ConsentPath,
@@ -507,7 +681,8 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
     ) -> Result<MapperParts<A, S>, ConfigError> {
         let config = config.validated()?;
         let (commands_tx, commands) = mpsc::channel(COMMAND_CAPACITY);
-        let (events, events_rx) = mpsc::channel(EVENT_CAPACITY);
+        let (table, leases) = watch::channel(LeaseTable::default());
+        let (refusals_tx, refusals) = mpsc::channel(REFUSAL_CAPACITY);
         let (lease_tx, lease_rx) = mpsc::channel(LEASE_EVENT_CAPACITY);
         let (released_tx, released_rx) = mpsc::channel(MAX_LEASES * 2);
         let counters = Arc::new(Counters::default());
@@ -519,7 +694,8 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             authorizer,
             slots,
             commands,
-            events,
+            table,
+            refusals: refusals_tx,
             lease_tx,
             lease_rx,
             released_tx,
@@ -527,8 +703,11 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             leases: HashMap::new(),
             releasing: HashSet::new(),
             requested_after_release: HashSet::new(),
-            cooldowns: HashMap::new(),
-            bucket: Bucket::new(),
+            cooldowns: Cooldowns::new(),
+            waiting: VecDeque::new(),
+            waiting_set: HashSet::new(),
+            observed_bucket: Bucket::new(AUTHORIZE_BURST, AUTHORIZE_PER_SECOND),
+            requested_bucket: Bucket::new(REQUEST_BURST, REQUEST_PER_SECOND),
             recent_starts: VecDeque::new(),
             next_generation: 0,
             next_start: 0,
@@ -538,11 +717,16 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             commands: commands_tx,
             counters,
         };
-        Ok((mapper, handle, events_rx))
+        Ok(MapperParts {
+            mapper,
+            handle,
+            leases,
+            refusals,
+        })
     }
 
     /// Runs until every [`ConsentHandle`] is dropped, then releases every
-    /// lease.
+    /// lease. Never waits on the deployer.
     pub async fn run(mut self) {
         let mut session: watch::Receiver<SessionState> = self.shared.session();
         let mut state = *session.borrow_and_update();
@@ -551,6 +735,8 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             self.config.recheck_every,
         );
         recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut drain = tokio::time::interval_at(Instant::now() + DRAIN_EVERY, DRAIN_EVERY);
+        drain.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
@@ -563,7 +749,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                     state = new;
                 }
                 Some(port) = self.released_rx.recv() => self.on_released(port).await,
-                Some(event) = self.lease_rx.recv() => self.on_lease_event(event).await,
+                Some(event) = self.lease_rx.recv() => self.on_lease_event(event),
                 command = self.commands.recv() => match command {
                     None => break,
                     Some(command) => self.on_command(command).await,
@@ -575,6 +761,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                         self.shared.forget_port(port);
                     }
                 }
+                _ = drain.tick() => self.drain().await,
                 _ = recheck.tick() => self.recheck().await,
             }
         }
@@ -582,7 +769,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             self.leases.iter().map(|(p, l)| (l.started, *p)).collect();
         ports.sort_unstable_by(|a, b| b.cmp(a));
         for (_, port) in ports {
-            self.release(port, UnmapReason::Released).await;
+            self.release(port, UnmapReason::Released);
         }
     }
 
@@ -593,11 +780,10 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                 // Dropping the lease stops its loop; the exit forgets the
                 // mapping with the session.
                 self.leases.remove(&port);
-                self.lifecycle(ConsentEvent::Unmapped {
-                    port,
-                    reason: UnmapReason::TunnelDown,
-                })
-                .await;
+                self.publish_end(port, UnmapReason::TunnelDown);
+            }
+            for port in self.waiting.drain(..) {
+                self.waiting_set.remove(&port);
             }
             return;
         }
@@ -608,40 +794,50 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
 
     /// A new exit: every lease whose owner still holds its socket asks it
     /// afresh, with a server-picked port, so no public port follows the user
-    /// from exit to exit. A lease whose owner left is dropped without a
-    /// word to the new exit, which never mapped it.
+    /// from exit to exit. Owners are confirmed, and loops stopped, all at
+    /// once. A lease whose owner left is released with a delete on the new
+    /// exit, in case a request of the old loop reached it across the switch.
     async fn remap_all(&mut self) {
         let ports: Vec<LocalPort> = self.leases.keys().copied().collect();
-        for port in ports {
-            let owned = match self.leases.get(&port) {
-                Some(lease) => self.owner_holds(port, &lease.owner).await,
-                None => continue,
-            };
-            if !owned {
-                self.leases.remove(&port);
-                self.shared.forget_port(port);
-                self.lifecycle(ConsentEvent::Unmapped {
-                    port,
-                    reason: UnmapReason::OwnerGone,
-                })
-                .await;
-                continue;
+        let checks: Vec<_> = ports
+            .iter()
+            .filter_map(|port| {
+                self.leases
+                    .get(port)
+                    .map(|lease| self.owner_holds(*port, &lease.owner))
+            })
+            .collect();
+        let owned = join_all(checks).await;
+        let mut kept = Vec::new();
+        for (port, owned) in ports.into_iter().zip(owned) {
+            if owned {
+                kept.push(port);
+            } else {
+                self.release(port, UnmapReason::OwnerGone);
             }
-            let Some(lease) = self.leases.get_mut(&port) else {
+        }
+        let mut handles: Vec<RefreshLoopHandle> = kept
+            .iter()
+            .filter_map(|port| {
+                self.leases
+                    .get_mut(port)
+                    .and_then(|lease| lease.handle.take())
+            })
+            .collect();
+        join_all(handles.iter_mut().map(stop_loop).collect()).await;
+        drop(handles);
+        for port in kept {
+            let Some(lease) = self.leases.get(&port) else {
                 continue;
             };
-            if let Some(mut handle) = lease.handle.take() {
-                stop_loop(&mut handle).await;
-            }
             let generation = self.next_generation;
             self.next_generation += 1;
-            let slot = Arc::clone(&lease.slot);
             let handle = spawn_loop(
                 &self.transport,
                 &self.lease_tx,
                 self.config.lifetime_secs,
                 port,
-                slot,
+                Arc::clone(&lease.slot),
                 generation,
             );
             if let Some(lease) = self.leases.get_mut(&port) {
@@ -649,6 +845,9 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                 lease.generation = generation;
                 lease.external_port = None;
             }
+            self.publish(|table| {
+                table.leases.insert(port, LeaseState::Requesting);
+            });
         }
     }
 
@@ -663,7 +862,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             }
             Command::Release(port) => {
                 self.requested_after_release.remove(&port);
-                self.release(port, UnmapReason::Released).await;
+                self.release(port, UnmapReason::Released);
             }
             Command::SetMaxLeases(max) => {
                 self.config.max_leases = max.min(MAX_LEASES);
@@ -676,14 +875,27 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                     let Some(port) = newest else {
                         break;
                     };
-                    self.release(port, UnmapReason::Released).await;
+                    self.release(port, UnmapReason::Released);
                 }
             }
         }
     }
 
+    /// Whether a lease may start now as far as the per-minute limit goes.
+    fn may_start(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .recent_starts
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            self.recent_starts.pop_front();
+        }
+        self.recent_starts.len() < LEASE_STARTS_PER_MINUTE
+    }
+
     async fn consider(&mut self, port: LocalPort, trigger: Trigger) {
-        if self.leases.contains_key(&port) {
+        if self.leases.contains_key(&port) || self.waiting_set.contains(&port) {
             return;
         }
         if self.releasing.contains(&port) {
@@ -692,10 +904,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             }
             return;
         }
-        let now = Instant::now();
-        if trigger == Trigger::FirstPacket
-            && self.cooldowns.get(&port).is_some_and(|until| *until > now)
-        {
+        if trigger == Trigger::FirstPacket && self.cooldowns.cooling(port) {
             bump(&self.counters.cooled_down);
             return;
         }
@@ -703,17 +912,41 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             self.refuse(port, trigger, RefusalReason::LeaseCap);
             return;
         }
-        while self
-            .recent_starts
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
-        {
-            self.recent_starts.pop_front();
-        }
-        if self.recent_starts.len() >= LEASE_STARTS_PER_MINUTE || !self.bucket.take() {
-            self.defer(port, trigger);
+        let token = match trigger {
+            Trigger::FirstPacket => self.observed_bucket.take(),
+            Trigger::Requested => self.requested_bucket.take(),
+        };
+        if !self.may_start() || !token {
+            self.postpone(port, trigger);
             return;
         }
+        self.examine(port, trigger).await;
+    }
+
+    /// Examines the postponed first-packet reports, in order, as far as the
+    /// limits allow.
+    async fn drain(&mut self) {
+        self.expire_cooldowns();
+        while let Some(&port) = self.waiting.front() {
+            if !self.shared.is_up() {
+                break;
+            }
+            if self.leases.len() >= self.config.max_leases {
+                self.waiting.pop_front();
+                self.waiting_set.remove(&port);
+                self.refuse(port, Trigger::FirstPacket, RefusalReason::LeaseCap);
+                continue;
+            }
+            if !self.may_start() || !self.observed_bucket.take() {
+                break;
+            }
+            self.waiting.pop_front();
+            self.waiting_set.remove(&port);
+            self.examine(port, Trigger::FirstPacket).await;
+        }
+    }
+
+    async fn examine(&mut self, port: LocalPort, trigger: Trigger) {
         let owner =
             tokio::time::timeout(AUTHORIZER_TIMEOUT, self.authorizer.authorize(port, trigger))
                 .await
@@ -742,8 +975,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             Arc::clone(&slot),
             generation,
         );
-        self.cooldowns.remove(&port);
-        self.recent_starts.push_back(now);
+        self.recent_starts.push_back(Instant::now());
         let started = self.next_start;
         self.next_start += 1;
         self.leases.insert(
@@ -760,9 +992,12 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             },
         );
         bump(&self.counters.leases_started);
+        self.publish(|table| {
+            table.leases.insert(port, LeaseState::Requesting);
+        });
     }
 
-    async fn on_lease_event(
+    fn on_lease_event(
         &mut self,
         LeaseEvent {
             port,
@@ -782,11 +1017,11 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                 if lease.external_port != Some(external_port) {
                     lease.external_port = Some(external_port);
                     lease.announced = true;
-                    self.lifecycle(ConsentEvent::Mapped {
-                        port,
-                        external_port,
-                    })
-                    .await;
+                    self.publish(|table| {
+                        table
+                            .leases
+                            .insert(port, LeaseState::Mapped { external_port });
+                    });
                 }
             }
             NatPmpEvent::Failed { reason, .. } => {
@@ -803,36 +1038,43 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                 tracing::debug!(?reason, "consent mapping refused by the exit");
                 let (was_mapped, trigger) = (lease.announced, lease.trigger);
                 drop(lease);
-                self.cool(port, self.config.refusal_cooldown);
+                self.cooldowns.cool(port, self.config.refusal_cooldown);
                 if was_mapped {
-                    self.lifecycle(ConsentEvent::Unmapped {
-                        port,
-                        reason: UnmapReason::ExitRefused,
-                    })
-                    .await;
-                } else if trigger == Trigger::Requested {
-                    let reason = if reason == NatPmpFailureReason::Other {
-                        RefusalReason::ExitUnanswered
-                    } else {
-                        RefusalReason::ExitRefused
-                    };
-                    self.emit_refusal(ConsentEvent::Refused { port, reason });
+                    self.publish_end(port, UnmapReason::ExitRefused);
+                } else {
+                    self.publish(|table| {
+                        table.leases.remove(&port);
+                    });
+                    if trigger == Trigger::Requested {
+                        let reason = if reason == NatPmpFailureReason::Other {
+                            RefusalReason::ExitUnanswered
+                        } else {
+                            RefusalReason::ExitRefused
+                        };
+                        self.emit_refusal(port, reason);
+                    }
                 }
             }
             NatPmpEvent::RateLimited { .. } | NatPmpEvent::Cancelled => {}
         }
     }
 
+    /// Confirms every lease's owner, all at once.
     async fn recheck(&mut self) {
-        self.purge_cooldowns();
+        self.expire_cooldowns();
         let ports: Vec<LocalPort> = self.leases.keys().copied().collect();
-        for port in ports {
-            let owned = match self.leases.get(&port) {
-                Some(lease) => self.owner_holds(port, &lease.owner).await,
-                None => continue,
-            };
+        let checks: Vec<_> = ports
+            .iter()
+            .filter_map(|port| {
+                self.leases
+                    .get(port)
+                    .map(|lease| self.owner_holds(*port, &lease.owner))
+            })
+            .collect();
+        let owned = join_all(checks).await;
+        for (port, owned) in ports.into_iter().zip(owned) {
             if !owned {
-                self.release(port, UnmapReason::OwnerGone).await;
+                self.release(port, UnmapReason::OwnerGone);
             }
         }
     }
@@ -846,7 +1088,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
     /// Ends `port`'s lease: the exit is told from the mapped port, then the
     /// slot is given back. Until the delete has gone, no new lease of the
     /// port starts; after it, the port's next packet is reported again.
-    async fn release(&mut self, port: LocalPort, reason: UnmapReason) {
+    fn release(&mut self, port: LocalPort, reason: UnmapReason) {
         let Some(mut lease) = self.leases.remove(&port) else {
             return;
         };
@@ -863,8 +1105,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             drop(slot);
             let _ = released_tx.send(port).await;
         });
-        self.lifecycle(ConsentEvent::Unmapped { port, reason })
-            .await;
+        self.publish_end(port, reason);
     }
 
     async fn on_released(&mut self, port: LocalPort) {
@@ -875,20 +1116,25 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
         }
     }
 
-    /// A port the rate limits left aside: its next packet is reported again
-    /// shortly, an explicit request is told.
-    fn defer(&mut self, port: LocalPort, trigger: Trigger) {
+    /// A report the limits postponed. A first packet waits its turn in a
+    /// short list, examined in order; when the list is full its port is
+    /// forgotten at once and reports again on its next packet, so nothing is
+    /// ever silenced for having been postponed. An explicit request is told.
+    fn postpone(&mut self, port: LocalPort, trigger: Trigger) {
         bump(&self.counters.rate_limited);
         if trigger == Trigger::Requested {
-            self.emit_refusal(ConsentEvent::Refused {
-                port,
-                reason: RefusalReason::RateLimited,
-            });
+            self.emit_refusal(port, RefusalReason::RateLimited);
+        } else if self.waiting.len() < WAITING_CAPACITY {
+            self.waiting.push_back(port);
+            self.waiting_set.insert(port);
         } else {
-            self.cool(port, DEFER_FOR);
+            bump(&self.counters.waiting_full);
+            self.shared.forget_port(port);
         }
     }
 
+    /// A refusal: a first packet's port stays silent for the cooldown, an
+    /// explicit request is told.
     fn refuse(&mut self, port: LocalPort, trigger: Trigger, reason: RefusalReason) {
         let counter = match reason {
             RefusalReason::NotAuthorized => Some(&self.counters.not_authorized),
@@ -905,50 +1151,47 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
         }
         tracing::debug!(?reason, "consent mapping refused");
         if trigger == Trigger::Requested {
-            self.emit_refusal(ConsentEvent::Refused { port, reason });
+            self.emit_refusal(port, reason);
         } else {
-            self.cool(port, self.config.refusal_cooldown);
+            self.cooldowns.cool(port, self.config.refusal_cooldown);
         }
     }
 
-    /// Leaves `port` alone for `period`. Its bit in the datapath's seen set
-    /// stays up meanwhile, so its packets cost nothing more. At the bound,
-    /// the entry closest to its end leaves the table but its port stays
-    /// silent: an eviction never buys a free re-examination.
-    fn cool(&mut self, port: LocalPort, period: Duration) {
-        if self.cooldowns.len() >= MAX_COOLDOWNS
-            && !self.cooldowns.contains_key(&port)
-            && let Some(soonest) = self
-                .cooldowns
-                .iter()
-                .min_by_key(|(_, until)| **until)
-                .map(|(p, _)| *p)
-        {
-            self.cooldowns.remove(&soonest);
-        }
-        self.cooldowns.insert(port, Instant::now() + period);
-    }
-
-    fn purge_cooldowns(&mut self) {
-        let now = Instant::now();
+    fn expire_cooldowns(&mut self) {
         let shared = &self.shared;
-        self.cooldowns.retain(|port, until| {
-            let keep = *until > now;
-            if !keep {
-                shared.forget_port(*port);
+        self.cooldowns.expire(|port| {
+            if let Some(port) = LocalPort::new(port) {
+                shared.forget_port(port);
             }
-            keep
         });
     }
 
-    /// A lifecycle event: waits for room rather than drop it.
-    async fn lifecycle(&self, event: ConsentEvent) {
-        let _ = self.events.send(event).await;
+    fn publish(&self, change: impl FnOnce(&mut LeaseTable)) {
+        self.table.send_modify(|table| {
+            change(table);
+            table.version += 1;
+        });
+        bump(&self.counters.table_updates);
     }
 
-    fn emit_refusal(&self, event: ConsentEvent) {
-        if self.events.try_send(event).is_err() {
-            bump(&self.counters.events_dropped);
+    fn publish_end(&self, port: LocalPort, reason: UnmapReason) {
+        self.publish(|table| {
+            table.leases.remove(&port);
+            if table.ended.len() >= ENDED_KEPT {
+                table.ended.pop_front();
+            }
+            let version = table.version + 1;
+            table.ended.push_back(EndedLease {
+                port,
+                reason,
+                version,
+            });
+        });
+    }
+
+    fn emit_refusal(&self, port: LocalPort, reason: RefusalReason) {
+        if self.refusals.try_send(Refusal { port, reason }).is_err() {
+            bump(&self.counters.refusals_dropped);
         }
     }
 }
