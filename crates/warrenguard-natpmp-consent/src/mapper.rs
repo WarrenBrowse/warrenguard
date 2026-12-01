@@ -61,6 +61,13 @@ const LEASE_EVENT_CAPACITY: usize = 64;
 /// client's own release budget).
 const LOOP_STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// How long [`ConsentMapper::run`] waits, once its handles are gone, for the
+/// deletes it sent: a loop's stop, then one release.
+pub const RELEASE_WAIT_BOUND: Duration = Duration::from_millis(
+    LOOP_STOP_GRACE.as_millis() as u64
+        + warrenguard_natpmp_client::RELEASE_BUDGET.as_millis() as u64,
+);
+
 /// What brought a port to the mapper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -796,9 +803,13 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             self.release(port, UnmapReason::Released);
         }
         // Returns once the deletes are through, so a caller that awaits the
-        // mapper before tearing the session down does not cut them off.
+        // mapper before tearing the session down does not cut them off; and
+        // within the time a release may take, since a release task that dies
+        // never says it is done.
+        let deadline = Instant::now() + RELEASE_WAIT_BOUND;
         while !self.releasing.is_empty() {
-            let Some(port) = self.released_rx.recv().await else {
+            let Ok(Some(port)) = tokio::time::timeout_at(deadline, self.released_rx.recv()).await
+            else {
                 break;
             };
             self.releasing.remove(&port);

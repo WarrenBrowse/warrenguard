@@ -47,8 +47,8 @@ pub use mapper::{
     AUTHORIZE_BURST, AUTHORIZE_PER_SECOND, AUTHORIZER_TIMEOUT, Authorizer, ConfigError,
     ConsentConfig, ConsentHandle, ConsentMapper, DRAIN_EVERY, ENDED_KEPT, EndedLease,
     EntitlementSlot, HandleBusy, LEASE_STARTS_PER_MINUTE, LeaseState, LeaseTable, MAX_LEASES,
-    MapperCounters, MapperParts, REQUEST_BURST, REQUEST_PER_SECOND, Refusal, RefusalReason,
-    SlotProvider, Trigger, UnmapReason, WAITING_CAPACITY,
+    MapperCounters, MapperParts, RELEASE_WAIT_BOUND, REQUEST_BURST, REQUEST_PER_SECOND, Refusal,
+    RefusalReason, SlotProvider, Trigger, UnmapReason, WAITING_CAPACITY,
 };
 pub use path::{ConsentDevice, ConsentPath, Observations, PathCounters, TunnelSession};
 

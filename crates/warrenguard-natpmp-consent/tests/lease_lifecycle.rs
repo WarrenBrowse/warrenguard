@@ -934,3 +934,31 @@ async fn a_port_being_released_is_listed_until_its_slot_is_back() {
     assert!(table.borrow_and_update().releasing.is_empty());
     assert_eq!(rig.budget.free(), 5);
 }
+
+// A release task that dies never says it is done: the mapper still returns,
+// within the time a release may take.
+#[tokio::test(start_paused = true)]
+async fn the_mapper_returns_even_when_a_release_task_dies() {
+    let mut rig = rig(
+        config(),
+        TableAuthorizer::allowing(&[47_001]),
+        Budget::new(5),
+        grant(),
+        true,
+    );
+    rig.app_sends_from(47_001);
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Mapped { .. })
+    ));
+    rig.budget
+        .panic_on_return
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    rig.handle = None;
+    let bound = warrenguard_natpmp_consent::RELEASE_WAIT_BOUND + Duration::from_millis(100);
+    tokio::time::timeout(bound, &mut rig.mapper)
+        .await
+        .expect("the mapper ends within its bound")
+        .expect("no panic in the mapper itself");
+}

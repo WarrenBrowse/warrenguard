@@ -255,6 +255,8 @@ pub(crate) struct Budget {
     pub(crate) free: Arc<AtomicUsize>,
     pub(crate) refused: Arc<AtomicUsize>,
     next: Arc<AtomicUsize>,
+    /// A slot given back panics: the release task that drops it dies.
+    pub(crate) panic_on_return: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Budget {
@@ -263,6 +265,7 @@ impl Budget {
             free: Arc::new(AtomicUsize::new(slots)),
             refused: Arc::default(),
             next: Arc::default(),
+            panic_on_return: Arc::default(),
         }
     }
 
@@ -289,6 +292,10 @@ impl EntitlementSlot for Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.budget.free.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !self.budget.panic_on_return.load(Ordering::SeqCst),
+            "a release task dies"
+        );
     }
 }
 
