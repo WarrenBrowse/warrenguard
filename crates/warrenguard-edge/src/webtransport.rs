@@ -90,7 +90,9 @@ pub fn quarter_stream_id(session_id: u64) -> u64 {
 /// node hands to `Connection::send_datagram`.
 #[must_use]
 pub fn encode_datagram(session_id: u64, payload: &[u8]) -> Vec<u8> {
-    let mut out = varint::encode(quarter_stream_id(session_id));
+    let qsid = quarter_stream_id(session_id);
+    let mut out = Vec::with_capacity(varint::encoded_len(qsid) + payload.len());
+    varint::encode_into(&mut out, qsid);
     out.extend_from_slice(payload);
     out
 }
@@ -170,6 +172,15 @@ mod tests {
         // Session id 4 -> quarter-stream-id 1 -> single byte 0x01 prefix.
         let dgram = encode_datagram(4, b"DATA");
         assert_eq!(dgram, vec![0x01, b'D', b'A', b'T', b'A']);
+    }
+
+    /// One allocation of the exact size per datagram: this runs on every
+    /// downlink packet the edge relays to a browser.
+    #[test]
+    fn datagram_is_built_in_one_buffer_of_its_exact_size() {
+        let dgram = encode_datagram(0x400, &[0x45; 1300]);
+        assert_eq!(dgram.len(), 2 + 1300);
+        assert_eq!(dgram.capacity(), dgram.len());
     }
 
     #[test]

@@ -27,14 +27,38 @@ pub fn decode(input: &[u8]) -> Option<(u64, usize)> {
 /// Panics if `value` exceeds the 62-bit maximum (`2^62 - 1`), which cannot be
 /// represented by the encoding.
 pub fn encode(value: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded_len(value));
+    encode_into(&mut out, value);
+    out
+}
+
+/// Bytes [`encode`] produces for `value`, so a caller can size one buffer for
+/// a header and the payload behind it.
+pub(crate) const fn encoded_len(value: u64) -> usize {
     if value < (1 << 6) {
-        vec![value as u8]
+        1
     } else if value < (1 << 14) {
-        ((value as u16) | 0x4000).to_be_bytes().to_vec()
+        2
     } else if value < (1 << 30) {
-        ((value as u32) | 0x8000_0000).to_be_bytes().to_vec()
+        4
+    } else {
+        8
+    }
+}
+
+/// Appends the [`encode`] bytes of `value` to `out`.
+///
+/// # Panics
+/// Same as [`encode`].
+pub(crate) fn encode_into(out: &mut Vec<u8>, value: u64) {
+    if value < (1 << 6) {
+        out.push(value as u8);
+    } else if value < (1 << 14) {
+        out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else if value < (1 << 30) {
+        out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
     } else if value < (1 << 62) {
-        (value | 0xC000_0000_0000_0000).to_be_bytes().to_vec()
+        out.extend_from_slice(&(value | 0xC000_0000_0000_0000).to_be_bytes());
     } else {
         panic!("value exceeds the 62-bit varint maximum");
     }
@@ -61,6 +85,32 @@ mod tests {
             assert_eq!(decoded, v, "value {v}");
             assert_eq!(used, bytes.len(), "consumed all of {v}'s encoding");
         }
+    }
+
+    #[test]
+    fn encode_into_appends_what_encode_returns_and_encoded_len_counts_it() {
+        for v in [
+            0u64,
+            63,
+            64,
+            0x3fff,
+            0x4000,
+            0x3fff_ffff,
+            0x4000_0000,
+            (1 << 62) - 1,
+        ] {
+            let mut out = vec![0xaa];
+            encode_into(&mut out, v);
+            assert_eq!(out[0], 0xaa, "existing bytes are kept");
+            assert_eq!(out[1..], encode(v)[..], "value {v}");
+            assert_eq!(encoded_len(v), encode(v).len(), "value {v}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "62-bit varint maximum")]
+    fn encode_into_refuses_a_value_past_62_bits() {
+        encode_into(&mut Vec::new(), 1 << 62);
     }
 
     #[test]

@@ -118,6 +118,11 @@ toml = { workspace = true }
 # JSON for /v2 descriptor backward-compat tests (legacy descriptors stored as
 # JSON in some operator tooling).
 serde_json = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "frame_codec"
+harness = false
 
 [lints]
 workspace = true

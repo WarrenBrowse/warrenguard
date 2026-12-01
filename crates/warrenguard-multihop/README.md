@@ -33,6 +33,28 @@ the post-quantum `/v2` suite (X-Wing hybrid KEM, `wire_format_v2` /
 The control-message codec on top has its own version line (currently
 v3, DAITA echo) pinned by `vectors/control.json`.
 
+### The frame codec is hand-written on purpose
+
+`WarrenMultihopFrame` and `WarrenMultihopFrameV2` keep their serde derives,
+but `encode` and `decode` do not use them: `src/wire_codec.rs` writes and
+reads the postcard wire format directly. Through the derive, postcard handles
+each payload byte as one sequence element (a serializer push per byte into a
+growing vector, a visitor call per byte on decode), which cost 0.7 to 0.9 µs
+per full-MTU frame on each side against about 40 ns by slice copy, on every
+packet of every client and exit. Those figures are criterion medians on an
+Apple M2 Ultra under load from CI VMs, from:
+
+```sh
+./scripts/dev/cargo-test-nofw.sh bench -p warrenguard-multihop --features pq-hpke \
+  --bench frame_codec -- codec_
+```
+
+The bytes and the rejections, down to the `postcard::Error` value and the
+order in which fields fail, are those of postcard: the derive-driven encoder and decoder are kept in that module's tests
+as the oracle, compared over random, damaged and boundary inputs. Do not
+replace the codec by the derive; change both only together, against the oracle
+and the vectors.
+
 Regenerate the vectors with:
 
 ```sh

@@ -22,7 +22,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use hkdf::Hkdf;
 use rand_core::{CryptoRng, RngCore};
 use sha2::Sha256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::errors::MultihopError;
 use crate::session::ExitId;
@@ -76,38 +76,82 @@ fn pq_export_info_reverse(epoch: u32, seq: u64) -> [u8; PQ_AAD_PREFIX_LEN + 4 + 
     info
 }
 
-/// Derive a per-packet key from the X-Wing shared secret via HKDF-SHA256.
+/// The HKDF-SHA256 pseudorandom key of one epoch:
+/// `PRK = HKDF-Extract(salt = WARREN_PQ_HPKE_SALT_V2, ikm = ss)`.
 ///
-/// PRK = HKDF-Extract(salt = [`WARREN_PQ_HPKE_SALT_V2`], ikm = ss); the
-/// per-packet key is HKDF-Expand(PRK, info). The derived key is written into
-/// `out`; the caller zeroizes it after use.
-fn derive_per_packet_key(ss: &XWingSharedSecret, info: &[u8], out: &mut [u8; PER_PACKET_KEY_LEN]) {
-    let hk = Hkdf::<Sha256>::new(Some(WARREN_PQ_HPKE_SALT_V2), ss.as_bytes());
-    // `expand` only errors on an absurd output length (> 255*32); 32 is fine.
+/// The extract depends only on the salt and the epoch's X-Wing shared secret,
+/// so it runs once when the epoch's session is built instead of on every
+/// packet. A session keeps this value in place of the shared secret, which
+/// nothing else reads: one epoch secret in memory, for the epoch's lifetime,
+/// zeroized on drop. No `Clone`, no `Debug`.
+#[derive(ZeroizeOnDrop)]
+struct EpochPrk([u8; 32]);
+
+const _: () = {
+    const fn zeroized_on_drop<T: ZeroizeOnDrop>() {}
+    zeroized_on_drop::<EpochPrk>();
+};
+
+impl EpochPrk {
+    /// The epoch key of a session established on `ss`. Consumes the shared
+    /// secret, which is zeroized as it drops here.
+    fn new(ss: XWingSharedSecret) -> Self {
+        let prk = Self::extract(WARREN_PQ_HPKE_SALT_V2, ss.as_bytes());
+        // Taken by value so the session can never keep the shared secret next
+        // to the key derived from it.
+        drop(ss);
+        prk
+    }
+
+    fn extract(salt: &[u8], ikm: &[u8; 32]) -> Self {
+        // Filled in place, so no second named copy of the key sits on the
+        // stack. The PRK-keyed `Hkdf` that `extract` also returns is dropped
+        // here without zeroizing, a residue the `hkdf` crate leaves (docs/90-PQ-HPKE-XWING.md).
+        let mut this = Self([0u8; 32]);
+        let (mut prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
+        this.0.copy_from_slice(&prk);
+        prk.as_mut_slice().zeroize();
+        this
+    }
+}
+
+/// Derive a per-packet key from the epoch key: `HKDF-Expand(PRK, info)`, the
+/// same output as a full HKDF from the shared secret. The derived key is
+/// written into `out`; the caller zeroizes it after use.
+///
+/// # Panics
+///
+/// Never: `from_prk` refuses only a PRK shorter than the 32-byte SHA-256
+/// output, and `expand` only an output longer than 255 * 32 bytes, and both
+/// lengths are fixed at 32 here.
+fn derive_per_packet_key(prk: &EpochPrk, info: &[u8], out: &mut [u8; PER_PACKET_KEY_LEN]) {
+    // Rebuilt per packet on purpose: a cached keyed `Hkdf` would hold an
+    // unzeroized key-equivalent HMAC midstate for the whole epoch (docs/90-PQ-HPKE-XWING.md).
+    let hk = Hkdf::<Sha256>::from_prk(&prk.0).expect("see # Panics: a 32-byte PRK");
     hk.expand(info, out)
-        .expect("32-byte HKDF-SHA256 expand is always within the output-length bound");
+        .expect("see # Panics: a 32-byte output");
 }
 
 fn zero_key_array(buf: &mut [u8; PER_PACKET_KEY_LEN]) {
     buf.zeroize();
 }
 
-/// Retained previous-epoch X-Wing secret for the rekey overlap window (mirror
+/// Retained previous-epoch key for the rekey overlap window (mirror
 /// of the classical `PendingOldEpoch`). Keeps `encapsulated_key` alongside
-/// `ss` so [`PqClientSession::seal_pending_old_epoch`] can stamp a DATA frame
+/// `prk` so [`PqClientSession::seal_pending_old_epoch`] can stamp a DATA frame
 /// with the OLD epoch's `ct_X`: the exit's session cache is keyed by
 /// `encapsulated_key`, so a frame sealed under the new epoch's key would miss
 /// the old, already-established cache entry even if the AAD/key derivation
-/// used the right shared secret.
+/// used the right epoch key.
 struct PqPendingOldEpoch {
-    ss: XWingSharedSecret,
+    prk: EpochPrk,
     encapsulated_key: [u8; 32],
     epoch: u32,
 }
 
 /// Sender (client) side of a `/v2` post-quantum multihop session.
 pub struct PqClientSession {
-    ss: XWingSharedSecret,
+    prk: EpochPrk,
     exit_id: ExitId,
     encapsulated_key: [u8; 32],
     pq_ct: Vec<u8>,
@@ -163,7 +207,7 @@ impl PqClientSession {
         epoch: u32,
     ) -> Self {
         Self {
-            ss,
+            prk: EpochPrk::new(ss),
             exit_id,
             encapsulated_key: *ct.x25519_ct(),
             pq_ct: ct.mlkem_ct().to_vec(),
@@ -199,7 +243,7 @@ impl PqClientSession {
     }
 
     /// Rotate the X-Wing session: fresh encapsulation against the same
-    /// recipient, `epoch += 1`, and the previous shared secret is moved into
+    /// recipient, `epoch += 1`, and the previous epoch key is moved into
     /// the overlap slot so [`Self::open_response`] can still decode in-flight
     /// old-epoch reverse frames. Returns the new `(encapsulated_key, pq_ct)` to
     /// place on the new epoch's setup frame.
@@ -221,11 +265,11 @@ impl PqClientSession {
         let new_encapsulated_key = *ct.x25519_ct();
         let new_pq_ct = ct.mlkem_ct().to_vec();
 
-        let old_ss = std::mem::replace(&mut self.ss, ss);
+        let old_prk = std::mem::replace(&mut self.prk, EpochPrk::new(ss));
         let old_encapsulated_key =
             std::mem::replace(&mut self.encapsulated_key, new_encapsulated_key);
         self.pending_old_epoch = Some(PqPendingOldEpoch {
-            ss: old_ss,
+            prk: old_prk,
             encapsulated_key: old_encapsulated_key,
             epoch: self.epoch,
         });
@@ -290,7 +334,7 @@ impl PqClientSession {
         pq_ct: Vec<u8>,
     ) -> Result<WarrenMultihopFrameV2, MultihopError> {
         Self::seal_with(
-            &self.ss,
+            &self.prk,
             self.encapsulated_key,
             &self.exit_id,
             payload,
@@ -307,7 +351,7 @@ impl PqClientSession {
     /// instead of being oversized with `pq_ct`: the new epoch bootstraps on
     /// its own dedicated small setup frame instead (see
     /// [`Self::seal_setup`]). Mirrors [`Self::seal`] (no `pq_ct`), but under
-    /// the pending epoch's shared secret and `encapsulated_key` rather than
+    /// the pending epoch's key and `encapsulated_key` rather than
     /// the current one, so the frame lands in the exit's cache entry for the
     /// OLD epoch rather than missing (or worse, colliding with) the NEW one.
     ///
@@ -329,7 +373,7 @@ impl PqClientSession {
                 "no pending old epoch to seal a DATA frame under",
             ))?;
         Self::seal_with(
-            &pending.ss,
+            &pending.prk,
             pending.encapsulated_key,
             &self.exit_id,
             payload,
@@ -341,7 +385,7 @@ impl PqClientSession {
 
     #[allow(clippy::too_many_arguments)]
     fn seal_with(
-        ss: &XWingSharedSecret,
+        prk: &EpochPrk,
         encapsulated_key: [u8; 32],
         exit_id: &ExitId,
         payload: &[u8],
@@ -350,7 +394,7 @@ impl PqClientSession {
         pq_ct: Vec<u8>,
     ) -> Result<WarrenMultihopFrameV2, MultihopError> {
         let mut key = [0u8; PER_PACKET_KEY_LEN];
-        derive_per_packet_key(ss, &pq_export_info(epoch, seq), &mut key);
+        derive_per_packet_key(prk, &pq_export_info(epoch, seq), &mut key);
         let aad = pq_compose_aad(exit_id, epoch, seq);
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
@@ -392,24 +436,24 @@ impl PqClientSession {
                 expected: WARREN_HPKE_VERSION_V2,
             });
         }
-        let ss = if frame.epoch == self.epoch {
-            &self.ss
+        let prk = if frame.epoch == self.epoch {
+            &self.prk
         } else if let Some(pending) = &self.pending_old_epoch {
             if pending.epoch == frame.epoch {
-                &pending.ss
+                &pending.prk
             } else {
                 return Err(MultihopError::PqAead);
             }
         } else {
             return Err(MultihopError::PqAead);
         };
-        open_with_ss(ss, &self.exit_id, frame, true)
+        open_with_prk(prk, &self.exit_id, frame, true)
     }
 }
 
 /// Receiver (exit) side of a `/v2` post-quantum multihop session.
 pub struct PqExitSession {
-    ss: XWingSharedSecret,
+    prk: EpochPrk,
     exit_id: ExitId,
     encapsulated_key: [u8; 32],
 }
@@ -433,7 +477,7 @@ impl PqExitSession {
         let ct = XWingCiphertext::from_wire_parts(pq_ct, *encapsulated_key)?;
         let ss = xwing_decapsulate(secret, &ct)?;
         Ok(Self {
-            ss,
+            prk: EpochPrk::new(ss),
             exit_id,
             encapsulated_key: *encapsulated_key,
         })
@@ -462,7 +506,7 @@ impl PqExitSession {
                 expected: WARREN_HPKE_VERSION_V2,
             });
         }
-        open_with_ss(&self.ss, &self.exit_id, frame, false)
+        open_with_prk(&self.prk, &self.exit_id, frame, false)
     }
 
     /// Seal a reverse-direction (exit -> client) `/v2` frame. Steady-state:
@@ -480,7 +524,7 @@ impl PqExitSession {
         seq: u64,
     ) -> Result<WarrenMultihopFrameV2, MultihopError> {
         let mut key = [0u8; PER_PACKET_KEY_LEN];
-        derive_per_packet_key(&self.ss, &pq_export_info_reverse(epoch, seq), &mut key);
+        derive_per_packet_key(&self.prk, &pq_export_info_reverse(epoch, seq), &mut key);
         let aad = pq_compose_aad(&self.exit_id, epoch, seq);
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
@@ -508,8 +552,8 @@ impl PqExitSession {
 /// Shared open path. `reverse = true` uses the reverse direction tag (a client
 /// opening an exit reply); `reverse = false` the forward info (an exit opening a
 /// client frame). Decrypts into an owned buffer.
-fn open_with_ss(
-    ss: &XWingSharedSecret,
+fn open_with_prk(
+    prk: &EpochPrk,
     exit_id: &ExitId,
     frame: &WarrenMultihopFrameV2,
     reverse: bool,
@@ -520,7 +564,7 @@ fn open_with_ss(
         pq_export_info(frame.epoch, frame.seq).to_vec()
     };
     let mut key = [0u8; PER_PACKET_KEY_LEN];
-    derive_per_packet_key(ss, &info, &mut key);
+    derive_per_packet_key(prk, &info, &mut key);
     let aad = pq_compose_aad(exit_id, frame.epoch, frame.seq);
 
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
@@ -565,6 +609,157 @@ mod tests {
         let exit = PqExitSession::new(&sk, &client.encapsulated_key(), client.pq_ct(), exit_id)
             .expect("exit");
         (client, exit)
+    }
+
+    /// The per-packet derivation as it was before the per-epoch key: a full
+    /// HKDF (extract then expand) from the shared secret on every packet. Kept
+    /// as the oracle the cached derivation must match bit for bit.
+    fn oracle_key(salt: &[u8], ikm: &[u8; 32], info: &[u8]) -> [u8; PER_PACKET_KEY_LEN] {
+        let mut out = [0u8; PER_PACKET_KEY_LEN];
+        Hkdf::<Sha256>::new(Some(salt), ikm)
+            .expand(info, &mut out)
+            .expect("32-byte expand");
+        out
+    }
+
+    /// `(ciphertext, tag)` of `payload` sealed with the oracle key: what a
+    /// session holding `ss` produced before the per-epoch key existed.
+    fn oracle_seal(
+        ss: &XWingSharedSecret,
+        exit_id: &ExitId,
+        epoch: u32,
+        seq: u64,
+        payload: &[u8],
+        reverse: bool,
+    ) -> (Vec<u8>, [u8; 16]) {
+        let info: Vec<u8> = if reverse {
+            pq_export_info_reverse(epoch, seq).to_vec()
+        } else {
+            pq_export_info(epoch, seq).to_vec()
+        };
+        let key = oracle_key(WARREN_PQ_HPKE_SALT_V2, ss.as_bytes(), &info);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let mut buf = payload.to_vec();
+        let tag = cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&NONCE_ZERO_12),
+                &pq_compose_aad(exit_id, epoch, seq),
+                &mut buf,
+            )
+            .expect("seal");
+        (buf, tag.into())
+    }
+
+    fn assert_oracle_sealed(
+        frame: &WarrenMultihopFrameV2,
+        ss: &XWingSharedSecret,
+        payload: &[u8],
+        reverse: bool,
+    ) {
+        let (ct, tag) = oracle_seal(ss, &frame.exit_id, frame.epoch, frame.seq, payload, reverse);
+        assert_eq!(
+            (frame.ciphertext.as_slice(), frame.aead_tag),
+            (ct.as_slice(), tag),
+            "epoch {} seq {} reverse {reverse}: sealed with a key the oracle does not derive",
+            frame.epoch,
+            frame.seq
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 2048, ..Default::default() })]
+
+        /// Expand from the per-epoch key equals extract-then-expand from the
+        /// secret, for any salt, secret, epoch, packet number and direction.
+        #[test]
+        fn per_epoch_key_derives_the_oracle_key(
+            salt in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=80),
+            ikm in proptest::prelude::any::<[u8; 32]>(),
+            epoch in proptest::prop_oneof![proptest::prelude::Just(0u32), proptest::prelude::Just(u32::MAX), proptest::prelude::any::<u32>()],
+            seq in proptest::prop_oneof![proptest::prelude::Just(0u64), proptest::prelude::Just(u64::MAX), proptest::prelude::any::<u64>()],
+            reverse in proptest::prelude::any::<bool>(),
+        ) {
+            let info: Vec<u8> = if reverse {
+                pq_export_info_reverse(epoch, seq).to_vec()
+            } else {
+                pq_export_info(epoch, seq).to_vec()
+            };
+            let mut key = [0u8; PER_PACKET_KEY_LEN];
+            derive_per_packet_key(&EpochPrk::extract(&salt, &ikm), &info, &mut key);
+            proptest::prop_assert_eq!(key, oracle_key(&salt, &ikm, &info));
+        }
+    }
+
+    /// Every packet a client and an exit seal across a rekey, in both
+    /// directions, is sealed under the key the per-packet oracle derives from
+    /// that packet's epoch secret: the first and last packet of epoch 0, the
+    /// old-epoch DATA sealed during the overlap, and the first packets of
+    /// epoch 1. Each side opens what the other sealed under either epoch.
+    #[test]
+    fn every_packet_across_a_rekey_matches_the_oracle() {
+        let (sk, pk) =
+            XWingRecipientSecretKey::derive_deterministic(&[1u8; 32], &[2u8; 32], &[3u8; 32]);
+        let exit_id = ExitId::from_bytes([0x6d; 16]);
+        let (m0, x0) = ([0x10u8; 32], [0x20u8; 32]);
+        let mut client =
+            PqClientSession::new_deterministic(&pk, exit_id, &m0, &x0).expect("client");
+        let (ct0, ss0) = xwing_encapsulate(&pk, &m0, &x0).expect("encaps epoch 0");
+        let exit0 = PqExitSession::new(&sk, ct0.x25519_ct(), ct0.mlkem_ct(), exit_id)
+            .expect("exit epoch 0");
+
+        let first = client.seal_setup(b"first of epoch 0", 0, 0).expect("seal");
+        assert_oracle_sealed(&first, &ss0, b"first of epoch 0", false);
+        let last = client
+            .seal(b"last of epoch 0", 0, u64::MAX - 1)
+            .expect("seal");
+        assert_oracle_sealed(&last, &ss0, b"last of epoch 0", false);
+        assert_eq!(exit0.open(&last).expect("exit opens"), b"last of epoch 0");
+        let reply0 = exit0.seal_response(b"reply epoch 0", 0, 9).expect("seal");
+        assert_oracle_sealed(&reply0, &ss0, b"reply epoch 0", true);
+
+        // Replay the RNG draws `rekey` makes, to learn the epoch 1 secret.
+        let mut rng = ChaCha20Rng::seed_from_u64(31);
+        let mut probe = rng.clone();
+        let (mut m1, mut x1) = ([0u8; 32], [0u8; 32]);
+        probe.fill_bytes(&mut m1);
+        probe.fill_bytes(&mut x1);
+        let (ct1, ss1) = xwing_encapsulate(&pk, &m1, &x1).expect("encaps epoch 1");
+        client.rekey(&pk, &mut rng).expect("rekey");
+        assert_eq!(client.encapsulated_key(), *ct1.x25519_ct());
+        let exit1 = PqExitSession::new(&sk, ct1.x25519_ct(), ct1.mlkem_ct(), exit_id)
+            .expect("exit epoch 1");
+
+        let overlap = client
+            .seal_pending_old_epoch(b"old epoch during overlap", u64::MAX)
+            .expect("seal");
+        assert_eq!(overlap.epoch, 0);
+        assert_oracle_sealed(&overlap, &ss0, b"old epoch during overlap", false);
+        assert_eq!(
+            exit0.open(&overlap).expect("old exit opens"),
+            b"old epoch during overlap"
+        );
+        let next = client.seal_setup(b"first of epoch 1", 1, 0).expect("seal");
+        assert_oracle_sealed(&next, &ss1, b"first of epoch 1", false);
+        assert_eq!(
+            exit1.open(&next).expect("new exit opens"),
+            b"first of epoch 1"
+        );
+        let reply1 = exit1.seal_response(b"reply epoch 1", 1, 0).expect("seal");
+        assert_oracle_sealed(&reply1, &ss1, b"reply epoch 1", true);
+
+        assert_eq!(
+            client.open_response(&reply0).expect("overlap open"),
+            b"reply epoch 0"
+        );
+        assert_eq!(
+            client.open_response(&reply1).expect("open"),
+            b"reply epoch 1"
+        );
+        client.prune_pending_old_epoch();
+        assert!(matches!(
+            client.open_response(&reply0),
+            Err(MultihopError::PqAead)
+        ));
     }
 
     #[test]

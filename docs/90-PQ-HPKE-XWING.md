@@ -108,6 +108,30 @@ Secret hygiene: `XWingSharedSecret` and the ML-KEM decapsulation key are
 zeroize-on-drop; per-packet keys and the encaps randomness are zeroized after
 use; no secret-bearing type derives `Debug`.
 
+Per-epoch key: a session does not keep the X-Wing shared secret. When an epoch
+is established (session creation on either side, and each client rekey) it runs
+`PRK = HKDF-Extract(WARREN_PQ_HPKE_SALT_V2, ss)` once, keeps `PRK` in
+`EpochPrk` (zeroize-on-drop, no `Clone`, no `Debug`) in place of `ss`, and
+derives each per-packet key by `HKDF-Expand(PRK, info)` alone, which takes the
+SHA-256 work per packet from 8 block compressions to 4. HKDF-Extract is a
+deterministic function of the salt and `ss`, both constant for the epoch, so
+caching its output changes no key and no wire byte (the oracle tests in
+`pq_session.rs` and the `/v2` vectors pin this). `PRK` replaces `ss` for
+exactly the lifetime `ss` had and nothing else ever read `ss`, so the session
+holds one secret per epoch, zeroized when the epoch is dropped or pruned. The
+per-epoch forward secrecy is therefore unchanged: a rekey moves the old `PRK`
+into the overlap slot and the prune drops it, as both did with the old `ss`.
+
+What is not zeroized: the `hkdf` crate's HMAC states. The PRK-keyed `Hkdf`
+built at the extract, and the one built from `PRK` for every per-packet expand,
+are dropped without zeroizing and leave key-equivalent HMAC midstates on the
+stack until later calls overwrite them; so do the moves of `EpochPrk` itself.
+This is short-lived stack residue, and the code before the per-epoch key left
+the same residue, from a full HKDF on every packet. For that reason the keyed
+`Hkdf` is rebuilt per packet rather than cached in the session: cached, its
+midstate would stay in memory, unzeroized, for the whole epoch. Cache it only
+with an HMAC whose state zeroizes on drop.
+
 ## The relay is version-agnostic: it routes and loads `/v2` (and PQ)
 
 The relay (`crates/warrenguard-relay`) never decrypts the HPKE payload and

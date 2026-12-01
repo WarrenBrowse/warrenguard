@@ -53,6 +53,7 @@ pub mod route_admission;
 mod session;
 mod setup;
 mod token_refusal;
+mod wire_codec;
 mod wire_format;
 // The `/v2` PQ frame struct is wire, not crypto: it decodes on every build so
 // a classical-only node recognizes (and cleanly refuses) a PQ frame instead of

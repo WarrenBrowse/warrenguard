@@ -6,7 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use warrenguard_wire::EXIT_ID_LEN;
+
 use crate::errors::MultihopError;
+use crate::wire_codec::{Reader, bytes_len, push_bytes, push_varint, varint_len};
 use crate::{WARREN_HPKE_VERSION_V1, session::ExitId};
 
 /// Wire version byte exposed at module scope for `pub use` re-export from
@@ -61,15 +64,41 @@ pub struct WarrenMultihopFrame {
 }
 
 impl WarrenMultihopFrame {
-    /// Serialize the frame to postcard bytes.
+    /// Serialize the frame to postcard bytes, in one allocation of the exact
+    /// encoded size.
     ///
     /// # Errors
     ///
-    /// Returns [`MultihopError::Decode`] if the underlying postcard encoder
-    /// fails (out-of-memory only in practice; the frame fields are bounded
-    /// at construction time).
+    /// None: the `Result` is kept so callers written against the postcard
+    /// encoder, which could fail, need no change.
     pub fn encode(&self) -> Result<Vec<u8>, MultihopError> {
-        postcard::to_stdvec(self).map_err(MultihopError::from)
+        // Every field named: a field added to the struct fails to compile here
+        // until it is counted and written, as it already does in `decode`.
+        let Self {
+            version,
+            exit_id,
+            epoch,
+            seq,
+            encapsulated_key,
+            aead_tag,
+            ciphertext,
+        } = self;
+        let len = 1
+            + EXIT_ID_LEN
+            + varint_len(u64::from(*epoch))
+            + varint_len(*seq)
+            + encapsulated_key.len()
+            + aead_tag.len()
+            + bytes_len(ciphertext.len());
+        let mut out = Vec::with_capacity(len);
+        out.push(*version);
+        out.extend_from_slice(exit_id.as_bytes());
+        push_varint(&mut out, u64::from(*epoch));
+        push_varint(&mut out, *seq);
+        out.extend_from_slice(encapsulated_key);
+        out.extend_from_slice(aead_tag);
+        push_bytes(&mut out, ciphertext);
+        Ok(out)
     }
 
     /// Decode a postcard-encoded frame and reject mismatched versions.
@@ -88,11 +117,21 @@ impl WarrenMultihopFrame {
                 postcard::Error::DeserializeUnexpectedEnd,
             ));
         }
-        // `take_from_bytes` (not `from_bytes`) so trailing bytes after a valid
-        // frame are rejected rather than silently ignored (frame malleability).
-        let (frame, rest): (Self, &[u8]) =
-            postcard::take_from_bytes(bytes).map_err(MultihopError::from)?;
-        if !rest.is_empty() {
+        // Fields in declaration order, so the first malformed one decides the
+        // error, as it did when postcard drove the serde derive.
+        let mut input = Reader::new(bytes);
+        let frame = Self {
+            version: input.u8()?,
+            exit_id: ExitId::from_bytes(input.array()?),
+            epoch: input.varint_u32()?,
+            seq: input.varint_u64()?,
+            encapsulated_key: input.array()?,
+            aead_tag: input.array()?,
+            ciphertext: input.bytes()?,
+        };
+        // Trailing bytes after a valid frame are rejected rather than silently
+        // ignored (frame malleability).
+        if !input.is_empty() {
             return Err(MultihopError::TrailingBytes);
         }
         if frame.version != WARREN_HPKE_VERSION {
@@ -110,8 +149,8 @@ impl WarrenMultihopFrame {
 ///
 /// # Errors
 ///
-/// Propagates the underlying postcard encoder error via
-/// [`MultihopError::Decode`].
+/// None: [`WarrenMultihopFrame::encode`] cannot fail; the `Result` is kept for
+/// callers written against the earlier postcard encoder.
 pub fn encode_frame(frame: &WarrenMultihopFrame) -> Result<Vec<u8>, MultihopError> {
     frame.encode()
 }

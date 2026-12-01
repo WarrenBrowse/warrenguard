@@ -235,8 +235,12 @@ fn percent_decode(input: &str) -> Option<String> {
 /// payload (RFC 9297 section 2.1, RFC 9298 section 5).
 #[must_use]
 pub fn encode_datagram(session_id: u64, payload: &[u8]) -> Vec<u8> {
-    let mut out = varint::encode(session_id >> 2);
-    out.extend_from_slice(&varint::encode(CONNECT_UDP_CONTEXT_ID));
+    let qsid = session_id >> 2;
+    let mut out = Vec::with_capacity(
+        varint::encoded_len(qsid) + varint::encoded_len(CONNECT_UDP_CONTEXT_ID) + payload.len(),
+    );
+    varint::encode_into(&mut out, qsid);
+    varint::encode_into(&mut out, CONNECT_UDP_CONTEXT_ID);
     out.extend_from_slice(payload);
     out
 }
@@ -461,6 +465,15 @@ mod tests {
             encode_datagram(8, b"UDP"),
             vec![0x02, 0x00, b'U', b'D', b'P']
         );
+    }
+
+    /// One allocation of the exact size per datagram: the CONNECT-UDP client
+    /// sends every tunnelled packet through here.
+    #[test]
+    fn datagram_is_built_in_one_buffer_of_its_exact_size() {
+        let encoded = encode_datagram(0x400, &[0x45; 1300]);
+        assert_eq!(encoded.len(), 2 + 1 + 1300);
+        assert_eq!(encoded.capacity(), encoded.len());
     }
 
     #[test]
