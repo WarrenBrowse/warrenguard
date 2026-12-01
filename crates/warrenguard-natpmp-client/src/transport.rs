@@ -80,7 +80,7 @@ impl KernelSocketTransport {
 struct KernelFlow(UdpSocket);
 
 impl GatewayTransport for KernelSocketTransport {
-    fn open(&self, _internal_port: u16) -> BoxFuture<'_, io::Result<Box<dyn GatewayFlow>>> {
+    fn open(&self, internal_port: u16) -> BoxFuture<'_, io::Result<Box<dyn GatewayFlow>>> {
         Box::pin(async move {
             let local = match self.bind_addr {
                 Some(ip) => SocketAddr::from((ip, 0)),
@@ -89,12 +89,43 @@ impl GatewayTransport for KernelSocketTransport {
                     SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
                 },
             };
-            let sock = UdpSocket::bind(local).await?;
+            let sock = bind_away_from(internal_port, || UdpSocket::bind(local)).await?;
             sock.connect(self.server).await?;
             let flow: Box<dyn GatewayFlow> = Box::new(KernelFlow(sock));
             Ok(flow)
         })
     }
+}
+
+/// How many ephemeral sockets the kernel path draws before it gives up on
+/// one whose port differs from the mapped port.
+const DISTINCT_PORT_ATTEMPTS: usize = 4;
+
+/// A socket from `bind` whose port is not `internal_port`.
+///
+/// A server that reads a request leaving from the mapped port as the
+/// requester's proof that it holds the mapped socket would take a request
+/// that happened to get that port from the kernel as consent, for a rule
+/// that never asked for it. A socket that drew the mapped port is held while
+/// the next one is drawn, so the kernel cannot hand it out again; past
+/// [`DISTINCT_PORT_ATTEMPTS`] the exchange fails rather than send from it.
+async fn bind_away_from<F, Fut>(internal_port: u16, mut bind: F) -> io::Result<UdpSocket>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<UdpSocket>>,
+{
+    let mut drawn = Vec::new();
+    for _ in 0..DISTINCT_PORT_ATTEMPTS {
+        let sock = bind().await?;
+        if internal_port == 0 || sock.local_addr()?.port() != internal_port {
+            return Ok(sock);
+        }
+        drawn.push(sock);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "every socket drawn for the exchange had the mapped port",
+    ))
 }
 
 impl GatewayFlow for KernelFlow {
@@ -104,5 +135,47 @@ impl GatewayFlow for KernelFlow {
 
     fn recv<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(self.0.recv(buf))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn std_socket() -> std::net::UdpSocket {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        sock.set_nonblocking(true).expect("nonblocking");
+        sock
+    }
+
+    // The kernel handed out the rule's own port: the exchange draws another
+    // socket instead of sending a request the server would read as consent.
+    #[tokio::test]
+    async fn a_socket_that_drew_the_mapped_port_is_never_used() {
+        let collided = std_socket();
+        let mapped = collided.local_addr().expect("addr").port();
+        let mut first = Some(collided);
+        let sock = bind_away_from(mapped, || {
+            let next = first.take().unwrap_or_else(std_socket);
+            async move { UdpSocket::from_std(next) }
+        })
+        .await
+        .expect("another port");
+        assert_ne!(sock.local_addr().expect("addr").port(), mapped);
+    }
+
+    #[tokio::test]
+    async fn an_exchange_fails_when_every_draw_has_the_mapped_port() {
+        let collided = std_socket();
+        let mapped = collided.local_addr().expect("addr").port();
+        let outcome = bind_away_from(mapped, || {
+            let same = collided.try_clone().expect("clone");
+            async move { UdpSocket::from_std(same) }
+        })
+        .await;
+        assert_eq!(
+            outcome.map(|_| ()).map_err(|e| e.kind()),
+            Err(io::ErrorKind::AddrInUse)
+        );
     }
 }
