@@ -400,3 +400,44 @@ async fn a_packet_the_plan_already_knew_no_leg_carries_costs_no_replan() {
         "a packet wider than every planned leg is not worth a lock on every leg"
     );
 }
+
+/// Seconds from the end of a `secs`-long squeeze to the datagram budget back
+/// at its pre-squeeze value, under bulk traffic; `None` past `limit`. Also
+/// returns the verdicts the squeeze produced.
+async fn recovery_after_squeeze(secs: f64, limit: Duration) -> (Option<Duration>, u64) {
+    let p = pair().await;
+    let sender = spawn_bulk_sender(p.client.clone());
+    let up = wait_for(Duration::from_secs(20), || {
+        p.client.stats().path.current_mtu >= SEARCH_CEILING
+    })
+    .await;
+    assert!(up.is_some(), "the MTU was never probed up to the ceiling");
+    let before = p.client.max_datagram_size().expect("datagrams");
+    p.outage.blackout.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+    p.outage.blackout.store(false, Ordering::Release);
+    let verdicts = p.client.stats().path.black_holes_detected;
+    let back = wait_for(limit, || {
+        p.client.max_datagram_size().unwrap_or(0) >= before
+    })
+    .await;
+    sender.abort();
+    (back, verdicts)
+}
+
+/// The squeeze lengths the bench measured (0.5, 5 and 30 s). Ignored by
+/// default: real time, and the 5 s and 30 s cases depend on the quinn fork's
+/// MTU search after a verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real-time squeeze measurement, see the doc"]
+async fn the_budget_comes_back_within_seconds_of_the_end_of_a_long_squeeze() {
+    let mut slow = Vec::new();
+    for secs in [0.5, 5.0, 30.0] {
+        let (back, verdicts) = recovery_after_squeeze(secs, Duration::from_secs(75)).await;
+        println!("squeeze {secs} s: verdicts {verdicts}, budget back {back:?} after its end");
+        if verdicts > 0 && back.is_none_or(|d| d >= Duration::from_secs(5)) {
+            slow.push((secs, back));
+        }
+    }
+    assert!(slow.is_empty(), "the budget stayed low: {slow:?}");
+}
