@@ -273,23 +273,29 @@ fn apply_bdp_buffer_values(cfg: &mut TransportConfig, enabled: bool, mult: u64, 
 
 /// How long DPLPMTUD waits after a black-hole verdict before it probes again.
 ///
-/// The verdict resets the path MTU to [`TUNNEL_MIN_MTU`], and a few bursts of
-/// full-size packets lost to a congested queue while the small ones get
-/// through produce it on a healthy path. At that floor the inner budget is
-/// below 1200 bytes: a QUIC connection inside the tunnel (a direct iroh path,
-/// a browser's HTTP/3) cannot send at all, and a system VPN client's
-/// full-size inner packets are dropped. quinn's one-minute default kept a
-/// healthy path there for a minute, long enough for every inner flow to give
-/// up on it. A probe of a size the path does not carry costs one lost
-/// datagram, so retrying soon is cheap on a path whose MTU really dropped.
+/// The verdict (quinn-proto `connection/mtud.rs`, `black_hole_detected` and
+/// `finish_loss_burst`, pinned fork) fires after more than three loss bursts
+/// made only of packets larger than [`TUNNEL_MIN_MTU`] with no packet that
+/// large acknowledged after them, and resets the path MTU to that floor
+/// (`on_black_hole_detected`). A queue that drops full-size packets while the
+/// small ones fit produces it on a healthy path. At the floor the inner
+/// budget is below 1200 bytes: a QUIC connection inside the tunnel cannot
+/// send at all, and a system VPN client clamps its inner MSS and answers its
+/// full-size inner packets with fragmentation-needed. quinn's one-minute
+/// default (`config/transport.rs`, `impl Default for MtuDiscoveryConfig`)
+/// held a healthy path there for a minute.
+///
+/// The cost of retrying soon, on a path whose MTU really dropped: each
+/// search probes several sizes and retransmits a lost probe up to three
+/// times (`MAX_PROBE_RETRANSMITS`), so a few to about ten lost probe
+/// datagrams per search, one search per [`MTU_SEARCH_INTERVAL`].
 pub const BLACK_HOLE_COOLDOWN: Duration = Duration::from_secs(2);
 
-/// How long DPLPMTUD waits before searching again once a search ended,
-/// including a search ended early because its probe was lost while the path
-/// was dropping packets of every size (the fork's RFC 8899 rule). quinn's
-/// ten-minute default made such a search, run just after a black-hole
-/// verdict on a still congested link, leave the MTU at its floor for ten
-/// minutes. One probe a minute is negligible traffic.
+/// How long DPLPMTUD waits before searching again once a search ended. That
+/// includes a search the fork ends early (`mtud.rs`, `on_probe_lost`) because
+/// any ordinary packet was declared lost in the same pass as its probe:
+/// quinn's ten-minute default made a search run just after a black-hole
+/// verdict on a still lossy link leave the MTU at its floor for ten minutes.
 pub const MTU_SEARCH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The DPLPMTUD settings every Warren profile shares.
@@ -767,6 +773,69 @@ pub fn warren_transport_config_relay_outbound_multihop_with_gso(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_profile_probes_again_soon_after_a_black_hole_and_a_finished_search() {
+        let profiles: [(&str, Arc<TransportConfig>); 16] = [
+            ("client", warren_transport_config_client()),
+            (
+                "client_with_gso",
+                warren_transport_config_client_with_gso(false),
+            ),
+            (
+                "client_idle_cover",
+                warren_transport_config_client_with_idle_cover(true, true),
+            ),
+            (
+                "client_full",
+                warren_transport_config_client_full(true, true, true),
+            ),
+            ("exit", warren_transport_config_exit()),
+            (
+                "exit_with_gso",
+                warren_transport_config_exit_with_gso(false),
+            ),
+            ("exit_full", warren_transport_config_exit_full(true, true)),
+            (
+                "exit_multihop",
+                warren_transport_config_exit_multihop_with_gso(true),
+            ),
+            ("relay_inbound", warren_transport_config_relay_inbound()),
+            (
+                "relay_inbound_with_gso",
+                warren_transport_config_relay_inbound_with_gso(false),
+            ),
+            (
+                "relay_inbound_multihop",
+                warren_transport_config_relay_inbound_multihop_with_gso(true),
+            ),
+            ("relay_outbound", warren_transport_config_relay_outbound()),
+            (
+                "relay_outbound_with_gso",
+                warren_transport_config_relay_outbound_with_gso(false),
+            ),
+            (
+                "client_multihop",
+                warren_transport_config_client_multihop_with_gso(true),
+            ),
+            (
+                "client_multihop_idle_cover",
+                warren_transport_config_client_multihop_with_idle_cover(true, true),
+            ),
+            (
+                "relay_outbound_multihop",
+                warren_transport_config_relay_outbound_multihop_with_gso(true),
+            ),
+        ];
+        for (name, cfg) in profiles {
+            let rendered = format!("{cfg:?}");
+            assert!(
+                rendered.contains("black_hole_cooldown: 2s"),
+                "{name}: got {rendered}"
+            );
+            assert!(rendered.contains("interval: 60s"), "{name}: got {rendered}");
+        }
+    }
 
     #[test]
     fn client_pads_initial_to_1200_decoupled_from_initial_mtu() {

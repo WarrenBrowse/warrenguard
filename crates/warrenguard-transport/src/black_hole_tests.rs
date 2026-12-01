@@ -35,7 +35,15 @@ impl Drop for Outage {
     }
 }
 
+/// Above the 1200-byte floor, so the small packets and everything sent at
+/// the floor after the verdict get through, and below 1326, the first size
+/// the search probes after it, so the squeeze is what the detector sees and
+/// the probes only meet a healthy path.
 const SQUEEZE: usize = 1250;
+
+/// The search's upper bound (quinn's default, kept by every Warren profile),
+/// which a loopback path carries.
+const SEARCH_CEILING: u16 = 1452;
 
 async fn outage_relay(server: SocketAddr) -> Outage {
     let front = Arc::new(
@@ -178,12 +186,15 @@ async fn wait_for(deadline: Duration, mut ok: impl FnMut() -> bool) -> Option<Du
 async fn the_datagram_budget_comes_back_within_seconds_of_a_false_black_hole() {
     let p = pair().await;
     let sender = spawn_bulk_sender(p.client.clone());
-    // DPLPMTUD raises the path MTU above the 1280 start on loopback.
-    let raised = wait_for(Duration::from_secs(10), || {
-        p.client.stats().path.current_mtu > 1400
+    // Let the first search finish, so the budget read below is the path's.
+    let raised = wait_for(Duration::from_secs(20), || {
+        p.client.stats().path.current_mtu >= SEARCH_CEILING
     })
     .await;
-    assert!(raised.is_some(), "the MTU was never probed up");
+    assert!(
+        raised.is_some(),
+        "the MTU was never probed up to the ceiling"
+    );
     let before = p.client.max_datagram_size().expect("datagrams");
 
     // Short squeezes, each one a burst of full-size packets lost while the
@@ -208,8 +219,8 @@ async fn the_datagram_budget_comes_back_within_seconds_of_a_false_black_hole() {
     );
 
     // The path is healthy again: the budget must come back long before an
-    // inner QUIC peer (6 s path idle timeout in warren-iroh) or an inner TCP
-    // connection gives up on the path.
+    // inner QUIC peer (whose path idle timeout can be a few seconds) or an
+    // inner TCP connection gives up on the path.
     let back = wait_for(Duration::from_secs(10), || {
         p.client.max_datagram_size().unwrap_or(0) >= before
     })
