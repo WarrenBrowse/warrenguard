@@ -3654,6 +3654,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "warrenguard-natpmp-consent"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "criterion",
+ "parking_lot",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "warrenguard-config",
+ "warrenguard-natpmp-client",
+ "warrenguard-natpmp-protocol",
+ "warrenguard-natpmp-server",
+ "warrenguard-transport-core",
+]
+
+[[package]]
 name = "warrenguard-natpmp-protocol"
 version = "0.1.0"
 dependencies = [

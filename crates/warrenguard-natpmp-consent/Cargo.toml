@@ -1,0 +1,41 @@
+# WarrenGuard engine crate: a generic VPN-over-QUIC building block with no
+# Warren-specific logic, reusable by any deployer.
+[package]
+name = "warrenguard-natpmp-consent"
+description = "Source-stable NAT-PMP mappings requested from the mapped socket's own port, inside the tunnel (WarrenGuard engine)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Re-exports the per-packet helpers so `benches/` can measure them directly.
+# OFF by default, so a deployer never sees this surface.
+bench-internals = []
+
+[dependencies]
+warrenguard-config = { path = "../warrenguard-config" }
+warrenguard-natpmp-client = { path = "../warrenguard-natpmp-client" }
+warrenguard-natpmp-protocol = { path = "../warrenguard-natpmp-protocol" }
+warrenguard-transport-core = { path = "../warrenguard-transport-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+bytes = { workspace = true }
+
+[dev-dependencies]
+warrenguard-natpmp-server = { path = "../warrenguard-natpmp-server" }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "datapath"
+harness = false
+required-features = ["bench-internals"]
+
+[lints]
+workspace = true
