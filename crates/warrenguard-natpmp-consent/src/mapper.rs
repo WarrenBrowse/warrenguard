@@ -1203,11 +1203,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
 
     /// Publishes a change of the lease table. A `watch` holds the latest
     /// table and never fills, so a mapping is announced whatever the bounded
-    /// refusal queue holds. The test that showed a mapping announced behind
-    /// a full event queue,
-    /// `a_mapping_is_announced_even_when_refusals_filled_the_event_queue`,
-    /// was removed with that queue and has no successor: nothing can stand in
-    /// front of this send.
+    /// refusal queue holds: nothing can stand in front of this send.
     fn publish(&self, change: impl FnOnce(&mut LeaseTable)) {
         self.table.send_modify(|table| {
             change(table);
