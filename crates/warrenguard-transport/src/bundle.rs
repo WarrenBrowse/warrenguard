@@ -518,7 +518,20 @@ impl MultiHopBundle {
     ///
     /// Propagates [`MultiHopClient::send`] errors of the picked session.
     pub async fn send(&self, payload: &[u8]) -> Result<(), MultiHopError> {
-        let sent = self.pick(payload).send(payload).await;
+        let mut sent = self.pick(payload).send(payload).await;
+        if matches!(
+            sent,
+            Err(MultiHopError::Send(quinn::SendDatagramError::TooLarge))
+        ) {
+            // The cached plan said the picked leg could carry this packet, and
+            // its MTU has fallen since (a black-hole verdict). Waiting for the
+            // next scheduled refresh is waiting forever for a flow that stalls
+            // on exactly this drop: it sends one retransmission per timeout.
+            // Resample now and route once more; a packet no leg can carry
+            // still fails, and the pump then reflects the refreshed budget.
+            self.refresh_routing_plan();
+            sent = self.pick(payload).send(payload).await;
+        }
         // Padding rides `send_daita_padding`, so everything sent here is
         // real user traffic: feed the liveness accounting directly (see
         // `real_traffic_totals`).

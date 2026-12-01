@@ -232,3 +232,88 @@ async fn the_datagram_budget_comes_back_within_seconds_of_a_false_black_hole() {
         "the datagram budget stayed at the floor: {back:?}"
     );
 }
+
+/// An inner IPv4/UDP packet of `len` bytes on the flow `sport -> 9`.
+fn inner_udp(sport: u16, len: usize) -> Vec<u8> {
+    let mut pkt = vec![0u8; len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&u16::try_from(len).expect("fits").to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(&[10, 66, 0, 2]);
+    pkt[16..20].copy_from_slice(&[198, 51, 100, 7]);
+    pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+    pkt[22..24].copy_from_slice(&9u16.to_be_bytes());
+    pkt[24..26].copy_from_slice(&u16::try_from(len - 20).expect("fits").to_be_bytes());
+    pkt
+}
+
+/// A bonded leg as the supervisor builds one: a multi-hop client over `p`'s
+/// connection.
+fn leg(p: &Pair) -> Arc<crate::multihop::MultiHopClient> {
+    let (_exit_priv, exit_pub) =
+        warrenguard_multihop::test_support::derive_exit_keypair(&[0x99; 32]);
+    Arc::new(
+        crate::multihop::MultiHopClient::from_established_connection(
+            p._endpoints.0.clone(),
+            p.client.clone(),
+            warrenguard_multihop::ExitId::from_bytes([0x5C; 16]),
+            &warrenguard_multihop::test_support::pubkey_to_bytes(&exit_pub),
+            None,
+        )
+        .expect("leg"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bond_moves_a_full_size_packet_off_a_leg_whose_mtu_fell_since_its_last_routing_plan() {
+    // A flow pinned to a leg that a black-hole verdict just shrank keeps
+    // being sent there while the bond's cached plan says the leg can carry
+    // it. The plan is refreshed every 256 uplink packets, which a stalled
+    // flow, sending one retransmission per timeout, never reaches: measured
+    // on a real exit, an inner TCP upload sat at zero for 110 s.
+    let healthy = pair().await;
+    let shrinking = pair().await;
+    for p in [&healthy, &shrinking] {
+        let up = wait_for(Duration::from_secs(20), || {
+            p.client.stats().path.current_mtu >= SEARCH_CEILING
+        })
+        .await;
+        assert!(up.is_some(), "the MTU was never probed up to the ceiling");
+    }
+    let bond = crate::bundle::MultiHopBundle::new(vec![leg(&healthy), leg(&shrinking)]);
+    // 1280 bytes: carried by a leg at the ceiling, not by one at the floor.
+    let flow = (1000u16..)
+        .find(|&port| {
+            warrenguard_transport_core::flow_hash_5tuple(&inner_udp(port, 1280))
+                .is_some_and(|h| h % 2 == 1)
+        })
+        .expect("a flow pinned to the second leg");
+    bond.send(&inner_udp(flow, 1280))
+        .await
+        .expect("both legs carry it while both are healthy");
+
+    let sender = spawn_bulk_sender(shrinking.client.clone());
+    for _ in 0..10 {
+        shrinking.outage.blackout.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shrinking.outage.blackout.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if shrinking.client.stats().path.black_holes_detected > 0 {
+            break;
+        }
+    }
+    sender.abort();
+    assert!(
+        shrinking.client.stats().path.black_holes_detected > 0,
+        "the squeezes never read as a black hole"
+    );
+    assert!(
+        shrinking.client.max_datagram_size().expect("datagrams") < 1280,
+        "the shrunk leg can no longer carry the packet"
+    );
+
+    bond.send(&inner_udp(flow, 1280))
+        .await
+        .expect("the healthy leg carries what the shrunk one no longer can");
+}
