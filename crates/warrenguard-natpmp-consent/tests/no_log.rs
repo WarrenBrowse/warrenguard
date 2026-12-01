@@ -42,10 +42,7 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let (path, observations) = ConsentPath::new();
-    path.session_up(TunnelSession {
-        tunnel_ip: TUNNEL_IP,
-        gateway: GATEWAY,
-    });
+    path.session_up(TunnelSession::new(TUNNEL_IP, GATEWAY, 16));
     path.set_observing(true);
     let tun = FakeTun::new();
     let device = Arc::new(path.wrap(tun.clone()));
@@ -61,7 +58,8 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
         observations,
         auth.clone(),
         Budget::new(5),
-    );
+    )
+    .expect("a valid configuration");
     tokio::spawn(mapper.run());
 
     // Mapped, renewed, refused, moved to another exit, refused by it,
@@ -81,15 +79,14 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
         std::net::SocketAddrV4::new(PEER, 443),
         b"x",
     ));
-    // The scripted exit moves the port on renewal, so a Mapped may come first.
-    let mut refused = false;
-    while let Some(event) = next(&mut events).await {
-        if matches!(event, ConsentEvent::Refused { .. }) {
-            refused = true;
-            break;
-        }
-    }
-    assert!(refused);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        handle.counters().not_authorized,
+        1,
+        "the second socket is refused"
+    );
+    // The scripted exit moved the port on renewal: drain that announcement.
+    while events.try_recv().is_ok() {}
     *exit.policy.lock() = ExitPolicy::Refuse(ResultCode::OutOfResources);
     path.exit_changed();
     assert!(next(&mut events).await.is_some());

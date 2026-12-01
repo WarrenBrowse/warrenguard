@@ -25,6 +25,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
 bytes = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 warrenguard-natpmp-server = { path = "../warrenguard-natpmp-server" }

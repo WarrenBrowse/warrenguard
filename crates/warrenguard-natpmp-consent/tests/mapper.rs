@@ -28,12 +28,11 @@ struct Rig {
 }
 
 fn config() -> ConsentConfig {
-    ConsentConfig {
-        max_leases: 2,
-        lifetime_secs: 600,
-        recheck_every: Duration::from_secs(30),
-        refusal_cooldown: Duration::from_secs(60),
-    }
+    ConsentConfig::default()
+        .with_max_leases(2)
+        .with_lifetime_secs(600)
+        .with_recheck_every(Duration::from_secs(30))
+        .with_refusal_cooldown(Duration::from_secs(60))
 }
 
 fn rig_with(
@@ -43,17 +42,15 @@ fn rig_with(
     policy: ExitPolicy,
 ) -> Rig {
     let (path, observations) = ConsentPath::new();
-    path.session_up(TunnelSession {
-        tunnel_ip: TUNNEL_IP,
-        gateway: GATEWAY,
-    });
+    path.session_up(TunnelSession::new(TUNNEL_IP, GATEWAY, 16));
     path.set_observing(true);
     let tun = FakeTun::new();
     let device = Arc::new(path.wrap(tun.clone()));
     let exit = ScriptedExit::new(policy);
     exit.spawn(device);
     let (mapper, handle, events) =
-        ConsentMapper::new(config, &path, observations, auth.clone(), budget.clone());
+        ConsentMapper::new(config, &path, observations, auth.clone(), budget.clone())
+            .expect("a valid configuration");
     tokio::spawn(mapper.run());
     Rig {
         path,
@@ -149,16 +146,10 @@ async fn a_first_packet_from_an_authorized_socket_gets_a_consenting_mapping_requ
 
 #[tokio::test(start_paused = true)]
 async fn a_refused_socket_costs_the_exit_nothing_and_is_not_asked_again_within_the_cooldown() {
-    let mut rig = rig(TableAuthorizer::allowing(&[]));
+    let rig = rig(TableAuthorizer::allowing(&[]));
 
     rig.app_sends_from(47_001);
-    assert!(matches!(
-        rig.next_event().await,
-        ConsentEvent::Refused {
-            reason: RefusalReason::NotAuthorized,
-            ..
-        }
-    ));
+    assert!(eventually(LIMIT, || rig.handle.counters().not_authorized == 1).await);
     // The same socket keeps sending; a new socket of the same port too.
     for _ in 0..20 {
         rig.app_sends_from(47_001);
@@ -176,10 +167,8 @@ async fn a_refused_socket_costs_the_exit_nothing_and_is_not_asked_again_within_t
 
     // A reconnect forgets which ports were seen, not which were refused.
     rig.path.session_down();
-    rig.path.session_up(TunnelSession {
-        tunnel_ip: TUNNEL_IP,
-        gateway: GATEWAY,
-    });
+    rig.path
+        .session_up(TunnelSession::new(TUNNEL_IP, GATEWAY, 16));
     rig.app_sends_from(47_001);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
@@ -198,10 +187,7 @@ async fn a_refused_socket_costs_the_exit_nothing_and_is_not_asked_again_within_t
 #[tokio::test(start_paused = true)]
 async fn the_lease_cap_refuses_without_asking_the_exit() {
     let mut rig = rig_with(
-        ConsentConfig {
-            max_leases: 1,
-            ..config()
-        },
+        config().with_max_leases(1),
         TableAuthorizer::allowing(&[47_001, 47_002]),
         Budget::new(5),
         ExitPolicy::Grant {
@@ -216,6 +202,8 @@ async fn the_lease_cap_refuses_without_asking_the_exit() {
     ));
 
     rig.app_sends_from(47_002);
+    assert!(eventually(LIMIT, || rig.handle.counters().lease_cap == 1).await);
+    rig.handle.request(port(47_002)).expect("queued");
     match rig.next_event().await {
         ConsentEvent::Refused { port: p, reason } => {
             assert_eq!(p, port(47_002));
@@ -226,7 +214,7 @@ async fn the_lease_cap_refuses_without_asking_the_exit() {
     assert!(rig.exit.maps_for(47_002).is_empty());
     assert_eq!(rig.budget.free(), 4, "a refused socket takes no slot");
     let counters = rig.handle.counters();
-    assert_eq!((counters.leases_started, counters.lease_cap), (1, 1));
+    assert_eq!((counters.leases_started, counters.lease_cap), (1, 2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -240,7 +228,7 @@ async fn no_entitlement_slot_refuses_without_asking_the_exit() {
             lifetime_secs: 600,
         },
     );
-    rig.app_sends_from(47_001);
+    rig.handle.request(port(47_001)).expect("queued");
     assert!(matches!(
         rig.next_event().await,
         ConsentEvent::Refused {
@@ -423,13 +411,11 @@ async fn an_exit_refusal_reports_the_slot_and_cools_the_port() {
         ExitPolicy::Refuse(ResultCode::NotAuthorized),
     );
     rig.app_sends_from(47_001);
-    assert!(matches!(
-        rig.next_event().await,
-        ConsentEvent::Refused {
-            reason: RefusalReason::ExitRefused,
-            ..
-        }
-    ));
+    assert!(eventually(LIMIT, || rig.handle.counters().exit_refused == 1).await);
+    assert!(
+        rig.events.try_recv().is_err(),
+        "a socket the user never asked about makes no event, even refused by the exit"
+    );
     assert_eq!(
         rig.budget.refused.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -464,10 +450,7 @@ fn renderings_never_name_a_port() {
         port: p,
         external_port: 50_123,
     };
-    let session = TunnelSession {
-        tunnel_ip: TUNNEL_IP,
-        gateway: GATEWAY,
-    };
+    let session = TunnelSession::new(TUNNEL_IP, GATEWAY, 16);
     for rendered in [
         format!("{p:?}"),
         format!("{event:?}"),
@@ -480,4 +463,31 @@ fn renderings_never_name_a_port() {
             );
         }
     }
+}
+
+#[test]
+fn a_configuration_the_mapper_cannot_run_with_is_refused_up_front() {
+    use warrenguard_natpmp_consent::ConfigError;
+    let build = |config: ConsentConfig| {
+        let (path, observations) = ConsentPath::new();
+        ConsentMapper::new(
+            config,
+            &path,
+            observations,
+            TableAuthorizer::allowing(&[]),
+            Budget::new(1),
+        )
+        .map(|_| ())
+    };
+    assert_eq!(
+        build(ConsentConfig::default().with_recheck_every(Duration::ZERO)),
+        Err(ConfigError::ZeroRecheck),
+        "a zero recheck interval would panic in the timer"
+    );
+    assert_eq!(
+        build(ConsentConfig::default().with_lifetime_secs(0)),
+        Err(ConfigError::ZeroLifetime),
+        "a zero lifetime asks the exit to delete every mapping it grants"
+    );
+    assert_eq!(build(ConsentConfig::default()), Ok(()));
 }

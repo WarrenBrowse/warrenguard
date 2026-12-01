@@ -31,10 +31,7 @@ fn udp(src: SocketAddrV4, dst: SocketAddrV4, len: usize) -> Vec<u8> {
 }
 
 fn session() -> TunnelSession {
-    TunnelSession {
-        tunnel_ip: TUNNEL_IP,
-        gateway: GATEWAY,
-    }
+    TunnelSession::new(TUNNEL_IP, GATEWAY, 16)
 }
 
 fn uplink(c: &mut Criterion) {
@@ -121,5 +118,51 @@ fn downlink(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, uplink, downlink);
+/// The pump's own uplink read through the decorator, against the bare
+/// device: what a session costs per packet on the read path itself.
+fn device_read(c: &mut Criterion) {
+    use warrenguard_transport_core::{FakeTun, PacketDevice};
+    let mut g = c.benchmark_group("consent_device_recv_batch_into");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap_or_else(|e| panic!("bench runtime: {e}"));
+    let packet = udp(
+        SocketAddrV4::new(TUNNEL_IP, 47_001),
+        SocketAddrV4::new(PEER, 443),
+        1400,
+    );
+    let mut run = |name: &str, up: Option<bool>| {
+        g.bench_function(name, |b| {
+            let tun = FakeTun::new();
+            let (path, _obs) = ConsentPath::new();
+            if up.is_some() {
+                path.session_up(session());
+                path.set_observing(up == Some(true));
+                path.bench_uplink(&packet);
+            }
+            let device = path.wrap(tun.clone());
+            let mut bufs = vec![Vec::with_capacity(2048)];
+            b.iter_custom(|iters| {
+                runtime.block_on(async {
+                    let start = std::time::Instant::now();
+                    for _ in 0..iters {
+                        tun.inject_inbound(packet.clone());
+                        let n = device
+                            .recv_batch_into(&mut bufs)
+                            .await
+                            .unwrap_or_else(|e| panic!("recv: {e}"));
+                        black_box(n);
+                    }
+                    start.elapsed()
+                })
+            });
+        });
+    };
+    run("no_session", None);
+    run("session_up", Some(false));
+    run("session_up_observing", Some(true));
+    g.finish();
+}
+
+criterion_group!(benches, uplink, downlink, device_read);
 criterion_main!(benches);

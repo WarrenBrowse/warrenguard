@@ -142,25 +142,20 @@ async fn host_traffic_of_every_size_crosses_untouched_while_a_real_server_grants
     let peer = SocketAddrV4::new(PEER, 443);
 
     let (path, observations) = ConsentPath::new();
-    path.session_up(TunnelSession {
-        tunnel_ip: LOOPBACK,
-        gateway: GATEWAY,
-    });
+    path.session_up(TunnelSession::new(LOOPBACK, GATEWAY, 16));
     path.set_observing(true);
     let tun = FakeTun::new();
     let device = Arc::new(path.wrap(tun.clone()));
     let (mapper, _handle, mut events) = ConsentMapper::new(
-        ConsentConfig {
-            max_leases: 1,
-            lifetime_secs: 600,
-            recheck_every: Duration::from_secs(30),
-            refusal_cooldown: Duration::from_secs(60),
-        },
+        ConsentConfig::default()
+            .with_max_leases(1)
+            .with_lifetime_secs(600),
         &path,
         observations,
         TableAuthorizer::allowing(&[mapped_port]),
         Budget::new(5),
-    );
+    )
+    .expect("a valid configuration");
     tokio::spawn(mapper.run());
 
     // The far side of the uplink: batched reads, requests relayed from the
@@ -173,9 +168,22 @@ async fn host_traffic_of_every_size_crosses_untouched_while_a_real_server_grants
         let host_uplink = Arc::clone(&host_uplink);
         let wrong_source = Arc::clone(&wrong_source);
         tokio::spawn(async move {
-            let mut batch = Vec::new();
-            while device.recv_batch(64, &mut batch).await.is_ok() {
-                for packet in batch.drain(..) {
+            // The pump's own read: `recv_batch_into` into pre-allocated
+            // buffers, then a `try_recv` drain (warrenguard-pump
+            // `pump_tun_to_quic`).
+            let mut bufs: Vec<Vec<u8>> = (0..64).map(|_| Vec::with_capacity(2048)).collect();
+            loop {
+                let Ok(n) = device.recv_batch_into(&mut bufs).await else {
+                    return;
+                };
+                let mut read: Vec<Vec<u8>> = bufs[..n].to_vec();
+                for _ in 0..63 {
+                    match device.try_recv() {
+                        Ok(Some(packet)) => read.push(packet),
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                for packet in read {
                     match parse_udp(&packet) {
                         Some((source, dest, payload)) if dest == gateway_natpmp() => {
                             if source != app {

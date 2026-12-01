@@ -91,6 +91,8 @@ pub(crate) enum ExitPolicy {
         lifetime_secs: u32,
     },
     Refuse(ResultCode),
+    /// Record the request and never answer.
+    Silent,
 }
 
 /// The far side of the tunnel: reads what the device hands the uplink,
@@ -145,6 +147,9 @@ impl ScriptedExit {
                     request,
                     credential: credential_trailer(&payload).map(<[u8]>::to_vec),
                 });
+                if matches!(*exit.policy.lock(), ExitPolicy::Silent) {
+                    continue;
+                }
                 let response = match request {
                     Request::ExternalAddress => continue,
                     Request::Map {
@@ -180,6 +185,7 @@ impl ScriptedExit {
                 )
             }
             (ExitPolicy::Refuse(code), _) => (code, 0, 0),
+            (ExitPolicy::Silent, _) => (ResultCode::NetworkFailure, 0, 0),
         };
         Response::Map {
             proto,

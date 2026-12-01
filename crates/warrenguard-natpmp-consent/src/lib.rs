@@ -29,6 +29,12 @@
 //!
 //! Every queue is bounded and nothing on the datapath ever waits on the
 //! mapper. No log line, error or rendering names an address or a port.
+//!
+//! The decorator sits on the default circuit's device, above any per-app
+//! routing: an application routed to another exit gets no mapping from it.
+//! A port the deployer keeps mapped by another loop (a fixed-port rule that
+//! does not consent) must never be authorised here as well: the exit obeys
+//! the latest request, and the two would flip the mapping every cycle.
 
 mod mapper;
 mod packet;
@@ -38,8 +44,10 @@ mod seen;
 use std::num::NonZeroU16;
 
 pub use mapper::{
-    Authorizer, ConsentConfig, ConsentEvent, ConsentHandle, ConsentMapper, EntitlementSlot,
-    HandleBusy, MAX_LEASES, MapperCounters, RefusalReason, SlotProvider, Trigger, UnmapReason,
+    AUTHORIZE_BURST, AUTHORIZE_PER_SECOND, AUTHORIZER_TIMEOUT, Authorizer, ConfigError,
+    ConsentConfig, ConsentEvent, ConsentHandle, ConsentMapper, EntitlementSlot, HandleBusy,
+    LEASE_STARTS_PER_MINUTE, MAX_LEASES, MapperCounters, MapperParts, RefusalReason, SlotProvider,
+    Trigger, UnmapReason,
 };
 pub use path::{ConsentDevice, ConsentPath, Observations, PathCounters, TunnelSession};
 

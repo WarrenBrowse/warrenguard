@@ -14,10 +14,7 @@ use warrenguard_natpmp_protocol::{
 use warrenguard_transport_core::{FakeTun, PacketDevice};
 
 fn session() -> TunnelSession {
-    TunnelSession {
-        tunnel_ip: TUNNEL_IP,
-        gateway: GATEWAY,
-    }
+    TunnelSession::new(TUNNEL_IP, GATEWAY, 16)
 }
 
 fn grant_for(request_payload: &[u8], external_port: u16) -> Vec<u8> {
@@ -110,7 +107,7 @@ async fn an_exchange_leaves_from_the_mapped_port_inside_the_tunnel_and_its_answe
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_gateway_datagram_passes_untouched_unless_an_exchange_for_that_exact_port_is_in_flight() {
     let (path, _observations) = ConsentPath::new();
     path.session_up(session());
@@ -166,11 +163,12 @@ async fn a_gateway_datagram_passes_untouched_unless_an_exchange_for_that_exact_p
     );
 
     drop(flow);
+    tokio::time::sleep(Duration::from_secs(3)).await;
     device.send(&for_port(47_001)).await.expect("send");
     assert_eq!(
         tun.take_outbound().len(),
         1,
-        "once the exchange is over, a late answer goes to the host"
+        "once the exchange and its tombstone are over, the port's datagrams go to the host"
     );
 }
 
