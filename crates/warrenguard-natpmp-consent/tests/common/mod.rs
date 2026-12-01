@@ -359,6 +359,11 @@ impl EventStream {
         }
     }
 
+    /// Another view of the lease table, for a test that reads it directly.
+    pub(crate) fn leases(&self) -> watch::Receiver<LeaseTable> {
+        self.leases.clone()
+    }
+
     fn absorb(&mut self) {
         let table = self.leases.borrow_and_update().clone();
         for ended in &table.ended {

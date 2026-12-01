@@ -2,7 +2,7 @@
 //! loop that keeps each one alive through the in-tunnel transport, and what a
 //! refusal costs.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -323,6 +323,9 @@ pub struct LeaseTable {
     pub leases: BTreeMap<LocalPort, LeaseState>,
     /// The leases that ended most recently, oldest first.
     pub ended: VecDeque<EndedLease>,
+    /// Ports whose lease ended and whose delete is still on its way: their
+    /// slot comes back when they leave this set.
+    pub releasing: BTreeSet<LocalPort>,
 }
 
 impl std::fmt::Debug for LeaseTable {
@@ -331,6 +334,7 @@ impl std::fmt::Debug for LeaseTable {
             .field("version", &self.version)
             .field("leases", &self.leases.len())
             .field("ended", &self.ended.len())
+            .field("releasing", &self.releasing.len())
             .finish()
     }
 }
@@ -791,6 +795,17 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
         for (_, port) in ports {
             self.release(port, UnmapReason::Released);
         }
+        // Returns once the deletes are through, so a caller that awaits the
+        // mapper before tearing the session down does not cut them off.
+        while !self.releasing.is_empty() {
+            let Some(port) = self.released_rx.recv().await else {
+                break;
+            };
+            self.releasing.remove(&port);
+            self.publish(|table| {
+                table.releasing.remove(&port);
+            });
+        }
     }
 
     async fn on_session(&mut self, old: SessionState, new: SessionState) {
@@ -1128,6 +1143,9 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             return;
         };
         self.releasing.insert(port);
+        self.publish(|table| {
+            table.releasing.insert(port);
+        });
         let handle = lease.handle.take();
         let slot = Arc::clone(&lease.slot);
         drop(lease);
@@ -1145,6 +1163,9 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
 
     async fn on_released(&mut self, port: LocalPort) {
         self.releasing.remove(&port);
+        self.publish(|table| {
+            table.releasing.remove(&port);
+        });
         self.shared.forget_port(port);
         if self.requested_after_release.remove(&port) && self.shared.is_up() {
             self.consider(port, Trigger::Requested).await;

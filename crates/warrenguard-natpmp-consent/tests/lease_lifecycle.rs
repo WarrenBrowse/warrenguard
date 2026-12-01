@@ -863,3 +863,74 @@ async fn a_lease_the_exit_refused_before_it_was_mapped_is_recorded_as_ended() {
         "the table must say why the lease it showed is gone"
     );
 }
+
+// A teardown awaits the mapper after dropping its handles: the mapper must
+// not return before the deletes it sent are through, or the session that
+// carries them is torn down under them.
+#[tokio::test(start_paused = true)]
+async fn the_mapper_returns_only_once_its_deletes_are_through() {
+    let mut rig = rig(
+        config(),
+        TableAuthorizer::allowing(&[47_001]),
+        Budget::new(5),
+        grant(),
+        true,
+    );
+    rig.app_sends_from(47_001);
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Mapped { .. })
+    ));
+    *rig.exit.policy.lock() = ExitPolicy::Silent;
+    let deletes_before = rig.lifetimes_for(47_001).len();
+
+    rig.handle = None;
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(LIMIT, &mut rig.mapper)
+        .await
+        .expect("the mapper ends")
+        .expect("no panic");
+
+    assert!(
+        rig.lifetimes_for(47_001).len() > deletes_before,
+        "the delete left before the mapper returned"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(warrenguard_natpmp_client::INITIAL_TIMEOUT_MS),
+        "it waited for the unanswered delete"
+    );
+    assert_eq!(rig.budget.free(), 5, "the slot is back when it returns");
+}
+
+// A port being released is in the table until its delete is through and its
+// slot is back: whoever waits for the slot watches that.
+#[tokio::test(start_paused = true)]
+async fn a_port_being_released_is_listed_until_its_slot_is_back() {
+    let mut rig = rig(
+        config(),
+        TableAuthorizer::allowing(&[47_001]),
+        Budget::new(5),
+        grant(),
+        true,
+    );
+    let mut table = rig.events.leases();
+    rig.app_sends_from(47_001);
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Mapped { .. })
+    ));
+    *rig.exit.policy.lock() = ExitPolicy::Silent;
+
+    rig.handle().release(port(47_001)).expect("queued");
+    rig.settle().await;
+    let releasing = table.borrow_and_update().releasing.clone();
+    assert!(
+        releasing.contains(&port(47_001)),
+        "listed while its delete waits"
+    );
+    assert_eq!(rig.budget.free(), 4, "and its slot is still held");
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(table.borrow_and_update().releasing.is_empty());
+    assert_eq!(rig.budget.free(), 5);
+}
