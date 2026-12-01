@@ -806,35 +806,39 @@ async fn a_request_takes_a_port_out_of_the_waiting_list_and_examines_it_at_once(
     );
 }
 
+// The bucket refills continuously and the waiting list drains on a tick, so
+// between a token's return and the next tick a newcomer finds a token while a
+// port is still waiting. With the burst spent at 100 ms the token is back at
+// 600 ms (two per second) and the next drain runs at 750 ms (every 250 ms
+// from the start): a first packet at 650 ms is that newcomer.
 #[tokio::test(start_paused = true)]
 async fn postponed_first_packets_are_examined_strictly_in_arrival_order() {
-    let mut out_of_order = 0;
-    for round in 0..10u16 {
-        let auth = TableAuthorizer::allowing(&[]);
-        let rig = rig(config(), auth.clone(), Budget::new(5), grant(), true);
-        let base = 40_000 + round * 100;
-        // Spend the burst, then one port waits.
-        for p in base..base + 8 {
-            rig.app_sends_from(p);
-        }
-        rig.app_sends_from(base + 50);
-        rig.settle().await;
-        // A newcomer arrives exactly when a token is back.
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        rig.app_sends_from(base + 60);
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let asked = auth.asked.lock().clone();
-        let waited = asked.iter().position(|p| *p == base + 50);
-        let newcomer = asked.iter().position(|p| *p == base + 60);
-        if let (Some(waited), Some(newcomer)) = (waited, newcomer)
-            && newcomer < waited
-        {
-            out_of_order += 1;
-        }
+    let auth = TableAuthorizer::allowing(&[]);
+    let rig = rig(config(), auth.clone(), Budget::new(5), grant(), true);
+    let start = tokio::time::Instant::now();
+
+    tokio::time::sleep_until(start + Duration::from_millis(100)).await;
+    for p in 40_000..40_008 {
+        rig.app_sends_from(p);
     }
-    assert_eq!(
-        out_of_order, 0,
-        "a newcomer must never take a token ahead of a waiting port"
+    rig.app_sends_from(40_050);
+    rig.settle().await;
+    assert!(
+        !auth.asked.lock().contains(&40_050),
+        "the burst is spent: the ninth port waits"
+    );
+
+    tokio::time::sleep_until(start + Duration::from_millis(650)).await;
+    rig.app_sends_from(40_060);
+    rig.settle().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let asked = auth.asked.lock().clone();
+    let waited = asked.iter().position(|p| *p == 40_050).expect("examined");
+    let newcomer = asked.iter().position(|p| *p == 40_060).expect("examined");
+    assert!(
+        waited < newcomer,
+        "a newcomer must never take a token ahead of a waiting port: {asked:?}"
     );
 }
 
