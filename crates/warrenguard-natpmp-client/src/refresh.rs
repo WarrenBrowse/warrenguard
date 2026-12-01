@@ -66,6 +66,7 @@
 //!   the retry-after instead of terminating.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How a non-zero `suggested_external_port` was chosen, deciding the
@@ -128,6 +129,7 @@ use tokio::task::JoinHandle;
 use warrenguard_natpmp_protocol::{MapProto, ResultCode};
 
 use crate::NatPmpClientError;
+use crate::transport::{GatewayTransport, KernelSocketTransport};
 
 /// Minimum lifetime (in seconds) used to derive the refresh interval.
 /// Even when the server grants `lifetime_secs = 0` (unexpected for a
@@ -310,12 +312,11 @@ pub struct RefreshLoopHandle {
     /// Request shape captured at spawn time. Reused by [`release`] to
     /// issue a final `lifetime = 0` Map per leg directed at the same
     /// `(client_ip, internal_port, proto)` tuple - the exit allocator
-    /// keys its lookup on those three values, so a fresh socket with
-    /// the same `bind_addr` finds and frees the mapping.
-    server: SocketAddr,
+    /// keys its lookup on those three values, so a fresh flow of the
+    /// same transport finds and frees the mapping.
+    transport: Arc<dyn GatewayTransport>,
     protos: ForwardProtos,
     internal_port: u16,
-    bind_addr: Option<std::net::IpAddr>,
 }
 
 impl RefreshLoopHandle {
@@ -360,7 +361,7 @@ impl RefreshLoopHandle {
         // Step 2: issue the lifetime=0 Map, once per leg (a dual-proto
         // pair frees both its slots).
         for &proto in self.protos.legs() {
-            send_release(self.server, proto, self.internal_port, self.bind_addr).await;
+            send_release(self.transport.as_ref(), proto, self.internal_port).await;
         }
     }
 
@@ -389,22 +390,17 @@ impl RefreshLoopHandle {
 /// exit GCs the mapping at its lease expiry anyway if the packet is
 /// lost. Shared by [`RefreshLoopHandle::release`] and the dual-pair
 /// atomic-abort path inside the refresh loop.
-async fn send_release(
-    server: SocketAddr,
-    proto: MapProto,
-    internal_port: u16,
-    bind_addr: Option<std::net::IpAddr>,
-) {
+async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, internal_port: u16) {
     let outcome = tokio::time::timeout(
         Duration::from_millis(750),
-        crate::request_map_with_retries_from_addr(
-            server,
+        crate::request_map_via(
+            transport,
             proto,
             internal_port,
             0, // suggested_external_port irrelevant for a release
             0, // lifetime = 0 = delete this mapping
             1, // single attempt, no retry
-            bind_addr,
+            None,
         ),
     )
     .await;
@@ -609,6 +605,55 @@ pub fn spawn_refresh_loop_with(
         bind_addr,
         credential,
     } = config;
+    spawn_refresh_loop_via(
+        MappingSpec {
+            protos,
+            internal_port,
+            suggested_external_port,
+            lifetime_secs,
+            suggestion,
+            credential,
+        },
+        Arc::new(KernelSocketTransport::new(server, bind_addr)),
+        event_tx,
+    )
+}
+
+/// What one refresh loop keeps mapped, independent of the path its requests
+/// take.
+pub struct MappingSpec {
+    /// Which wire protocols the rule maps.
+    pub protos: ForwardProtos,
+    /// Client-side port.
+    pub internal_port: u16,
+    /// Requested external port; 0 lets the server pick.
+    pub suggested_external_port: u16,
+    /// Requested lifetime; the server may grant less.
+    pub lifetime_secs: u32,
+    /// What to do when the server refuses the suggested port.
+    pub suggestion: SuggestionKind,
+    /// Credential presented with every request of every cycle.
+    pub credential: Option<CredentialProvider>,
+}
+
+/// [`spawn_refresh_loop_with`] over a caller-supplied transport: the map,
+/// every renewal, the atomic-pair rollback and [`RefreshLoopHandle::release`]
+/// all open their flows on `transport`, for `spec.internal_port`.
+#[must_use = "the returned handle owns the spawned task; drop discards control"]
+pub fn spawn_refresh_loop_via(
+    spec: MappingSpec,
+    transport: Arc<dyn GatewayTransport>,
+    event_tx: mpsc::UnboundedSender<NatPmpEvent>,
+) -> RefreshLoopHandle {
+    let MappingSpec {
+        protos,
+        internal_port,
+        suggested_external_port,
+        lifetime_secs,
+        suggestion,
+        credential,
+    } = spec;
+    let loop_transport = Arc::clone(&transport);
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
 
     let join_handle = tokio::spawn(async move {
@@ -652,14 +697,13 @@ pub fn spawn_refresh_loop_with(
                 // Race the request_map call against cancellation so a
                 // cancel during a slow / unreachable server does not wait
                 // for the RFC §3.1 retry exhaustion (~7.75s).
-                let req_fut = crate::request_map_with_credential(
-                    server,
+                let req_fut = crate::request_map_via(
+                    loop_transport.as_ref(),
                     proto,
                     internal_port,
                     leg_suggested,
                     lifetime_secs,
                     crate::DEFAULT_MAX_ATTEMPTS,
-                    bind_addr,
                     cycle_credential.as_deref(),
                 );
                 let result = tokio::select! {
@@ -775,7 +819,7 @@ pub fn spawn_refresh_loop_with(
                             // daemon/UI decides (the user picks another
                             // port, etc.).
                             for &granted in &granted_this_cycle {
-                                send_release(server, granted, internal_port, bind_addr).await;
+                                send_release(loop_transport.as_ref(), granted, internal_port).await;
                             }
                             let _ = event_tx.send(NatPmpEvent::Failed {
                                 reason,
@@ -802,7 +846,8 @@ pub fn spawn_refresh_loop_with(
                             initial_transient_failures += 1;
                             if initial_transient_failures >= MAX_INITIAL_MAP_ATTEMPTS {
                                 for &granted in &granted_this_cycle {
-                                    send_release(server, granted, internal_port, bind_addr).await;
+                                    send_release(loop_transport.as_ref(), granted, internal_port)
+                                        .await;
                                 }
                                 let _ = event_tx.send(NatPmpEvent::Failed {
                                     reason: NatPmpFailureReason::Other,
@@ -879,10 +924,9 @@ pub fn spawn_refresh_loop_with(
     RefreshLoopHandle {
         cancel_tx: Some(cancel_tx),
         join_handle,
-        server,
+        transport,
         protos,
         internal_port,
-        bind_addr,
     }
 }
 

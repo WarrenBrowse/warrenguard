@@ -32,17 +32,19 @@
 #![warn(missing_docs)]
 
 pub mod refresh;
+pub mod transport;
 
 pub use refresh::{
-    CredentialProvider, ForwardProtos, NatPmpEvent, NatPmpFailureReason, RefreshLoopConfig,
-    RefreshLoopHandle, SuggestionKind, spawn_refresh_loop, spawn_refresh_loop_from_addr,
-    spawn_refresh_loop_protos_from_addr, spawn_refresh_loop_with,
+    CredentialProvider, ForwardProtos, MappingSpec, NatPmpEvent, NatPmpFailureReason,
+    RefreshLoopConfig, RefreshLoopHandle, SuggestionKind, spawn_refresh_loop,
+    spawn_refresh_loop_from_addr, spawn_refresh_loop_protos_from_addr, spawn_refresh_loop_via,
+    spawn_refresh_loop_with,
 };
+pub use transport::{BoxFuture, GatewayFlow, GatewayTransport, KernelSocketTransport};
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
 use warrenguard_natpmp_protocol::{
     MapProto, ParseError, RateLimitInfo, Request, Response, ResultCode, parse_response,
     serialize_request,
@@ -314,17 +316,44 @@ pub async fn request_map_with_credential(
     bind_addr: Option<IpAddr>,
     credential: Option<&[u8]>,
 ) -> Result<NatPmpMapping, NatPmpClientError> {
+    request_map_via(
+        &KernelSocketTransport::new(server, bind_addr),
+        proto,
+        internal_port,
+        suggested_external_port,
+        lifetime_secs,
+        max_attempts,
+        credential,
+    )
+    .await
+}
+
+/// [`request_map_with_credential`] over a caller-supplied transport: the
+/// request, its RFC 6886 section 3.1 retransmissions and the answer travel
+/// on one flow opened for `internal_port`. A transport that writes the
+/// datagram into a tunnel from that port lets the server read the request's
+/// source port as the requester's proof that it holds the mapped socket.
+///
+/// # Errors
+///
+/// See [`request_map`]; [`NatPmpClientError::Io`] also covers a flow the
+/// transport could not open.
+///
+/// # Panics
+///
+/// If `max_attempts` is zero.
+pub async fn request_map_via(
+    transport: &(impl GatewayTransport + ?Sized),
+    proto: MapProto,
+    internal_port: u16,
+    suggested_external_port: u16,
+    lifetime_secs: u32,
+    max_attempts: u32,
+    credential: Option<&[u8]>,
+) -> Result<NatPmpMapping, NatPmpClientError> {
     assert!(max_attempts >= 1, "max_attempts must be ≥ 1");
 
-    let bind_socket_addr: SocketAddr = match bind_addr {
-        Some(ip) => SocketAddr::from((ip, 0)),
-        None => match server {
-            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
-        },
-    };
-    let sock = UdpSocket::bind(bind_socket_addr).await?;
-    sock.connect(server).await?;
+    let mut flow = transport.open(internal_port).await?;
 
     let req = Request::Map {
         proto,
@@ -345,9 +374,8 @@ pub async fn request_map_with_credential(
         // RFC §3.1: re-send the same request on each attempt
         // (idempotent server-side thanks to internal conntrack for Map
         // requests).
-        sock.send(&req_bytes).await?;
+        flow.send(&req_bytes).await?;
         tracing::debug!(
-            ?server,
             ?proto,
             attempt,
             max_attempts,
@@ -356,7 +384,7 @@ pub async fn request_map_with_credential(
         );
 
         let mut buf = [0u8; 64];
-        let recv_fut = sock.recv(&mut buf);
+        let recv_fut = flow.recv(&mut buf);
         let n = match tokio::time::timeout(Duration::from_millis(timeout_ms), recv_fut).await {
             Ok(res) => res?,
             Err(_) => {
@@ -419,6 +447,8 @@ pub async fn request_map_with_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::net::UdpSocket;
     use warrenguard_natpmp_protocol::{Response as ServerResponse, serialize_response};
 
     /// Spawns a tiny one-shot UDP stub server that replies once with

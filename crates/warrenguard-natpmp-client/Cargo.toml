@@ -21,6 +21,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 warrenguard-natpmp-server = { path = "../warrenguard-natpmp-server" }
+parking_lot = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [dependencies.clap]
 workspace = true
