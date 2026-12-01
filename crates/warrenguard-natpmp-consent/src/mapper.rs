@@ -139,7 +139,8 @@ pub trait SlotProvider: Send + Sync + 'static {
     /// The slot type.
     type Slot: EntitlementSlot;
 
-    /// A free slot, or `None` when the budget is spent.
+    /// A free slot, or `None` when the budget is spent. Called from the
+    /// mapper's loop: it answers at once, never blocking or waiting on I/O.
     fn acquire(&self) -> Option<Self::Slot>;
 }
 
@@ -253,12 +254,14 @@ pub enum UnmapReason {
     Released,
     /// The tunnel went down.
     TunnelDown,
-    /// The exit refused a renewal.
+    /// The exit refused the request or a renewal.
     ExitRefused,
+    /// The exit never answered.
+    ExitUnanswered,
 }
 
 /// What one live lease looks like to the deployer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LeaseState {
     /// Asked of the exit, not granted yet (also after an exit change).
@@ -268,6 +271,16 @@ pub enum LeaseState {
         /// The public port the exit granted.
         external_port: u16,
     },
+}
+
+// A public port is a correlation handle: never rendered.
+impl std::fmt::Debug for LeaseState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Requesting => f.write_str("Requesting"),
+            Self::Mapped { .. } => f.write_str("Mapped(..)"),
+        }
+    }
 }
 
 /// A lease that ended.
@@ -291,6 +304,10 @@ impl std::fmt::Debug for EndedLease {
 
 /// The mapper's state as the deployer reads it, through a `watch`: the live
 /// leases, and the last [`ENDED_KEPT`] that ended.
+///
+/// Read it by cloning (`receiver.borrow().clone()`) and let go of the
+/// borrow at once: a borrow held across an await blocks the mapper's next
+/// publish, and the mapper with it.
 ///
 /// The mapper replaces it and never waits for the deployer: a deployer that
 /// reads late sees the latest table, with `version` telling how many changes
@@ -614,7 +631,8 @@ pub struct MapperParts<A: Authorizer, S: SlotProvider> {
     pub mapper: ConsentMapper<A, S>,
     /// Drives the mapper; dropping every clone stops it.
     pub handle: ConsentHandle,
-    /// The live lease table.
+    /// The live lease table. Clone it out of the borrow and never hold the
+    /// borrow: a held borrow blocks the mapper's next publish.
     pub leases: watch::Receiver<LeaseTable>,
     /// Refusals of ports the deployer asked for.
     pub refusals: mpsc::Receiver<Refusal>,
@@ -754,6 +772,10 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                     None => break,
                     Some(command) => self.on_command(command).await,
                 },
+                // Ownership checks and the waiting list come before new
+                // reports, so a flood of reports never starves them.
+                _ = recheck.tick() => self.recheck().await,
+                _ = drain.tick() => self.drain().await,
                 Some(port) = self.observations.next() => {
                     if self.shared.is_up() {
                         self.consider(port, Trigger::FirstPacket).await;
@@ -761,8 +783,6 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                         self.shared.forget_port(port);
                     }
                 }
-                _ = drain.tick() => self.drain().await,
-                _ = recheck.tick() => self.recheck().await,
             }
         }
         let mut ports: Vec<(u64, LocalPort)> =
@@ -895,8 +915,16 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
     }
 
     async fn consider(&mut self, port: LocalPort, trigger: Trigger) {
-        if self.leases.contains_key(&port) || self.waiting_set.contains(&port) {
+        if self.leases.contains_key(&port) {
             return;
+        }
+        if self.waiting_set.contains(&port) {
+            if trigger == Trigger::FirstPacket {
+                return;
+            }
+            // The guaranteed path: a request is never left behind the list.
+            self.waiting.retain(|waiting| *waiting != port);
+            self.waiting_set.remove(&port);
         }
         if self.releasing.contains(&port) {
             if trigger == Trigger::Requested {
@@ -912,11 +940,14 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             self.refuse(port, trigger, RefusalReason::LeaseCap);
             return;
         }
-        let token = match trigger {
-            Trigger::FirstPacket => self.observed_bucket.take(),
-            Trigger::Requested => self.requested_bucket.take(),
-        };
-        if !self.may_start() || !token {
+        // First packets are examined strictly in arrival order: while any
+        // waits, a newcomer joins the end of the list, token or not.
+        let admitted = self.may_start()
+            && match trigger {
+                Trigger::FirstPacket => self.waiting.is_empty() && self.observed_bucket.take(),
+                Trigger::Requested => self.requested_bucket.take(),
+            };
+        if !admitted {
             self.postpone(port, trigger);
             return;
         }
@@ -1039,20 +1070,21 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                 let (was_mapped, trigger) = (lease.announced, lease.trigger);
                 drop(lease);
                 self.cooldowns.cool(port, self.config.refusal_cooldown);
-                if was_mapped {
-                    self.publish_end(port, UnmapReason::ExitRefused);
+                // Shown in the table as requesting, so its end is recorded
+                // there too, whether or not it was ever granted.
+                let ended = if reason == NatPmpFailureReason::Other {
+                    UnmapReason::ExitUnanswered
                 } else {
-                    self.publish(|table| {
-                        table.leases.remove(&port);
-                    });
-                    if trigger == Trigger::Requested {
-                        let reason = if reason == NatPmpFailureReason::Other {
-                            RefusalReason::ExitUnanswered
-                        } else {
-                            RefusalReason::ExitRefused
-                        };
-                        self.emit_refusal(port, reason);
-                    }
+                    UnmapReason::ExitRefused
+                };
+                self.publish_end(port, ended);
+                if !was_mapped && trigger == Trigger::Requested {
+                    let reason = if reason == NatPmpFailureReason::Other {
+                        RefusalReason::ExitUnanswered
+                    } else {
+                        RefusalReason::ExitRefused
+                    };
+                    self.emit_refusal(port, reason);
                 }
             }
             NatPmpEvent::RateLimited { .. } | NatPmpEvent::Cancelled => {}

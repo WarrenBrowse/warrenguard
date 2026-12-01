@@ -66,6 +66,7 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
         Budget::new(5),
     )
     .expect("a valid configuration");
+    let leases_seen = leases.clone();
     let mut events = EventStream::new(leases, refusals);
     tokio::spawn(mapper.run());
 
@@ -115,6 +116,9 @@ async fn a_full_lifecycle_logs_no_address_and_no_port() {
     path.session_down();
     tokio::time::sleep(Duration::from_secs(5)).await;
 
+    // What a deployer would log of the table it reads must not name a port.
+    let table = leases_seen.borrow().clone();
+    tracing::info!(?table, leases = ?table.leases, ended = ?table.ended, "lease table");
     let logged = String::from_utf8_lossy(&captured.0.lock()).into_owned();
     assert!(
         !logged.is_empty(),

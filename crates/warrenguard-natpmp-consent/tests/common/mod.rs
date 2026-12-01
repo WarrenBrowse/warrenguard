@@ -208,6 +208,8 @@ pub(crate) struct TableAuthorizer {
     pub(crate) owners: Arc<Mutex<HashMap<u16, u32>>>,
     pub(crate) authorize_calls: Arc<AtomicUsize>,
     pub(crate) triggers: Arc<Mutex<Vec<Trigger>>>,
+    /// Ports asked about, in the order asked.
+    pub(crate) asked: Arc<Mutex<Vec<u16>>>,
 }
 
 impl TableAuthorizer {
@@ -236,6 +238,7 @@ impl Authorizer for TableAuthorizer {
     ) -> impl Future<Output = Option<u32>> + Send {
         self.authorize_calls.fetch_add(1, Ordering::SeqCst);
         self.triggers.lock().push(trigger);
+        self.asked.lock().push(port.get());
         let owner = self.owners.lock().get(&port.get()).copied();
         async move { owner }
     }

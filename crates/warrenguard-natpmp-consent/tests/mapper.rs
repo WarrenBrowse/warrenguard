@@ -417,10 +417,15 @@ async fn an_exit_refusal_reports_the_slot_and_cools_the_port() {
     );
     rig.app_sends_from(47_001);
     assert!(eventually(LIMIT, || rig.handle.counters().exit_refused == 1).await);
-    assert!(
-        rig.events.try_recv().is_err(),
-        "a socket the user never asked about makes no event, even refused by the exit"
+    assert_eq!(
+        rig.events.try_recv(),
+        Ok(ConsentEvent::Unmapped {
+            port: port(47_001),
+            reason: UnmapReason::ExitRefused,
+        }),
+        "the lease shown as requesting ends with its reason, and no refusal is sent"
     );
+    assert!(rig.events.try_recv().is_err());
     assert_eq!(
         rig.budget.refused.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -459,9 +464,14 @@ fn renderings_never_name_a_port() {
         },
     );
     let session = TunnelSession::new(TUNNEL_IP, GATEWAY, 16);
+    let state = warrenguard_natpmp_consent::LeaseState::Mapped {
+        external_port: 50_123,
+    };
     for rendered in [
         format!("{p:?}"),
         format!("{table:?}"),
+        format!("{:?}", table.leases),
+        format!("{state:?}"),
         format!("{session:?}"),
     ] {
         for secret in ["47001", "50123", "10.66.3.7", "10.66.0.1"] {

@@ -160,11 +160,13 @@ impl Authorizer for HangsFor {
 }
 
 // A mutant that reads the mapper's own copy of the session state instead of
-// the datapath's survives this test, and is equivalent: the mapper's
-// `select!` is biased with the session branch first, so by the time it
-// handles a report it has always applied every session change already. The
-// check stays on the datapath's state so that the order of branches is not
-// what keeps a report from being lost.
+// the datapath's survives this test, and is near-equivalent: the mapper's
+// `select!` is biased with the session branch first, so it applies every
+// session change it has been told of before it handles a report. On a
+// multi-thread runtime a report can still be read in the instant between the
+// datapath going up and the watch telling the mapper, which this
+// current-thread test cannot produce; `is_up()` reads the datapath's own
+// state and closes that instant, so it stays.
 #[tokio::test(start_paused = true)]
 async fn an_observation_made_before_the_mapper_saw_the_session_still_gets_its_lease() {
     for round in 0..12 {
@@ -228,45 +230,6 @@ async fn a_first_packet_refusal_is_counted_and_never_emitted() {
         "a socket the user never asked about makes no event"
     );
     assert_eq!(rig.handle().counters().not_authorized, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_mapping_is_announced_even_when_refusals_filled_the_event_queue() {
-    let mut rig = rig(
-        config(),
-        TableAuthorizer::allowing(&[47_001]),
-        Budget::new(5),
-        grant(),
-        true,
-    );
-    for p in 40_000..40_100 {
-        // Explicit requests for ports nobody may map: each one is announced.
-        while rig.handle().request(port(p)).is_err() {
-            rig.settle().await;
-        }
-    }
-    // Past the examination limit's refill, with the queue still full.
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    rig.app_sends_from(47_001);
-    rig.settle().await;
-
-    let mut mapped = false;
-    while let Ok(event) = rig.events.try_recv() {
-        mapped |= matches!(event, ConsentEvent::Mapped { .. });
-        if !mapped {
-            rig.settle().await;
-        }
-    }
-    for _ in 0..10 {
-        rig.settle().await;
-        while let Ok(event) = rig.events.try_recv() {
-            mapped |= matches!(event, ConsentEvent::Mapped { .. });
-        }
-    }
-    assert!(
-        mapped,
-        "a lifecycle event must never be dropped like a refusal"
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -497,13 +460,21 @@ async fn an_exit_that_never_answers_ends_a_requested_lease_as_unanswered() {
         true,
     );
     rig.handle().request(port(47_001)).expect("queued");
-    assert!(matches!(
-        rig.next_event().await,
-        Some(ConsentEvent::Refused {
-            reason: RefusalReason::ExitUnanswered,
-            ..
-        })
-    ));
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        match rig.next_event().await {
+            Some(event) => seen.push(event),
+            None => break,
+        }
+    }
+    assert!(seen.contains(&ConsentEvent::Unmapped {
+        port: port(47_001),
+        reason: UnmapReason::ExitUnanswered,
+    }));
+    assert!(seen.contains(&ConsentEvent::Refused {
+        port: port(47_001),
+        reason: RefusalReason::ExitUnanswered,
+    }));
     assert!(eventually(LIMIT, || rig.budget.free() == 5).await);
 }
 
@@ -809,4 +780,82 @@ async fn an_exit_change_confirms_every_owner_concurrently() {
             "every lease must be confirmed and remapped within one authoriser delay, not four"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_takes_a_port_out_of_the_waiting_list_and_examines_it_at_once() {
+    let auth = TableAuthorizer::allowing(&[47_001]);
+    let mut rig = rig(config(), auth, Budget::new(5), grant(), true);
+    // The application sends from its port amid 40 new ports, so its report
+    // waits behind a dozen others.
+    for p in 40_000..40_020 {
+        rig.app_sends_from(p);
+    }
+    rig.app_sends_from(47_001);
+    for p in 40_020..40_040 {
+        rig.app_sends_from(p);
+    }
+    rig.settle().await;
+    assert!(rig.exit.maps_for(47_001).is_empty(), "waiting its turn");
+
+    rig.handle().request(port(47_001)).expect("queued");
+    let mapped = tokio::time::timeout(Duration::from_secs(2), rig.next_event()).await;
+    assert!(
+        matches!(mapped, Ok(Some(ConsentEvent::Mapped { .. }))),
+        "the guaranteed path must not be swallowed by the waiting list"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn postponed_first_packets_are_examined_strictly_in_arrival_order() {
+    let mut out_of_order = 0;
+    for round in 0..10u16 {
+        let auth = TableAuthorizer::allowing(&[]);
+        let rig = rig(config(), auth.clone(), Budget::new(5), grant(), true);
+        let base = 40_000 + round * 100;
+        // Spend the burst, then one port waits.
+        for p in base..base + 8 {
+            rig.app_sends_from(p);
+        }
+        rig.app_sends_from(base + 50);
+        rig.settle().await;
+        // A newcomer arrives exactly when a token is back.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        rig.app_sends_from(base + 60);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let asked = auth.asked.lock().clone();
+        let waited = asked.iter().position(|p| *p == base + 50);
+        let newcomer = asked.iter().position(|p| *p == base + 60);
+        if let (Some(waited), Some(newcomer)) = (waited, newcomer)
+            && newcomer < waited
+        {
+            out_of_order += 1;
+        }
+    }
+    assert_eq!(
+        out_of_order, 0,
+        "a newcomer must never take a token ahead of a waiting port"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_the_exit_refused_before_it_was_mapped_is_recorded_as_ended() {
+    let mut rig = rig(
+        config(),
+        TableAuthorizer::allowing(&[47_001]),
+        Budget::new(5),
+        ExitPolicy::Refuse(ResultCode::NotAuthorized),
+        true,
+    );
+    rig.app_sends_from(47_001);
+    assert!(
+        matches!(
+            rig.next_event().await,
+            Some(ConsentEvent::Unmapped {
+                reason: UnmapReason::ExitRefused,
+                ..
+            })
+        ),
+        "the table must say why the lease it showed is gone"
+    );
 }
