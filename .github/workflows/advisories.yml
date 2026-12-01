@@ -1,12 +1,12 @@
 name: Advisories
 
 # A new RUSTSEC advisory against a crate in Cargo.lock lands without any push
-# to this repo, and the CI scans only run on a push: the lock every client and
-# exit builds from can carry a known flaw for weeks while main stays green.
-# This runs the same two scans every day on main, with the ignore sets the CI
-# uses (`.cargo/audit.toml`, `deny.toml`), so a red here is a new advisory, not
-# a configuration drift. GitHub mails a failed scheduled run to the user who
-# last changed the cron line.
+# to this repo. This scans the lock every day and keeps one issue per
+# unaccepted advisory (label advisory-watch): opened once, closed by the scan
+# that stops seeing it. The run stays green whatever it finds, so an advisory
+# is one notification instead of a red run every day until someone triages it
+# (shared contract: warren-workspace shared/ci/README.md). It is red only when
+# a scan cannot be read.
 
 on:
   schedule:
@@ -15,31 +15,29 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
-env:
-  CARGO_TERM_COLOR: always
+concurrency:
+  group: advisory-watch
+  cancel-in-progress: false
 
 jobs:
-  audit:
-    name: cargo audit (scheduled)
+  watch:
+    name: advisory watch
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - run: cargo audit --deny warnings
-
-  deny-advisories:
-    name: cargo deny advisories (scheduled)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-      - run: cargo deny check advisories
+      - name: scan the lock and sync the advisory issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # cargo audit exits 1 on a finding; the script reads the report.
+          cargo audit --json --file Cargo.lock > "$RUNNER_TEMP/audit.json" || true
+          python3 scripts/ci/advisory_watch.py --scope cargo-main \
+            --accept-from deny.toml --accept-from .cargo/audit.toml \
+            --cargo-audit "Cargo.lock=$RUNNER_TEMP/audit.json"

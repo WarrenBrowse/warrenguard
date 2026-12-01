@@ -156,9 +156,17 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      # A push owns the advisories of the dependencies it changes. One
+      # published upstream against an unchanged lock is reported once, as an
+      # issue, by advisories.yml, instead of reddening every unrelated push.
+      - name: did this push change the dependency set
+        id: deps
+        run: bash scripts/ci/deps_changed.sh "${{ github.event.before || github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
       # `--deny warnings` as in warren-core: an unmaintained or yanked crate
       # fails here too, unless `.cargo/audit.toml` names it with a reason.
-      - run: cargo audit --deny warnings
+      - name: cargo audit
+        continue-on-error: ${{ steps.deps.outputs.changed != 'true' }}
+        run: cargo audit --deny warnings
 
   deny:
     name: cargo deny
@@ -172,7 +180,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      - run: cargo deny check
+      - run: cargo deny check bans licenses sources
+      - name: did this push change the dependency set
+        id: deps
+        run: bash scripts/ci/deps_changed.sh "${{ github.event.before || github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+      - name: cargo deny check advisories
+        continue-on-error: ${{ steps.deps.outputs.changed != 'true' }}
+        run: cargo deny check advisories
 
   quinn-advisory-watch:
     # cargo-audit and cargo-deny match advisories by (crate name, version), and
