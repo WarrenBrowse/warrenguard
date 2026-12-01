@@ -308,7 +308,9 @@ impl NatPmpFailureReason {
 /// re-asking the caller for parameters.
 pub struct RefreshLoopHandle {
     cancel_tx: Option<oneshot::Sender<()>>,
-    join_handle: JoinHandle<()>,
+    /// `None` once the task has been awaited to its end, so it is never
+    /// polled again.
+    join_handle: Option<JoinHandle<()>>,
     /// Request shape captured at spawn time. Reused by [`release`] to
     /// issue a final `lifetime = 0` Map per leg directed at the same
     /// `(client_ip, internal_port, proto)` tuple - the exit allocator
@@ -354,10 +356,13 @@ impl RefreshLoopHandle {
     /// per-client quota (default 1) refuses the new allocation until
     /// the old lease expires (~1 h).
     pub async fn release(&mut self) {
-        // Step 1: stop the loop. Any in-flight `request_map` aborts
-        // because the cancel channel races against the request future
-        // inside the loop (see `tokio::select! { biased; ... }`).
-        self.cancel();
+        // Step 1: stop the loop and wait for it to end. Any in-flight
+        // `request_map` aborts because the cancel channel races against the
+        // request future inside the loop (see `tokio::select! { biased; ...
+        // }`), and waiting for the task lets its exchange go: a transport
+        // that allows one exchange per port would refuse the delete while
+        // the loop still holds the port.
+        self.stop().await;
         // Step 2: issue the lifetime=0 Map, once per leg (a dual-proto
         // pair frees both its slots).
         for &proto in self.protos.legs() {
@@ -371,8 +376,21 @@ impl RefreshLoopHandle {
     /// # Errors
     ///
     /// Propagates a tokio `JoinError` if the task panicked.
-    pub async fn join(self) -> Result<(), tokio::task::JoinError> {
-        self.join_handle.await
+    pub async fn join(mut self) -> Result<(), tokio::task::JoinError> {
+        match self.join_handle.take() {
+            Some(task) => task.await,
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::cancel`], then waits for the loop task to end, so whatever
+    /// exchange it held is over. Idempotent.
+    pub async fn stop(&mut self) {
+        self.cancel();
+        if let Some(task) = self.join_handle.take() {
+            // A panicked loop has ended all the same.
+            let _ = task.await;
+        }
     }
 
     /// Returns `true` once the loop task has finished. Non-blocking.
@@ -380,7 +398,9 @@ impl RefreshLoopHandle {
     /// task.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.join_handle.is_finished()
+        self.join_handle
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
     }
 }
 
@@ -605,22 +625,19 @@ pub fn spawn_refresh_loop_with(
         bind_addr,
         credential,
     } = config;
+    let mut spec = MappingSpec::new(protos, internal_port, lifetime_secs)
+        .with_suggestion(suggested_external_port, suggestion);
+    spec.credential = credential;
     spawn_refresh_loop_via(
-        MappingSpec {
-            protos,
-            internal_port,
-            suggested_external_port,
-            lifetime_secs,
-            suggestion,
-            credential,
-        },
+        spec,
         Arc::new(KernelSocketTransport::new(server, bind_addr)),
         event_tx,
     )
 }
 
 /// What one refresh loop keeps mapped, independent of the path its requests
-/// take.
+/// take. Built with [`MappingSpec::new`] and the `with_` methods.
+#[non_exhaustive]
 pub struct MappingSpec {
     /// Which wire protocols the rule maps.
     pub protos: ForwardProtos,
@@ -634,6 +651,37 @@ pub struct MappingSpec {
     pub suggestion: SuggestionKind,
     /// Credential presented with every request of every cycle.
     pub credential: Option<CredentialProvider>,
+}
+
+impl MappingSpec {
+    /// `protos` of `internal_port` for `lifetime_secs`, the server picking
+    /// the external port, no credential.
+    #[must_use]
+    pub fn new(protos: ForwardProtos, internal_port: u16, lifetime_secs: u32) -> Self {
+        Self {
+            protos,
+            internal_port,
+            suggested_external_port: 0,
+            lifetime_secs,
+            suggestion: SuggestionKind::Sticky,
+            credential: None,
+        }
+    }
+
+    /// Asks for `port`, with `kind` deciding what a refusal of it does.
+    #[must_use]
+    pub fn with_suggestion(mut self, port: u16, kind: SuggestionKind) -> Self {
+        self.suggested_external_port = port;
+        self.suggestion = kind;
+        self
+    }
+
+    /// Presents what `credential` supplies with every request.
+    #[must_use]
+    pub fn with_credential(mut self, credential: CredentialProvider) -> Self {
+        self.credential = Some(credential);
+        self
+    }
 }
 
 /// [`spawn_refresh_loop_with`] over a caller-supplied transport: the map,
@@ -923,7 +971,7 @@ pub fn spawn_refresh_loop_via(
 
     RefreshLoopHandle {
         cancel_tx: Some(cancel_tx),
-        join_handle,
+        join_handle: Some(join_handle),
         transport,
         protos,
         internal_port,

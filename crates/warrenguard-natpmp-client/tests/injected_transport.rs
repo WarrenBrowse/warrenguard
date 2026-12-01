@@ -9,7 +9,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use warrenguard_natpmp_client::{
-    BoxFuture, GatewayFlow, GatewayTransport, MappingSpec, NatPmpEvent, SuggestionKind,
+    BoxFuture, ForwardProtos, GatewayFlow, GatewayTransport, MappingSpec, NatPmpEvent,
     request_map_via, spawn_refresh_loop_via,
 };
 use warrenguard_natpmp_protocol::{
@@ -182,14 +182,7 @@ async fn the_refresh_loop_maps_renews_and_releases_through_the_transport() {
     let (tx, mut rx) = mpsc::unbounded_channel();
 
     let mut handle = spawn_refresh_loop_via(
-        MappingSpec {
-            protos: warrenguard_natpmp_client::ForwardProtos::Udp,
-            internal_port: 47_003,
-            suggested_external_port: 0,
-            lifetime_secs: 60,
-            suggestion: SuggestionKind::Sticky,
-            credential: None,
-        },
+        MappingSpec::new(ForwardProtos::Udp, 47_003, 60),
         Arc::new(gateway.clone()),
         tx,
     );

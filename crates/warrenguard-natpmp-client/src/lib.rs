@@ -383,29 +383,41 @@ pub async fn request_map_via(
             "NAT-PMP map request sent"
         );
 
-        let mut buf = [0u8; 64];
-        let recv_fut = flow.recv(&mut buf);
-        let n = match tokio::time::timeout(Duration::from_millis(timeout_ms), recv_fut).await {
-            Ok(res) => res?,
-            Err(_) => {
-                // Timeout on this attempt - RFC says to double the
-                // timeout and retry. If attempts are exhausted, return
-                // a final Timeout to the caller.
-                if attempt >= max_attempts {
-                    tracing::warn!(
-                        max_attempts,
-                        "NAT-PMP request giving up after exhausted retries"
-                    );
-                    return Err(NatPmpClientError::Timeout);
+        // A transport that keeps one tuple per port can hand over an
+        // answer to an earlier exchange: it is skipped, within this
+        // attempt's window, without consuming an attempt.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let response = loop {
+            let mut buf = [0u8; 64];
+            match tokio::time::timeout_at(deadline, flow.recv(&mut buf)).await {
+                Ok(read) => {
+                    let n = read?;
+                    let response = parse_response(&buf[..n])?;
+                    if answers(&response, proto, internal_port, lifetime_secs) {
+                        break Some(response);
+                    }
+                    tracing::debug!("NAT-PMP answer to another exchange skipped");
                 }
-                tracing::debug!(attempt, "NAT-PMP timeout, retrying with doubled backoff");
-                timeout_ms = timeout_ms.saturating_mul(2);
-                continue;
+                Err(_) => break None,
             }
+        };
+        let Some(response) = response else {
+            // Timeout on this attempt - RFC says to double the timeout and
+            // retry. If attempts are exhausted, return a final Timeout.
+            if attempt >= max_attempts {
+                tracing::warn!(
+                    max_attempts,
+                    "NAT-PMP request giving up after exhausted retries"
+                );
+                return Err(NatPmpClientError::Timeout);
+            }
+            tracing::debug!(attempt, "NAT-PMP timeout, retrying with doubled backoff");
+            timeout_ms = timeout_ms.saturating_mul(2);
+            continue;
         };
 
         // Response received - no retry, return directly.
-        return match parse_response(&buf[..n])? {
+        return match response {
             Response::Map {
                 proto,
                 result_code: ResultCode::Success,
@@ -442,6 +454,29 @@ pub async fn request_map_via(
     // `unreachable!` catches a logic bug if a future path is added that
     // exits the loop without returning.
     unreachable!("request_map_with_retries loop must return inside its body")
+}
+
+/// Whether `response` can be the answer to a Map of `internal_port` over
+/// `proto` asking for `lifetime_secs`. An answer for another protocol or
+/// port, or a delete's answer to a map (and the reverse), belongs to another
+/// exchange. A refusal the server could not tie to a port (it echoes port 0)
+/// still answers this one.
+fn answers(response: &Response, proto: MapProto, internal_port: u16, lifetime_secs: u32) -> bool {
+    match *response {
+        Response::Map {
+            proto: answered_proto,
+            result_code,
+            internal_port: answered_port,
+            lifetime_secs: granted,
+            ..
+        } => {
+            let success = result_code == ResultCode::Success;
+            answered_proto == proto
+                && (answered_port == internal_port || (!success && answered_port == 0))
+                && (!success || (granted == 0) == (lifetime_secs == 0))
+        }
+        Response::ExternalAddress { .. } => true,
+    }
 }
 
 #[cfg(test)]
