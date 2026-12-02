@@ -321,6 +321,8 @@ pub struct RefreshLoopHandle {
     internal_port: u16,
     /// The legs whose delete [`Self::release`] sent unanswered.
     unanswered: Vec<MapProto>,
+    /// The gateway the first delete went to ([`GatewayTransport::epoch`]).
+    release_epoch: u64,
 }
 
 impl RefreshLoopHandle {
@@ -368,6 +370,7 @@ impl RefreshLoopHandle {
         // Step 2: issue the lifetime=0 Map, once per leg (a dual-proto
         // pair frees both its slots).
         self.unanswered.clear();
+        self.release_epoch = self.transport.epoch();
         for &proto in self.protos.legs() {
             if !send_release(self.transport.as_ref(), proto, self.internal_port).await {
                 self.unanswered.push(proto);
@@ -387,6 +390,12 @@ impl RefreshLoopHandle {
     /// its own, and the session that carries the deletes ends with it.
     pub async fn confirm_release(&mut self) -> bool {
         let legs = std::mem::take(&mut self.unanswered);
+        // The tunnel moved to another exit since the first delete: a resend
+        // would reach an exit that never held this mapping.
+        if !legs.is_empty() && self.transport.epoch() != self.release_epoch {
+            tracing::debug!("NAT-PMP release: the exit changed, no delete sent again");
+            return false;
+        }
         let transport = self.transport.as_ref();
         let port = self.internal_port;
         match legs.as_slice() {
@@ -1073,6 +1082,7 @@ pub fn spawn_refresh_loop_via(
         protos,
         internal_port,
         unanswered: Vec::new(),
+        release_epoch: 0,
     }
 }
 

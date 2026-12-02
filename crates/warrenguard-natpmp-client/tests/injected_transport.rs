@@ -217,6 +217,22 @@ async fn deletes_made_while_the_tunnel_stays_up_stop_at_their_bound() {
     );
 }
 
+// The exit changed after the first delete went unanswered: a resend would
+// reach the new exit, which never held this mapping, so none is sent.
+#[tokio::test(start_paused = true)]
+async fn no_delete_is_sent_again_to_another_exit() {
+    let gateway = ScriptedGateway::new(50_014, 300);
+    let mut handle = mapped(&gateway, 47_014, u32::MAX).await;
+
+    assert!(!handle.release().await, "unanswered");
+    *gateway.epoch.lock() += 1;
+    let started = tokio::time::Instant::now();
+    assert!(!handle.confirm_release().await);
+
+    assert_eq!(deletes(&gateway), 1, "nothing sent to the new exit");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
 // A teardown's release keeps its single attempt.
 #[tokio::test(start_paused = true)]
 async fn a_teardown_release_sends_one_delete() {
