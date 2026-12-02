@@ -3172,6 +3172,65 @@ mod tests {
     }
 
     #[test]
+    fn under_churn_no_draw_is_young_until_every_host_was_held_and_nobody_is_refused() {
+        // Section 7 of the bench checklist, which needs hours on a /16: on a
+        // /24, throwaway keys come and go past the pool's size while one key
+        // cycles a second session and another client keeps connecting.
+        let net = Ipv4Addr::new(10, 66, 0, 0);
+        let gw = Ipv4Addr::new(10, 66, 0, 1);
+        let mut pool = IpAllocator::with_seed(net, 24, gw, 11).expect("/24 pool");
+        pool.set_reuse_age(Duration::from_secs(8_100));
+        let cycler = [0xC1; 32];
+        let kept = pool.allocate_for_pubkey(1, cycler).expect("first session");
+        let mut cycled = HashSet::new();
+        let mut seen = HashSet::from([kept]);
+        let mut young_before = 0;
+        for i in 0..2_000u64 {
+            let mut key = [0xAB; 32];
+            key[..8].copy_from_slice(&i.to_le_bytes());
+            let conn = 10_000 + i;
+            let addr = pool
+                .allocate_for_pubkey(conn, key)
+                .expect("a throwaway key is never refused");
+            let fresh_host = seen.insert(addr);
+            let young = pool.young_draws();
+            if fresh_host {
+                assert_eq!(young, young_before, "draw {i} took a never-held host");
+            } else {
+                assert_eq!(young, young_before + 1, "draw {i} reused a young host");
+            }
+            pool.release(conn);
+
+            let second = 2 + i;
+            let own = pool
+                .allocate_for_pubkey_with_intent(second, cycler, SessionIntent::Fresh)
+                .expect("the cycling key is never refused");
+            seen.insert(own);
+            cycled.insert(own);
+            pool.release(second);
+
+            if i % 10 == 0 {
+                let mut visitor = [0xD0; 32];
+                visitor[..8].copy_from_slice(&i.to_le_bytes());
+                let conn = 1_000_000 + i;
+                let addr = pool
+                    .allocate_for_pubkey(conn, visitor)
+                    .expect("a client connecting every so often is never refused");
+                seen.insert(addr);
+                pool.release(conn);
+            }
+            young_before = pool.young_draws();
+        }
+        assert_eq!(seen.len(), 253, "the churn went past the pool's size");
+        assert!(pool.young_draws() > 0, "and the reuse past it is counted");
+        assert_eq!(
+            cycled.len(),
+            1,
+            "the cycling key kept its own former address"
+        );
+    }
+
+    #[test]
     fn a_key_rotation_moves_its_former_addresses_and_leaves_no_list_behind() {
         let net = Ipv4Addr::new(10, 66, 0, 0);
         let gw = Ipv4Addr::new(10, 66, 0, 1);

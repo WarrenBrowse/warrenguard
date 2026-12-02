@@ -2569,3 +2569,165 @@ async fn a_mapping_granted_again_before_its_deletion_ran_keeps_its_flows() {
         "the retry would have ended the new forward's flows"
     );
 }
+
+#[tokio::test]
+async fn consent_is_given_at_most_the_budget_a_minute_and_again_once_the_minute_passed() {
+    // A flip through the client takes seconds, so a bench cannot reach the
+    // figure; here every request lands at one instant. The new port spends
+    // the first unit of the minute, each consent given one more, and no
+    // withdrawal spends anything.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let budget = warrenguard_config::NATPMP_RATE_LIMIT_MAX_PER_WINDOW;
+    let t0 = Instant::now();
+    b.allocate_from_at(from(ALICE, 5_351), Proto::Udp, 40_001, 0, LIFETIME, t0)
+        .await
+        .expect("an inbound forward");
+    let mut given = 0;
+    loop {
+        match b
+            .allocate_from_at(from(ALICE, 40_001), Proto::Udp, 40_001, 0, LIFETIME, t0)
+            .await
+        {
+            Ok(_) => {
+                assert!(kernel.rewrites("udp", ALICE, 40_001));
+                given += 1;
+            }
+            Err(NatPmpError::RateLimited { .. }) => break,
+            Err(e) => panic!("unexpected {e}"),
+        }
+        b.allocate_from_at(from(ALICE, 5_351), Proto::Udp, 40_001, 0, LIFETIME, t0)
+            .await
+            .expect("a withdrawal is never refused");
+        assert!(given < budget, "{given} consents given within one instant");
+    }
+    assert_eq!(given, budget - 1, "the budget is {budget} changes a minute");
+    assert!(!kernel.rewrites("udp", ALICE, 40_001));
+
+    let window = Duration::from_secs(warrenguard_config::NATPMP_RATE_LIMIT_WINDOW_SECS);
+    b.allocate_from_at(
+        from(ALICE, 40_001),
+        Proto::Udp,
+        40_001,
+        0,
+        LIFETIME,
+        t0 + window + Duration::from_millis(1),
+    )
+    .await
+    .expect("once the minute passed, consent is given again");
+    assert!(kernel.rewrites("udp", ALICE, 40_001));
+}
+
+/// An executor that applies nothing and keeps every script, for a table too
+/// large for [`KernelModel`] to replay one transaction at a time. A script
+/// writing elements takes `element_delay`.
+#[derive(Default)]
+struct Tally {
+    scripts: Mutex<Vec<String>>,
+    element_delay: Mutex<Duration>,
+}
+
+impl Tally {
+    /// The scripts run from index `from` on that write elements.
+    fn element_scripts_since(&self, from: usize) -> Vec<String> {
+        self.scripts.lock()[from..]
+            .iter()
+            .filter(|s| s.contains(" element "))
+            .cloned()
+            .collect()
+    }
+}
+
+impl NftExecutor for Tally {
+    fn run_script(
+        &self,
+        script: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        self.scripts.lock().push(script.to_string());
+        let delay = if script.contains(" element ") {
+            *self.element_delay.lock()
+        } else {
+            Duration::ZERO
+        };
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn at_ten_thousand_mappings_a_sweep_writes_nothing_and_a_resync_is_one_transaction() {
+    // Section 3 quater of the bench checklist, which the bench could only
+    // approach with an equivalent `nft` script: what one sweep costs with
+    // 10 000 forwards held, and what a client's request waits for meanwhile.
+    let nft = Arc::new(Tally::default());
+    let b = NftablesBackend::with_bidirectional(Arc::clone(&nft), None, mapping())
+        .await
+        .expect("setup");
+    // Restored the way a restarting exit restores its saved forwards: one
+    // request at a time would only time the requests.
+    let per_client = warrenguard_config::NATPMP_QUOTA_PER_CLIENT_IP;
+    let first = u32::from(Ipv4Addr::new(10, 66, 8, 0));
+    let t0 = Instant::now();
+    let saved: Vec<Allocation> = (0..10_000u16)
+        .map(|i| Allocation {
+            external_port: 49_152 + i,
+            internal_ip: Ipv4Addr::from(first + u32::from(i) / per_client as u32),
+            internal_port: 40_000 + i % per_client as u16,
+            proto: Proto::Udp,
+            expires_at: t0 + LIFETIME,
+        })
+        .collect();
+    assert_eq!(b.restore(saved).await.len(), 10_000);
+    let now = t0 + Duration::from_secs(1);
+    let mut writes = Vec::new();
+    for _ in 0..warrenguard_natpmp_server::nftables::RESYNC_EVERY {
+        let before = nft.scripts.lock().len();
+        b.sweep_expired_at(now).await.expect("a sweep");
+        writes.push(nft.element_scripts_since(before));
+    }
+    let (resyncs, ordinary): (Vec<_>, Vec<_>) = writes.into_iter().partition(|w| !w.is_empty());
+    assert_eq!(ordinary.len(), 9, "an ordinary pass writes no element");
+    assert_eq!(resyncs.len(), 1, "one pass in ten resyncs");
+    assert_eq!(resyncs[0].len(), 1, "a resync is one transaction");
+    let live = resyncs[0][0]
+        .lines()
+        .filter(|l| l.starts_with("add element") && l.contains("natpmp_udp_live"))
+        .count();
+    assert_eq!(live, 10_000, "and it carries every forward");
+
+    // The next resync takes as long as one `nft` call; a request issued
+    // meanwhile waits for that call, then makes its own, never one call per
+    // forward held.
+    let call = Duration::from_millis(300);
+    *nft.element_delay.lock() = call;
+    for _ in 1..warrenguard_natpmp_server::nftables::RESYNC_EVERY {
+        b.sweep_expired_at(now).await.expect("an ordinary pass");
+    }
+    let request = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        b.allocate_from(from(BOB, 5_351), Proto::Udp, 40_001, 0, LIFETIME)
+            .await
+            .expect("a request during the resync");
+        started.elapsed()
+    };
+    let (swept, waited) = tokio::join!(b.sweep_expired_at(now), request);
+    swept.expect("the resync");
+    assert!(
+        nft.scripts
+            .lock()
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|s| s.contains("flush")),
+        "the request ran right after the resync"
+    );
+    assert!(
+        waited < call * 3,
+        "the request waited {waited:?} behind a resync of 10 000 forwards"
+    );
+}
