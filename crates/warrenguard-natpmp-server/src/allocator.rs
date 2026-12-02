@@ -1615,6 +1615,51 @@ impl Allocator {
         self.inner.lock().rate_limit_log.len()
     }
 
+    /// Whether `client_ip` may make one more change at `now`: a renewal that
+    /// moves its mapping to another public port, or that gives or withdraws
+    /// the source-rewrite consent. A change costs the backend a transaction
+    /// and kernel-flow deletions, so it spends the same per-source budget as
+    /// a new port; an unchanged renewal stays free. Reads the budget without
+    /// spending it ([`Self::record_change_at`] does, once the change applied).
+    ///
+    /// # Errors
+    ///
+    /// [`NatPmpError::RateLimited`] when the window is full.
+    pub fn change_allowed_at(&self, client_ip: Ipv4Addr, now: Instant) -> Result<(), NatPmpError> {
+        let mut g = self.inner.lock();
+        if within_rate_budget(
+            &mut g,
+            client_ip,
+            now,
+            self.rate_limit_window,
+            self.rate_limit_max,
+        ) {
+            return Ok(());
+        }
+        self.counters.rate_limited.fetch_add(1, Ordering::Relaxed);
+        let retry_after_secs = g
+            .rate_limit_log
+            .get(&client_ip)
+            .and_then(|log| log.front())
+            .map(|t| window_reset_secs(self.rate_limit_window, now.duration_since(*t)))
+            .unwrap_or(0);
+        Err(NatPmpError::RateLimited {
+            client: client_ip,
+            retry_after_secs,
+        })
+    }
+
+    /// Spends one unit of `client_ip`'s per-source budget for a change that
+    /// applied (see [`Self::change_allowed_at`]).
+    pub fn record_change_at(&self, client_ip: Ipv4Addr, now: Instant) {
+        self.inner
+            .lock()
+            .rate_limit_log
+            .entry(client_ip)
+            .or_default()
+            .push_back(now);
+    }
+
     /// Current per-source rate-limit budget for `client_ip`, without
     /// consuming a slot. Attached by the server to every Map response so
     /// the client/UI can warn before a ban and show a retry countdown

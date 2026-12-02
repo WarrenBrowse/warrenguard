@@ -19,14 +19,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use warrenguard_natpmp_server::flows::{FLOW_END_BURST, FlowFilter};
+use warrenguard_natpmp_server::flows::FlowFilter;
 use warrenguard_natpmp_server::nftables::{
     BidirectionalMapping, CT_MARK_HAIRPIN, CT_MARK_MAPPED_DNAT, CT_MARK_MAPPED_SNAT,
     HAIRPIN_SOURCE_PORT_MAX, HAIRPIN_SOURCE_PORT_MIN, NftExecutor, NftablesBackend,
     render_absent_inbound_mapping, render_absent_mapping, render_add_inbound_mapping,
     render_add_mapping, render_bidirectional_setup, render_delete_mapping, render_liveness_refresh,
 };
-use warrenguard_natpmp_server::{Allocation, PortForwardingBackend, Proto};
+use warrenguard_natpmp_server::{Allocation, NatPmpError, PortForwardingBackend, Proto};
 
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const ALICE: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 42);
@@ -171,7 +171,7 @@ fn the_hairpin_mark_needs_a_tunnel_flow_dnated_by_a_live_mapping() {
     );
     for proto in ["tcp", "udp"] {
         let expected = format!(
-            "add rule inet warren natpmp_mark_dnat meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original ip daddr . ct original proto-dst @natpmp_{proto}_live ct mark set ct mark or {CT_MARK_MAPPED_DNAT:#010x}"
+            "add rule inet warren natpmp_mark_dnat meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original proto-dst @natpmp_{proto}_live ct mark set ct mark or {CT_MARK_MAPPED_DNAT:#010x}"
         );
         assert!(
             rules.contains(&expected.as_str()),
@@ -197,7 +197,7 @@ fn a_flow_outliving_its_mapping_is_dropped() {
     assert_eq!(drops.len(), 5, "{drops:?}");
     for proto in ["tcp", "udp"] {
         assert!(drops.contains(&format!(
-            "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original ip daddr . ct original proto-dst != @natpmp_{proto}_live drop",
+            "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original proto-dst != @natpmp_{proto}_live drop",
             m = CT_MARK_MAPPED_DNAT
         ).as_str()));
         assert!(drops.contains(&format!(
@@ -243,7 +243,7 @@ fn add_mapping_installs_its_four_elements_together() {
         render_add_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC),
         "add element inet warren natpmp_udp_dnat { 60001 : 10.66.0.42 . 40001 }\n\
          add element inet warren natpmp_udp_snat { 10.66.0.42 . 40001 : 203.0.113.1 . 60001 }\n\
-         add element inet warren natpmp_udp_live { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n\
+         add element inet warren natpmp_udp_live { 10.66.0.42 . 40001 . 60001 }\n\
          add element inet warren natpmp_udp_rewrite { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n"
     );
 }
@@ -251,9 +251,9 @@ fn add_mapping_installs_its_four_elements_together() {
 #[test]
 fn an_inbound_mapping_installs_no_rewrite() {
     assert_eq!(
-        render_add_inbound_mapping("warren", Proto::Tcp, 60_001, ALICE, 40_001, PUBLIC),
+        render_add_inbound_mapping("warren", Proto::Tcp, 60_001, ALICE, 40_001),
         "add element inet warren natpmp_tcp_dnat { 60001 : 10.66.0.42 . 40001 }\n\
-         add element inet warren natpmp_tcp_live { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n"
+         add element inet warren natpmp_tcp_live { 10.66.0.42 . 40001 . 60001 }\n"
     );
 }
 
@@ -263,7 +263,7 @@ fn delete_mapping_removes_its_four_elements_together() {
         render_delete_mapping("warren", Proto::Tcp, 60_001, ALICE, 40_001, PUBLIC),
         "delete element inet warren natpmp_tcp_dnat { 60001 }\n\
          delete element inet warren natpmp_tcp_snat { 10.66.0.42 . 40001 }\n\
-         delete element inet warren natpmp_tcp_live { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n\
+         delete element inet warren natpmp_tcp_live { 10.66.0.42 . 40001 . 60001 }\n\
          delete element inet warren natpmp_tcp_rewrite { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n"
     );
 }
@@ -286,12 +286,12 @@ fn absent_mapping_removes_what_exists_and_tolerates_what_does_not() {
     let mut inbound = Elements::new();
     KernelModel::apply(
         &mut inbound,
-        &render_add_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC),
+        &render_add_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001),
     )
     .expect("install inbound");
     KernelModel::apply(
         &mut inbound,
-        &render_absent_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC),
+        &render_absent_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001),
     )
     .expect("removing an inbound mapping applies");
     assert!(inbound.is_empty(), "{inbound:?}");
@@ -334,6 +334,24 @@ struct KernelModel {
     ends: Mutex<Vec<FlowFilter>>,
     /// The next flow deletions fail, as a missing `conntrack` would.
     end_failures_left: Mutex<usize>,
+    /// Every flow deletion fails.
+    end_fail_all: Mutex<bool>,
+    /// Each flow deletion takes this long, as a walk of a full table does.
+    end_delay: Mutex<Duration>,
+    /// `conntrack --version` fails at start.
+    tool_missing: Mutex<bool>,
+    /// Every `nft` script as it ran and every flow deletion, interleaved in
+    /// the order they happened.
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+/// One entry of [`KernelModel::events`].
+#[derive(Debug, Clone)]
+enum Event {
+    /// A script finished; whether it applied.
+    Nft(String, bool),
+    /// A flow deletion was asked for.
+    End(FlowFilter),
 }
 
 impl KernelModel {
@@ -360,6 +378,31 @@ impl KernelModel {
         *self.table.lock()
     }
 
+    /// An element written behind the daemon's back (a lost result, an
+    /// operator's `nft`, a defect): the kernel holds it, no record names it.
+    fn plant(&self, set: &str, key: &str, value: Option<&str>) {
+        self.elements.lock().insert(
+            (set.to_string(), key.to_string()),
+            value.map(str::to_string),
+        );
+    }
+
+    /// Every element naming `ip`, in any family.
+    fn naming(&self, ip: Ipv4Addr) -> Vec<(String, String)> {
+        let ip = ip.to_string();
+        self.elements
+            .lock()
+            .iter()
+            .filter(|((_, key), value)| {
+                key.split(" . ").any(|p| p == ip)
+                    || value
+                        .as_deref()
+                        .is_some_and(|v| v.split(" . ").any(|p| p == ip))
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     fn scripts(&self) -> Vec<String> {
         self.scripts.lock().clone()
     }
@@ -383,6 +426,14 @@ impl KernelModel {
         for line in script.lines().map(str::trim) {
             if line.starts_with("delete table") {
                 state.clear();
+                continue;
+            }
+            if let Some(rest) = line
+                .strip_prefix("flush map inet warren ")
+                .or_else(|| line.strip_prefix("flush set inet warren "))
+            {
+                let name = rest.trim();
+                state.retain(|(set, _), _| set != name);
                 continue;
             }
             let toks: Vec<&str> = line.splitn(6, ' ').collect();
@@ -439,10 +490,7 @@ impl KernelModel {
                 let value = value.clone().unwrap_or_default();
                 let (ip, port) = value.split_once(" . ").unwrap_or_default();
                 live_expected.insert(
-                    (
-                        format!("{proto}_live"),
-                        format!("{ip} . {port} . {PUBLIC} . {key}"),
-                    ),
+                    (format!("{proto}_live"), format!("{ip} . {port} . {key}")),
                     None,
                 );
             }
@@ -490,6 +538,14 @@ impl KernelModel {
         out
     }
 
+    fn events_handle(&self) -> &Arc<Mutex<Vec<Event>>> {
+        &self.events
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events.lock().clone()
+    }
+
     fn ends(&self) -> Vec<FlowFilter> {
         self.ends.lock().clone()
     }
@@ -500,6 +556,11 @@ impl KernelModel {
 }
 
 impl NftExecutor for KernelModel {
+    fn flow_tool_available(&self) -> impl std::future::Future<Output = bool> + Send {
+        let available = !*self.tool_missing.lock();
+        async move { available }
+    }
+
     fn run_script(
         &self,
         script: &str,
@@ -552,10 +613,13 @@ impl NftExecutor for KernelModel {
                 Err(e) => Err(e),
             }
         };
+        let events = Arc::clone(self.events_handle());
+        let logged = script.to_string();
         async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            events.lock().push(Event::Nft(logged, result.is_ok()));
             result
         }
     }
@@ -563,19 +627,26 @@ impl NftExecutor for KernelModel {
     fn end_flows(
         &self,
         filter: &FlowFilter,
-    ) -> impl std::future::Future<Output = Result<usize, String>> + Send {
+    ) -> impl std::future::Future<Output = Result<usize, NatPmpError>> + Send {
         let fail = {
             let mut left = self.end_failures_left.lock();
             let fail = *left > 0;
             *left = left.saturating_sub(1);
             fail
-        };
+        } || *self.end_fail_all.lock();
+        self.events_handle().lock().push(Event::End(*filter));
         if !fail {
             self.ends.lock().push(*filter);
         }
+        let end_delay = *self.end_delay.lock();
         async move {
+            if !end_delay.is_zero() {
+                tokio::time::sleep(end_delay).await;
+            }
             if fail {
-                Err("conntrack: Operation failed: simulated".to_string())
+                Err(NatPmpError::Backend(
+                    "conntrack: Operation failed: simulated".to_string(),
+                ))
             } else {
                 Ok(1)
             }
@@ -587,6 +658,30 @@ async fn backend(kernel: &Arc<KernelModel>) -> NftablesBackend<KernelModel> {
     NftablesBackend::with_bidirectional(Arc::clone(kernel), None, mapping())
         .await
         .expect("setup")
+}
+
+/// Waits until the backend's flow worker has nothing left to run.
+async fn settled(b: &NftablesBackend<KernelModel>, _kernel: &KernelModel) {
+    assert!(
+        b.flow_ends_settled(Duration::from_secs(600)).await,
+        "the flow deletions settle"
+    );
+}
+
+/// Waits until the worker is parked: nothing queued, and past the pause it
+/// takes after a call. A deletion queued from now on runs at once.
+async fn idle(b: &NftablesBackend<KernelModel>, kernel: &KernelModel) {
+    settled(b, kernel).await;
+    tokio::time::sleep(
+        warrenguard_natpmp_server::flows::FLOW_END_SPACING + Duration::from_millis(50),
+    )
+    .await;
+}
+
+/// The flow deletions run so far, once the worker settled.
+async fn ends_after(b: &NftablesBackend<KernelModel>, kernel: &KernelModel) -> Vec<FlowFilter> {
+    settled(b, kernel).await;
+    kernel.ends()
 }
 
 fn assert_coherent(kernel: &KernelModel) {
@@ -661,10 +756,7 @@ async fn a_mapping_requested_from_another_port_stays_inbound_only() {
     .expect("allocate");
     assert_eq!(
         kernel.scripts().last().map(String::as_str),
-        Some(
-            render_add_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC)
-                .as_str()
-        ),
+        Some(render_add_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001).as_str()),
         "a socket that did not ask keeps its unlinkable random source"
     );
     assert!(!kernel.rewrites("udp", ALICE, 40_001));
@@ -758,7 +850,7 @@ async fn a_renewal_from_another_port_downgrades_in_one_transaction() {
         format!(
             "{}{}",
             render_absent_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC),
-            render_add_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC)
+            render_add_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001)
         )
     );
     assert!(
@@ -794,7 +886,7 @@ async fn a_renewal_from_the_mapped_port_upgrades_in_one_transaction() {
         scripts[before],
         format!(
             "{}{}",
-            render_absent_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC),
+            render_absent_inbound_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001),
             render_add_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC)
         )
     );
@@ -898,7 +990,9 @@ async fn every_mapping_lifecycle_step_keeps_the_elements_coherent() {
             .expect("client release")
     );
     assert!(kernel.elements().is_empty(), "{:?}", kernel.elements());
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(BOB));
 
     // restore reinstalls whole mappings, inbound only: the consent of the
@@ -970,6 +1064,7 @@ async fn a_failed_transaction_still_removes_the_mappings_it_evicted() {
         kernel.elements()
     );
     assert_eq!(b.allocator().active_count(), 0);
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
     assert_coherent(&kernel);
 }
@@ -1004,6 +1099,7 @@ async fn an_address_stays_named_while_an_evicted_mappings_elements_remain() {
 
     b.sweep_expired_at(t0).await.expect("the sweep retries");
     assert!(kernel.elements().is_empty(), "{:?}", kernel.elements());
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
     assert_coherent(&kernel);
 }
@@ -1026,6 +1122,7 @@ async fn a_failed_install_frees_its_quota_whatever_the_kernel_holds() {
         "the outcome of the lost add is unknown, so the address stays claimed"
     );
     b.sweep_expired().await.expect("sweep");
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
     assert!(kernel.elements().is_empty());
 }
@@ -1126,32 +1223,44 @@ async fn the_sweep_removes_an_expired_mapping_without_waiting_for_a_request() {
     assert!(!kernel.holds("natpmp_udp_dnat", "60001"));
     assert!(kernel.rewrites("udp", BOB, 40_002), "a live mapping stays");
     assert_eq!(b.allocator().active_count(), 1);
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
     assert_coherent(&kernel);
 }
 
 #[tokio::test]
-async fn the_sweep_is_inert_without_the_feature() {
+async fn without_the_feature_the_sweep_expires_a_forward_too() {
+    // The forward guard and the deletions run in both modes, so does the
+    // sweep: an expired forward stops at the next pass, not at the next
+    // request of whoever comes.
     let kernel = KernelModel::new();
     let b = NftablesBackend::new(Arc::clone(&kernel))
         .await
         .expect("setup");
+    settled(&b, &kernel).await;
+    kernel.clear_ends();
     let t0 = Instant::now();
     b.allocate_at(ALICE, Proto::Udp, 40_001, 60_001, LIFETIME, t0)
         .await
         .expect("allocate");
-    let before = kernel.scripts().len();
-    b.sweep_expired_at(t0 + LONG).await.expect("no-op");
-    assert_eq!(
-        kernel.scripts().len(),
-        before,
-        "no script without the feature"
+    b.sweep_expired_at(t0 + LONG).await.expect("sweep");
+    assert_eq!(b.allocator().active_count(), 0);
+    assert!(
+        kernel.naming(ALICE).is_empty(),
+        "{:?}",
+        kernel.naming(ALICE)
     );
     assert_eq!(
-        b.allocator().active_count(),
-        1,
-        "the option off keeps today's lazy sweep on the next request"
+        ends_after(&b, &kernel).await,
+        vec![FlowFilter::To {
+            proto: Proto::Udp,
+            addr: ALICE,
+            port: 40_001,
+            public: None,
+            ext: 60_001,
+        }]
     );
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
 }
 
@@ -1223,8 +1332,8 @@ async fn without_the_feature_no_rewrite_element_is_ever_installed() {
     b.release(&a).await.expect("release");
     for s in kernel.scripts() {
         assert!(
-            !s.contains("_snat") && !s.contains("_live") && !s.contains("natpmp_alive"),
-            "feature off must emit exactly today's scripts, got:\n{s}"
+            !s.contains("_snat") && !s.contains("_rewrite") && !s.contains("natpmp_alive"),
+            "feature off never rewrites a source, got:\n{s}"
         );
     }
 }
@@ -1291,6 +1400,7 @@ async fn the_sweep_rebuilds_a_flushed_table_and_forgets_what_the_flush_removed()
     b.sweep_expired_at(t0).await.expect("the sweep recovers");
     assert!(kernel.has_table());
     assert!(kernel.rewrites("udp", ALICE, 40_001));
+    settled(&b, &kernel).await;
     assert!(
         !b.kernel_names_address(BOB),
         "the flush removed Bob's elements, so his address is free"
@@ -1346,6 +1456,7 @@ async fn unconfirmed_removals_are_capped() {
         .filter(|i| b.kernel_names_address(client(*i)))
         .count();
     assert_eq!(named, MAX_UNCONFIRMED_REMOVALS);
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(client(MAX_UNCONFIRMED_REMOVALS + 2)));
     assert_eq!(b.allocator().active_count(), 0);
 }
@@ -1363,7 +1474,9 @@ async fn the_sweep_lets_requests_through_between_individual_removals() {
             .expect("mapping");
         b.allocator().take_active_for_port(port);
     }
-    // The batch removal fails, so the sweep removes them one by one, slowly.
+    // The resync and the batch removal fail, so the sweep removes them one
+    // by one, slowly.
+    kernel.fail_containing.lock().push("flush map".into());
     kernel
         .fail_containing
         .lock()
@@ -1390,6 +1503,7 @@ async fn the_sweep_lets_requests_through_between_individual_removals() {
     );
     assert!(!sweep.is_finished(), "the sweep was still working");
     sweep.await.expect("join").expect("sweep");
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE) && !b.kernel_names_address(carol));
 }
 
@@ -1417,6 +1531,7 @@ async fn a_mapping_its_client_deleted_while_the_table_was_gone_never_comes_back(
         "a rebuild must not reinstall a mapping the client deleted: {:?}",
         kernel.elements()
     );
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
 }
 
@@ -1520,7 +1635,7 @@ fn rewritten(ip: Ipv4Addr, port: u16, ext: u16) -> FlowFilter {
     FlowFilter::From {
         proto: Proto::Udp,
         addr: ip,
-        port: Some(port),
+        port,
         via: Some(sock(PUBLIC, ext)),
     }
 }
@@ -1529,7 +1644,7 @@ fn socket_flows(ip: Ipv4Addr, port: u16) -> FlowFilter {
     FlowFilter::From {
         proto: Proto::Udp,
         addr: ip,
-        port: Some(port),
+        port,
         via: None,
     }
 }
@@ -1538,9 +1653,9 @@ fn forwarded(ip: Ipv4Addr, port: u16, ext: u16) -> FlowFilter {
     FlowFilter::To {
         proto: Proto::Udp,
         addr: ip,
-        port: Some(port),
+        port,
         public: Some(PUBLIC),
-        ext: Some(ext),
+        ext,
     }
 }
 
@@ -1550,14 +1665,14 @@ async fn a_restart_ends_every_flow_a_previous_daemon_marked() {
     // hairpinned keeps its translation into the next one, option on or off.
     for bidirectional in [true, false] {
         let kernel = KernelModel::new();
-        if bidirectional {
-            backend(&kernel).await;
+        let b = if bidirectional {
+            backend(&kernel).await
         } else {
             NftablesBackend::new(Arc::clone(&kernel))
                 .await
-                .expect("setup");
-        }
-        let ends = kernel.ends();
+                .expect("setup")
+        };
+        let ends = ends_after(&b, &kernel).await;
         for mark in [CT_MARK_MAPPED_SNAT, CT_MARK_MAPPED_DNAT, CT_MARK_HAIRPIN] {
             assert!(
                 ends.contains(&FlowFilter::Marked(mark)),
@@ -1574,12 +1689,13 @@ async fn consent_withdrawn_ends_the_flows_its_rewrite_translated_and_nothing_els
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("consenting");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("renewed without consent");
     assert_eq!(
-        kernel.ends(),
+        ends_after(&b, &kernel).await,
         vec![rewritten(ALICE, 40_001, 60_001)],
         "the socket's flows still leaving from the public port end; its forwarded flows \
          keep arriving, the forward did not change"
@@ -1593,11 +1709,15 @@ async fn consent_given_ends_the_socket_s_flows_so_they_take_the_mapping() {
     b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("plain");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("now consenting");
-    assert_eq!(kernel.ends(), vec![socket_flows(ALICE, 40_001)]);
+    assert_eq!(
+        ends_after(&b, &kernel).await,
+        vec![socket_flows(ALICE, 40_001)]
+    );
 }
 
 #[tokio::test]
@@ -1607,11 +1727,12 @@ async fn a_new_public_port_ends_the_old_port_s_flows_both_ways() {
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("first port");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_002, LIFETIME)
         .await
         .expect("moved");
-    let ends = kernel.ends();
+    let ends = ends_after(&b, &kernel).await;
     assert!(ends.contains(&forwarded(ALICE, 40_001, 60_001)), "{ends:?}");
     assert!(
         ends.contains(&socket_flows(ALICE, 40_001)),
@@ -1628,8 +1749,8 @@ async fn a_renewal_that_changes_nothing_ends_nothing() {
             .await
             .expect("renewal");
     }
-    let after_first: Vec<FlowFilter> = kernel
-        .ends()
+    let after_first: Vec<FlowFilter> = ends_after(&b, &kernel)
+        .await
         .into_iter()
         .filter(|f| !matches!(f, FlowFilter::Marked(_)))
         .collect();
@@ -1650,6 +1771,7 @@ async fn a_release_ends_the_forward_and_the_rewrite() {
     b.allocate_from(from(BOB, 5_351), Proto::Udp, 40_002, 60_002, LIFETIME)
         .await
         .expect("plain");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     assert!(
         b.release_by_client(ALICE, 40_001, Proto::Udp)
@@ -1657,19 +1779,23 @@ async fn a_release_ends_the_forward_and_the_rewrite() {
             .expect("delete")
     );
     assert_eq!(
-        kernel.ends(),
+        ends_after(&b, &kernel).await,
         vec![
             forwarded(ALICE, 40_001, 60_001),
             rewritten(ALICE, 40_001, 60_001)
         ]
     );
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     assert!(
         b.release_by_client(BOB, 40_002, Proto::Udp)
             .await
             .expect("delete")
     );
-    assert_eq!(kernel.ends(), vec![forwarded(BOB, 40_002, 60_002)]);
+    assert_eq!(
+        ends_after(&b, &kernel).await,
+        vec![forwarded(BOB, 40_002, 60_002)]
+    );
 }
 
 #[tokio::test]
@@ -1691,18 +1817,32 @@ async fn an_expired_or_reaped_mapping_ends_its_flows() {
         .allocate_from_at(from(BOB, 40_002), Proto::Udp, 40_002, 60_002, LONG, t0)
         .await
         .expect("mapping");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     b.sweep_expired_at(t0 + LIFETIME + Duration::from_secs(1))
         .await
         .expect("sweep");
-    assert!(kernel.ends().contains(&forwarded(ALICE, 40_001, 60_001)));
-    assert!(kernel.ends().contains(&rewritten(ALICE, 40_001, 60_001)));
+    assert!(
+        ends_after(&b, &kernel)
+            .await
+            .contains(&forwarded(ALICE, 40_001, 60_001))
+    );
+    assert!(
+        ends_after(&b, &kernel)
+            .await
+            .contains(&rewritten(ALICE, 40_001, 60_001))
+    );
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     b.allocator().take_active_for_port(reaped.external_port);
     b.release(&reaped)
         .await
         .expect("the cleanup worker's release");
-    assert!(kernel.ends().contains(&forwarded(BOB, 40_002, 60_002)));
+    assert!(
+        ends_after(&b, &kernel)
+            .await
+            .contains(&forwarded(BOB, 40_002, 60_002))
+    );
 }
 
 #[tokio::test]
@@ -1716,6 +1856,7 @@ async fn without_the_feature_a_released_forward_ends_its_flows() {
     b.allocate(ALICE, Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("mapping");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     assert!(
         b.release_by_client(ALICE, 40_001, Proto::Udp)
@@ -1723,24 +1864,25 @@ async fn without_the_feature_a_released_forward_ends_its_flows() {
             .expect("delete")
     );
     assert_eq!(
-        kernel.ends(),
+        ends_after(&b, &kernel).await,
         vec![FlowFilter::To {
             proto: Proto::Udp,
             addr: ALICE,
-            port: Some(40_001),
+            port: 40_001,
             public: None,
-            ext: Some(60_001),
+            ext: 60_001,
         }]
     );
 }
 
 #[tokio::test]
-async fn a_failed_end_waits_keeps_its_address_named_and_is_retried() {
+async fn a_failed_end_keeps_its_address_named_until_it_succeeds() {
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("consenting");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     *kernel.end_failures_left.lock() = 2;
     assert!(
@@ -1748,70 +1890,479 @@ async fn a_failed_end_waits_keeps_its_address_named_and_is_retried() {
             .await
             .expect("the delete stands")
     );
-    assert!(kernel.ends().is_empty(), "both ends failed");
     assert!(
         b.kernel_names_address(ALICE),
         "while its translations may live, the address is not handed to another session"
     );
-    b.sweep_expired().await.expect("the sweep retries");
     assert_eq!(
-        kernel.ends(),
+        ends_after(&b, &kernel).await,
         vec![
             forwarded(ALICE, 40_001, 60_001),
             rewritten(ALICE, 40_001, 60_001)
-        ]
+        ],
+        "both deletions were retried by the worker, with no request nor sweep"
     );
+    settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
 }
 
-#[tokio::test]
-async fn a_client_changing_its_mappings_in_a_loop_cannot_exceed_the_deletion_budget() {
+#[tokio::test(start_paused = true)]
+async fn a_deletion_that_never_succeeds_is_abandoned_within_its_bound_and_frees_the_address() {
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    settled(&b, &kernel).await;
+    *kernel.end_fail_all.lock() = true;
+    let t0 = tokio::time::Instant::now();
+    b.release_by_client(ALICE, 40_001, Proto::Udp)
+        .await
+        .expect("the delete stands");
+    assert!(b.kernel_names_address(ALICE));
+    settled(&b, &kernel).await;
+    assert!(
+        t0.elapsed() <= warrenguard_natpmp_server::flows::MAX_AGE,
+        "abandoned within its bound, after {:?}",
+        t0.elapsed()
+    );
+    settled(&b, &kernel).await;
+    assert!(
+        !b.kernel_names_address(ALICE),
+        "an abandoned deletion frees the address"
+    );
+    assert_eq!(b.flow_end_stats().abandoned_total, 2);
+}
+
+#[tokio::test]
+async fn a_client_changing_its_mappings_in_a_loop_is_rate_limited_and_its_queue_bounded() {
+    // Each consent flip is a change: it spends the per-source request budget
+    // like a new port, so a loop of flips is refused long before it could
+    // flood the deletions of anyone.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("first grant");
+    let mut refused = 0;
+    let mut applied = 0;
     for i in 0..60u16 {
-        let source = if i % 2 == 0 { 40_001 } else { 5_351 };
-        b.allocate_from(from(ALICE, source), Proto::Udp, 40_001, 60_001, LIFETIME)
+        let source = if i % 2 == 0 { 5_351 } else { 40_001 };
+        let before = kernel.rewrites("udp", ALICE, 40_001);
+        match b
+            .allocate_from(from(ALICE, source), Proto::Udp, 40_001, 60_001, LIFETIME)
             .await
-            .expect("renewal flipping consent");
+        {
+            Ok(_) => {
+                if kernel.rewrites("udp", ALICE, 40_001) != before {
+                    applied += 1;
+                }
+            }
+            Err(NatPmpError::RateLimited { .. }) => refused += 1,
+            Err(e) => panic!("unexpected {e}"),
+        }
+        assert!(
+            b.flow_end_stats().waiting <= warrenguard_natpmp_server::flows::MAX_PENDING_PER_ADDRESS
+        );
     }
-    let ran = kernel.ends().len();
+    let budget = warrenguard_config::NATPMP_RATE_LIMIT_MAX_PER_WINDOW;
     assert!(
-        ran <= FLOW_END_BURST as usize + 1,
-        "{ran} deletions ran in a loop of consent flips: the budget paces them"
+        applied <= budget,
+        "{applied} consent changes applied, {refused} refused, the budget is {budget}"
     );
+    assert!(refused > 0);
+    // An unchanged renewal is never refused.
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 0, LIFETIME)
+        .await
+        .map(|_| ())
+        .or_else(|e| match e {
+            NatPmpError::RateLimited { .. } => Ok(()),
+            e => Err(e),
+        })
+        .expect("a renewal");
+}
+
+#[tokio::test]
+async fn an_unchanged_renewal_spends_no_budget() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    for _ in 0..60 {
+        b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+            .await
+            .expect("renewals are free");
+    }
+}
+
+/// The element whose change a deletion follows, and whether that change
+/// adds it (consent given) or removes it.
+fn changed_element(filter: &FlowFilter) -> Option<(String, String, bool)> {
+    let p = |proto| if proto == Proto::Tcp { "tcp" } else { "udp" };
+    match *filter {
+        FlowFilter::To {
+            proto,
+            addr,
+            port,
+            ext,
+            ..
+        } => Some((
+            format!("natpmp_{}_live", p(proto)),
+            format!("{addr} . {port} . {ext}"),
+            false,
+        )),
+        FlowFilter::From {
+            proto,
+            addr,
+            port,
+            via,
+        } => Some((
+            format!("natpmp_{}_snat", p(proto)),
+            format!("{addr} . {port}"),
+            via.is_none(),
+        )),
+        FlowFilter::Marked(_) => None,
+    }
+}
+
+/// Every deletion in the log follows an applied script that made the change
+/// it ends: the last applied script touching the element before the deletion
+/// is the one that removed it (or, for a consent given, added it).
+fn assert_ends_follow_their_change(kernel: &KernelModel) {
+    let events = kernel.events();
+    for (i, e) in events.iter().enumerate() {
+        let Event::End(f) = e else { continue };
+        let Some((set, key, added)) = changed_element(f) else {
+            assert!(
+                events[..i].iter().any(|p| matches!(p, Event::Nft(_, true))),
+                "{f:?} ran before the setup applied"
+            );
+            continue;
+        };
+        let adds = format!("add element inet warren {set} {{ {key}");
+        let deletes = format!("delete element inet warren {set} {{ {key}");
+        let flush = if set.ends_with("_live") {
+            format!("flush set inet warren {set}")
+        } else {
+            format!("flush map inet warren {set}")
+        };
+        let last = events[..i].iter().rev().find_map(|p| match p {
+            Event::Nft(script, true)
+                if script.contains(&adds)
+                    || script.contains(&deletes)
+                    || script.contains(&flush)
+                    || script.contains("delete table inet warren") =>
+            {
+                Some(script)
+            }
+            _ => None,
+        });
+        let ok = last.is_some_and(|script| {
+            let ends_with_add = script
+                .lines()
+                .rev()
+                .find(|l| {
+                    l.starts_with(&adds)
+                        || l.starts_with(&deletes)
+                        || l.starts_with(&flush)
+                        || l.starts_with("delete table")
+                })
+                .is_some_and(|l| l.starts_with(&adds));
+            ends_with_add == added
+        });
+        assert!(
+            ok,
+            "deletion {f:?} ran before the nft change it follows: {events:#?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_deletion_follows_the_nft_change_it_ends_on_every_path() {
+    for bidirectional in [true, false] {
+        let kernel = KernelModel::new();
+        // Each element script takes long enough for an early deletion to show.
+        *kernel.delay.lock() = Duration::from_millis(20);
+        let b = if bidirectional {
+            backend(&kernel).await
+        } else {
+            NftablesBackend::new(Arc::clone(&kernel))
+                .await
+                .expect("setup")
+        };
+        let t0 = Instant::now();
+        let src = |p| {
+            if bidirectional {
+                from(ALICE, p)
+            } else {
+                from(ALICE, 5_351)
+            }
+        };
+        // Grant, consent withdrawn and given back (bidirectional), port moved.
+        idle(&b, &kernel).await;
+        b.allocate_from(src(40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+            .await
+            .expect("grant");
+        idle(&b, &kernel).await;
+        b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
+            .await
+            .expect("renewal from another port");
+        idle(&b, &kernel).await;
+        b.allocate_from(src(40_001), Proto::Udp, 40_001, 60_002, LIFETIME)
+            .await
+            .expect("moved");
+        // Deleted by the client, then by the cleanup worker's path.
+        idle(&b, &kernel).await;
+        b.release_by_client(ALICE, 40_001, Proto::Udp)
+            .await
+            .expect("delete");
+        idle(&b, &kernel).await;
+        let bob = b
+            .allocate_from(from(BOB, 40_002), Proto::Udp, 40_002, 60_003, LIFETIME)
+            .await
+            .expect("bob");
+        idle(&b, &kernel).await;
+        b.release(&bob).await.expect("cleanup worker release");
+        // A failed install removed on its own.
+        kernel
+            .fail_containing
+            .lock()
+            .push("natpmp_udp_dnat { 60004".into());
+        idle(&b, &kernel).await;
+        let _ = b
+            .allocate_from(from(BOB, 40_002), Proto::Udp, 40_002, 60_004, LIFETIME)
+            .await;
+        // Expiry by the sweep, then a rebuild after a flush.
+        idle(&b, &kernel).await;
+        b.allocate_from_at(
+            from(ALICE, 40_001),
+            Proto::Udp,
+            40_001,
+            60_005,
+            LIFETIME,
+            t0,
+        )
+        .await
+        .expect("expiring");
+        idle(&b, &kernel).await;
+        b.sweep_expired_at(t0 + LIFETIME + Duration::from_secs(1))
+            .await
+            .expect("sweep");
+        idle(&b, &kernel).await;
+        b.allocate_from(src(40_003), Proto::Udp, 40_003, 60_006, LIFETIME)
+            .await
+            .expect("before the flush");
+        b.allocator().take_active_for_port(60_006);
+        kernel.flush_ruleset();
+        idle(&b, &kernel).await;
+        b.sweep_expired().await.expect("rebuild");
+        settled(&b, &kernel).await;
+        assert!(
+            kernel
+                .events()
+                .iter()
+                .filter(|e| matches!(e, Event::End(_)))
+                .count()
+                >= 6,
+            "bidirectional {bidirectional}: {:#?}",
+            kernel.events()
+        );
+        assert_ends_follow_their_change(&kernel);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_release_ends_nothing() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("grant");
+    settled(&b, &kernel).await;
+    kernel.clear_ends();
+    kernel.arm_failure();
+    b.release_by_client(ALICE, 40_001, Proto::Udp)
+        .await
+        .expect_err("the nft change failed");
     assert!(
-        b.kernel_names_address(ALICE),
-        "what could not run yet waits, and keeps the address claimed"
+        ends_after(&b, &kernel).await.is_empty(),
+        "the mapping still stands, so its flows are valid"
     );
 }
 
-#[test]
-fn the_rewrite_set_holds_consenting_mappings_and_the_guard_checks_it() {
-    let s = setup();
-    assert!(s.contains(
-        "add set inet warren natpmp_udp_rewrite { type ipv4_addr . inet_service . ipv4_addr . inet_service ; }"
-    ));
-    let rules = rule_lines(&s);
-    assert!(rules.contains(&format!(
-        "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto udp ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst != @natpmp_udp_rewrite drop",
-        m = CT_MARK_MAPPED_SNAT
-    ).as_str()), "a flow rewritten for a consent since withdrawn is dropped even when its forward stays");
-    assert!(rules.contains(&format!(
-        "add rule inet warren natpmp_mark_snat ct state new ct status snat meta l4proto udp ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst @natpmp_udp_rewrite ct mark set ct mark or {CT_MARK_MAPPED_SNAT:#010x}"
-    ).as_str()), "only a flow the rewrite translated is marked as rewritten");
+#[tokio::test]
+async fn without_the_tool_nothing_is_queued_and_no_address_is_claimed_for_it() {
+    let kernel = KernelModel::new();
+    *kernel.tool_missing.lock() = true;
+    let b = backend(&kernel).await;
+    assert!(!b.flow_end_stats().tool_available);
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("grant");
+    b.release_by_client(ALICE, 40_001, Proto::Udp)
+        .await
+        .expect("delete");
+    settled(&b, &kernel).await;
+    assert!(
+        !b.kernel_names_address(ALICE),
+        "the guard keeps a stale flow from delivering; a deletion that cannot run claims nothing"
+    );
+    assert!(kernel.ends().is_empty());
+    assert!(b.flow_end_stats().skipped_total >= 2);
 }
 
-#[test]
-fn a_lapsed_gate_stops_the_flows_it_opened() {
-    let rules = setup();
-    let lapse = format!(
-        "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} != 0x00000000 meta l4proto != @natpmp_alive drop",
-        m = CT_MARK_MAPPED_SNAT | CT_MARK_HAIRPIN
-    );
+#[tokio::test]
+async fn the_forward_guard_is_installed_without_the_feature_too() {
+    let kernel = KernelModel::new();
+    let _b = NftablesBackend::new(Arc::clone(&kernel))
+        .await
+        .expect("setup");
+    let setup = &kernel.scripts()[0];
     assert!(
-        rule_lines(&rules).contains(&lapse.as_str()),
-        "a dead daemon cannot end flows, so the rewritten and hairpin ones stop at the guard: {rules}"
+        setup.contains(&warrenguard_natpmp_server::nftables::render_forward_guard_setup("warren")),
+        "{setup}"
     );
+    for proto in ["tcp", "udp"] {
+        assert!(setup.contains(&format!(
+            "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original proto-dst != @natpmp_{proto}_live drop",
+            m = CT_MARK_MAPPED_DNAT
+        )), "a forwarded flow whose exact forward is gone is dropped, option off: {setup}");
+    }
+}
+
+#[tokio::test]
+async fn without_the_feature_a_forward_installs_its_live_twin() {
+    let kernel = KernelModel::new();
+    let b = NftablesBackend::new(Arc::clone(&kernel))
+        .await
+        .expect("setup");
+    b.allocate(ALICE, Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("grant");
+    assert!(kernel.holds("natpmp_udp_dnat", "60001"));
+    assert!(kernel.holds("natpmp_udp_live", "10.66.0.42 . 40001 . 60001"));
+    assert!(
+        !kernel.rewrites("udp", ALICE, 40_001),
+        "no rewrite without the feature"
+    );
+    b.release_by_client(ALICE, 40_001, Proto::Udp)
+        .await
+        .expect("delete");
+    assert!(kernel.elements().is_empty(), "{:?}", kernel.elements());
+    assert_coherent(&kernel);
+}
+
+#[tokio::test]
+async fn an_element_no_ledger_entry_backs_is_gone_after_the_next_sweep_in_both_modes() {
+    for bidirectional in [true, false] {
+        let kernel = KernelModel::new();
+        let b = if bidirectional {
+            backend(&kernel).await
+        } else {
+            NftablesBackend::new(Arc::clone(&kernel))
+                .await
+                .expect("setup")
+        };
+        let src = if bidirectional { 40_002 } else { 5_351 };
+        b.allocate_from(from(BOB, src), Proto::Udp, 40_002, 60_002, LIFETIME)
+            .await
+            .expect("bob");
+        let bob_before = kernel.naming(BOB);
+        // Alice's elements, written behind the daemon's back: no record, no
+        // allocation.
+        kernel.plant("natpmp_udp_dnat", "60001", Some("10.66.0.42 . 40001"));
+        kernel.plant("natpmp_udp_live", "10.66.0.42 . 40001 . 60001", None);
+        kernel.plant("natpmp_tcp_dnat", "60009", Some("10.66.0.42 . 40009"));
+        kernel.plant("natpmp_tcp_live", "10.66.0.42 . 40009 . 60009", None);
+        if bidirectional {
+            kernel.plant(
+                "natpmp_udp_snat",
+                "10.66.0.42 . 40001",
+                Some("203.0.113.1 . 60001"),
+            );
+            kernel.plant(
+                "natpmp_udp_rewrite",
+                "10.66.0.42 . 40001 . 203.0.113.1 . 60001",
+                None,
+            );
+        }
+        b.sweep_expired().await.expect("sweep");
+        assert!(
+            kernel.naming(ALICE).is_empty(),
+            "bidirectional {bidirectional}: {:?}",
+            kernel.naming(ALICE)
+        );
+        assert_eq!(
+            kernel.naming(BOB),
+            bob_before,
+            "a backed mapping is untouched"
+        );
+        assert_coherent(&kernel);
+    }
+}
+
+/// A Both rule: a consenting UDP leg and an inbound-only TCP leg on one
+/// internal port, as the client asks for a stable source port.
+async fn both_rule(b: &NftablesBackend<KernelModel>) {
+    b.allocate_from(from(ALICE, 47_001), Proto::Udp, 47_001, 60_001, LIFETIME)
+        .await
+        .expect("udp leg");
+    b.allocate_from(from(ALICE, 47_001), Proto::Tcp, 47_001, 60_001, LIFETIME)
+        .await
+        .expect("tcp leg");
+}
+
+#[tokio::test]
+async fn a_both_rule_leaves_nothing_for_its_address_whichever_order_its_legs_are_deleted() {
+    for order in [[Proto::Tcp, Proto::Udp], [Proto::Udp, Proto::Tcp]] {
+        let kernel = KernelModel::new();
+        let b = backend(&kernel).await;
+        both_rule(&b).await;
+        assert!(kernel.rewrites("udp", ALICE, 47_001));
+        for proto in order {
+            assert!(
+                b.release_by_client(ALICE, 47_001, proto)
+                    .await
+                    .expect("delete")
+            );
+        }
+        assert!(
+            kernel.naming(ALICE).is_empty(),
+            "{order:?}: {:?}",
+            kernel.naming(ALICE)
+        );
+        assert!(b.allocator().snapshot_active().is_empty());
+        settled(&b, &kernel).await;
+        settled(&b, &kernel).await;
+        assert!(!b.kernel_names_address(ALICE));
+    }
+}
+
+#[tokio::test]
+async fn one_leg_deleted_leaves_the_other_whole_and_backed() {
+    for (deleted, kept) in [(Proto::Tcp, "udp"), (Proto::Udp, "tcp")] {
+        let kernel = KernelModel::new();
+        let b = backend(&kernel).await;
+        both_rule(&b).await;
+        b.release_by_client(ALICE, 47_001, deleted)
+            .await
+            .expect("delete");
+        let left = kernel.naming(ALICE);
+        assert!(
+            left.iter()
+                .all(|(set, _)| set.starts_with(&format!("natpmp_{kept}_"))),
+            "only the {kept} leg is left: {left:?}"
+        );
+        assert_eq!(
+            b.allocator().snapshot_active().len(),
+            1,
+            "and the ledger backs it"
+        );
+        assert_eq!(
+            kernel.rewrites("udp", ALICE, 47_001),
+            kept == "udp",
+            "the rewrite goes with the UDP leg and only with it"
+        );
+        assert_coherent(&kernel);
+    }
 }
 
 #[tokio::test]
@@ -1826,19 +2377,45 @@ async fn without_the_feature_a_forward_moved_to_another_port_ends_the_old_port_s
     b.allocate(ALICE, Proto::Udp, 40_001, 60_001, LIFETIME)
         .await
         .expect("renewal on the same port");
+    settled(&b, &kernel).await;
     kernel.clear_ends();
     b.allocate(ALICE, Proto::Udp, 40_001, 60_002, LIFETIME)
         .await
         .expect("moved");
     assert_eq!(
-        kernel.ends(),
+        ends_after(&b, &kernel).await,
         vec![FlowFilter::To {
             proto: Proto::Udp,
             addr: ALICE,
-            port: Some(40_001),
+            port: 40_001,
             public: None,
-            ext: Some(60_001),
+            ext: 60_001,
         }],
         "the old port stops delivering; the renewal before ended nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_request_never_waits_on_a_flow_deletion() {
+    // A deletion walks the whole conntrack table; it runs on the worker,
+    // never inside a request nor under the operation lock.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    *kernel.end_delay.lock() = Duration::from_secs(5);
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    let started = std::time::Instant::now();
+    b.release_by_client(ALICE, 40_001, Proto::Udp)
+        .await
+        .expect("delete");
+    b.allocate_from(from(BOB, 40_002), Proto::Udp, 40_002, 60_002, LIFETIME)
+        .await
+        .expect("another client's request");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the requests waited {:?} behind a deletion",
+        started.elapsed()
     );
 }

@@ -25,7 +25,7 @@ parking_lot = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time", "test-util"] }
 
 [lints]
 workspace = true

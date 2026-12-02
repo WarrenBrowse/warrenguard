@@ -34,6 +34,7 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::allocator::Allocator;
@@ -337,20 +338,14 @@ pub fn render_bidirectional_setup(table: &str, mapping: &BidirectionalMapping) -
     let tun = &mapping.tun_name;
     let public_ip = mapping.public_ip;
     let timeout = mapping.liveness_timeout.as_secs();
-    let dnat = CT_MARK_MAPPED_DNAT;
     let snat = CT_MARK_MAPPED_SNAT;
     let hairpin = CT_MARK_HAIRPIN;
-    let mut out = String::new();
+    let dnat = CT_MARK_MAPPED_DNAT;
+    let mut out = render_forward_guard_setup(table);
     for proto in [Proto::Tcp, Proto::Udp] {
         out.push_str(&format!(
             "add map inet {table} {} {{ type ipv4_addr . inet_service : ipv4_addr . inet_service ; }}\n",
             snat_map_name(proto)
-        ));
-    }
-    for proto in [Proto::Tcp, Proto::Udp] {
-        out.push_str(&format!(
-            "add set inet {table} {} {{ type ipv4_addr . inet_service . ipv4_addr . inet_service ; }}\n",
-            live_set_name(proto)
         ));
     }
     for proto in [Proto::Tcp, Proto::Udp] {
@@ -368,17 +363,7 @@ pub fn render_bidirectional_setup(table: &str, mapping: &BidirectionalMapping) -
          add rule inet {table} postrouting_natpmp oifname \"{tun}\" ct mark and {hairpin:#010x} == {hairpin:#010x} meta l4proto {{ tcp, udp }} snat ip to {public_ip}:{HAIRPIN_SOURCE_PORT_MIN}-{HAIRPIN_SOURCE_PORT_MAX} fully-random\n\
          add rule inet {table} natpmp_snat meta l4proto tcp snat ip to ip saddr . tcp sport map @{SNAT_MAP_TCP}\n\
          add rule inet {table} natpmp_snat meta l4proto udp snat ip to ip saddr . udp sport map @{SNAT_MAP_UDP}\n\
-         add chain inet {table} natpmp_mark_dnat\n\
-         add chain inet {table} natpmp_mark {{ type filter hook prerouting priority dstnat + 10 ; policy accept ; }}\n\
-         add rule inet {table} natpmp_mark ct state new ct status dnat jump natpmp_mark_dnat\n"
-    ));
-    for proto in ["tcp", "udp"] {
-        out.push_str(&format!(
-            "add rule inet {table} natpmp_mark_dnat meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original ip daddr . ct original proto-dst @natpmp_{proto}_live ct mark set ct mark or {dnat:#010x}\n"
-        ));
-    }
-    out.push_str(&format!(
-        "add rule inet {table} natpmp_mark_dnat iifname \"{tun}\" ct mark and {dnat:#010x} == {dnat:#010x} meta l4proto @{ALIVE_SET} ct mark set ct mark or {hairpin:#010x}\n\
+         add rule inet {table} natpmp_mark_dnat iifname \"{tun}\" ct mark and {dnat:#010x} == {dnat:#010x} meta l4proto @{ALIVE_SET} ct mark set ct mark or {hairpin:#010x}\n\
          add chain inet {table} natpmp_mark_snat {{ type filter hook postrouting priority srcnat + 10 ; policy accept ; }}\n"
     ));
     for proto in ["tcp", "udp"] {
@@ -386,19 +371,55 @@ pub fn render_bidirectional_setup(table: &str, mapping: &BidirectionalMapping) -
             "add rule inet {table} natpmp_mark_snat ct state new ct status snat meta l4proto {proto} ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst @natpmp_{proto}_rewrite ct mark set ct mark or {snat:#010x}\n"
         ));
     }
-    out.push_str(&format!(
-        "add chain inet {table} natpmp_mapping_guard {{ type filter hook forward priority filter - 5 ; policy accept ; }}\n"
-    ));
     for proto in ["tcp", "udp"] {
         out.push_str(&format!(
-            "add rule inet {table} natpmp_mapping_guard ct mark and {dnat:#010x} == {dnat:#010x} meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original ip daddr . ct original proto-dst != @natpmp_{proto}_live drop\n\
-             add rule inet {table} natpmp_mapping_guard ct mark and {snat:#010x} == {snat:#010x} meta l4proto {proto} ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst != @natpmp_{proto}_rewrite drop\n"
+            "add rule inet {table} natpmp_mapping_guard ct mark and {snat:#010x} == {snat:#010x} meta l4proto {proto} ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst != @natpmp_{proto}_rewrite drop\n"
         ));
     }
     let gated = snat | hairpin;
     out.push_str(&format!(
         "add rule inet {table} natpmp_mapping_guard ct mark and {gated:#010x} != 0x00000000 meta l4proto != @{ALIVE_SET} drop\n"
     ));
+    out
+}
+
+/// Renders the forward guard every mode carries (doc 99, "Translations that
+/// outlive a change"): `natpmp_<proto>_live` holds one element per forward,
+/// its tunnel address, internal port and public port; a NEW flow the DNAT map
+/// translated is marked ([`CT_MARK_MAPPED_DNAT`]) when its translation is
+/// exactly a live forward; and every later packet of a marked flow is dropped
+/// once that exact forward is gone. A conntrack entry outliving its forward
+/// therefore delivers nothing, to the client that left or to the next holder
+/// of its address, even one that maps the same internal port on another
+/// public port, whether or not the deletion of the entry ever runs.
+#[must_use]
+pub fn render_forward_guard_setup(table: &str) -> String {
+    let dnat = CT_MARK_MAPPED_DNAT;
+    let mut out = String::new();
+    for proto in [Proto::Tcp, Proto::Udp] {
+        out.push_str(&format!(
+            "add set inet {table} {} {{ type ipv4_addr . inet_service . inet_service ; }}\n",
+            live_set_name(proto)
+        ));
+    }
+    out.push_str(&format!(
+        "add chain inet {table} natpmp_mark_dnat\n\
+         add chain inet {table} natpmp_mark {{ type filter hook prerouting priority dstnat + 10 ; policy accept ; }}\n\
+         add rule inet {table} natpmp_mark ct state new ct status dnat jump natpmp_mark_dnat\n"
+    ));
+    for proto in ["tcp", "udp"] {
+        out.push_str(&format!(
+            "add rule inet {table} natpmp_mark_dnat meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original proto-dst @natpmp_{proto}_live ct mark set ct mark or {dnat:#010x}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "add chain inet {table} natpmp_mapping_guard {{ type filter hook forward priority filter - 5 ; policy accept ; }}\n"
+    ));
+    for proto in ["tcp", "udp"] {
+        out.push_str(&format!(
+            "add rule inet {table} natpmp_mapping_guard ct mark and {dnat:#010x} == {dnat:#010x} meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original proto-dst != @natpmp_{proto}_live drop\n"
+        ));
+    }
     out
 }
 
@@ -421,7 +442,7 @@ fn mapping_elements(
             snat_map_name(proto)
         ),
         format!(
-            "element inet {table} {} {{ {internal_ip} . {dnat_port} . {public_ip} . {external_port} }}",
+            "element inet {table} {} {{ {internal_ip} . {dnat_port} . {external_port} }}",
             live_set_name(proto)
         ),
         format!(
@@ -472,7 +493,7 @@ fn mapping_deletes(
             snat_map_name(proto)
         ),
         format!(
-            "delete element inet {table} {} {{ {internal_ip} . {dnat_port} . {public_ip} . {external_port} }}\n",
+            "delete element inet {table} {} {{ {internal_ip} . {dnat_port} . {external_port} }}\n",
             live_set_name(proto)
         ),
         format!(
@@ -538,9 +559,9 @@ pub fn render_absent_mapping(
     )
 }
 
-/// Adds one inbound-only mapping of a bidirectional backend: its DNAT and
-/// live elements, no source rewrite. The live element lets the guard and the
-/// hairpin mark recognise the mapping's flows like any other's.
+/// Adds one inbound-only mapping, in either mode: its DNAT and live
+/// elements, no source rewrite. The live element lets the guard and the
+/// hairpin mark recognise the mapping's flows.
 #[must_use]
 pub fn render_add_inbound_mapping(
     table: &str,
@@ -548,7 +569,6 @@ pub fn render_add_inbound_mapping(
     external_port: u16,
     internal_ip: Ipv4Addr,
     dnat_port: u16,
-    public_ip: Ipv4Addr,
 ) -> String {
     let [dnat, _, live, _] = mapping_elements(
         table,
@@ -556,7 +576,7 @@ pub fn render_add_inbound_mapping(
         external_port,
         internal_ip,
         dnat_port,
-        public_ip,
+        Ipv4Addr::UNSPECIFIED,
     );
     format!("add {dnat}\nadd {live}\n")
 }
@@ -570,7 +590,6 @@ pub fn render_absent_inbound_mapping(
     external_port: u16,
     internal_ip: Ipv4Addr,
     dnat_port: u16,
-    public_ip: Ipv4Addr,
 ) -> String {
     let [dnat, _, live, _] = mapping_deletes(
         table,
@@ -578,19 +597,47 @@ pub fn render_absent_inbound_mapping(
         external_port,
         internal_ip,
         dnat_port,
-        public_ip,
+        Ipv4Addr::UNSPECIFIED,
     );
     format!(
         "{}{dnat}{live}",
-        render_add_inbound_mapping(
-            table,
-            proto,
-            external_port,
-            internal_ip,
-            dnat_port,
-            public_ip
-        )
+        render_add_inbound_mapping(table, proto, external_port, internal_ip, dnat_port)
     )
+}
+
+/// The script that makes the per-mapping sets and maps hold exactly
+/// `mappings`, in one transaction: every one flushed, every element added
+/// back. Packets see the old or the new contents, never a gap, as with
+/// [`render_sync_client_ips`]. `rewrites` says whether the source-rewrite
+/// containers exist (bidirectional mode).
+fn render_resync(
+    table: &str,
+    rewrites: bool,
+    public_ip: Ipv4Addr,
+    mappings: &[KernelMapping],
+) -> String {
+    let mut out = String::new();
+    for proto in [Proto::Tcp, Proto::Udp] {
+        out.push_str(&format!("flush map inet {table} {}\n", map_name(proto)));
+        out.push_str(&format!(
+            "flush set inet {table} {}\n",
+            live_set_name(proto)
+        ));
+        if rewrites {
+            out.push_str(&format!(
+                "flush map inet {table} {}\n",
+                snat_map_name(proto)
+            ));
+            out.push_str(&format!(
+                "flush set inet {table} {}\n",
+                rewrite_set_name(proto)
+            ));
+        }
+    }
+    for m in mappings {
+        out.push_str(&m.add_script(table, public_ip));
+    }
+    out
 }
 
 /// Restarts the liveness gate's timeout. A plain `add` of an element that
@@ -658,12 +705,28 @@ pub trait NftExecutor: Send + Sync {
     /// default ends none: an executor that cannot reach conntrack leaves
     /// each flow its old translation until the flow ends on its own.
     ///
+    /// Only the backend's flow worker calls it, never under a lock nor inside
+    /// a request.
+    ///
     /// # Errors
     ///
-    /// The reason, redacted: no address and no port.
-    fn end_flows(&self, filter: &FlowFilter) -> impl Future<Output = Result<usize, String>> + Send {
+    /// [`NatPmpError::Backend`] with the reason, redacted: no address and no
+    /// port.
+    fn end_flows(
+        &self,
+        filter: &FlowFilter,
+    ) -> impl Future<Output = Result<usize, NatPmpError>> + Send {
         let _ = filter;
         async { Ok(0) }
+    }
+
+    /// Whether [`Self::end_flows`] can work here, asked once at start.
+    /// [`ShellNftExecutor`] runs `conntrack --version`. Without it nothing is
+    /// queued and no address is claimed for a deletion: the forward guard
+    /// keeps every stale flow from delivering, and only the kernel state
+    /// waits for the flows' own timeouts.
+    fn flow_tool_available(&self) -> impl Future<Output = bool> + Send {
+        async { true }
     }
 }
 
@@ -685,10 +748,10 @@ pub struct NftablesBackend<E> {
     chain: String,
     portfail_guard: Option<PortFailGuard>,
     bidirectional: Option<BidirectionalMapping>,
-    /// With bidirectional mappings, every mapping whose elements the kernel
-    /// may hold: recorded before the transaction that adds them, forgotten
-    /// only once a transaction that removes them applied. Every allocation
-    /// in the allocator is here, and an address named here stays claimed
+    /// Every mapping whose elements the kernel may hold, in both modes:
+    /// recorded before the transaction that adds them, forgotten only once a
+    /// transaction that removes them applied. Every allocation in the
+    /// allocator is here, and an address named here stays claimed
     /// ([`Self::kernel_names_address`]) whether or not the allocator still
     /// holds its mapping.
     kernel: Arc<parking_lot::Mutex<Vec<KernelMapping>>>,
@@ -700,12 +763,148 @@ pub struct NftablesBackend<E> {
     /// for the exact allocation stored with it: what a rebuild gives the
     /// rewrite to, never a record that merely shares the key.
     consent: ConsentLedger,
-    /// Flow deletions waiting for the budget, or retried after a failure.
+    /// Flow deletions waiting for the worker, or retried after a failure.
     flows: FlowQueue,
+    /// Stops the worker with the backend.
+    _flow_worker: FlowWorkerGuard,
 }
 
-type FlowQueue = Arc<parking_lot::Mutex<FlowEndQueue>>;
+type FlowQueue = Arc<FlowShared>;
 
+/// The deletions a backend queued, shared with its worker
+/// ([`run_flow_worker`]), the only place the `conntrack` tool is started.
+struct FlowShared {
+    queue: parking_lot::Mutex<FlowEndQueue>,
+    wake: tokio::sync::Notify,
+    closed: AtomicBool,
+    tool_available: AtomicBool,
+    skipped: AtomicU64,
+}
+
+impl FlowShared {
+    fn new() -> Self {
+        Self {
+            queue: parking_lot::Mutex::new(FlowEndQueue::new()),
+            wake: tokio::sync::Notify::new(),
+            closed: AtomicBool::new(false),
+            tool_available: AtomicBool::new(true),
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    /// Queues `filters` and wakes the worker. Called only once the `nft`
+    /// change they come from has applied. Without the tool nothing is queued,
+    /// so nothing claims an address for a deletion that cannot run.
+    fn enqueue(&self, filters: Vec<FlowFilter>) {
+        if filters.is_empty() {
+            return;
+        }
+        if !self.tool_available.load(Ordering::Relaxed) {
+            self.skipped
+                .fetch_add(filters.len() as u64, Ordering::Relaxed);
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut queue = self.queue.lock();
+            for filter in filters {
+                queue.push(filter, now);
+            }
+        }
+        self.wake.notify_one();
+    }
+}
+
+/// Stops the backend's flow worker when the backend goes.
+struct FlowWorkerGuard(FlowQueue);
+
+impl Drop for FlowWorkerGuard {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+        self.0.wake.notify_one();
+    }
+}
+
+/// The state of the kernel-flow deletions, for a deployer's metrics. Counts
+/// only, never an address or a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowEndStats {
+    /// Whether the `conntrack` tool answered at start.
+    pub tool_available: bool,
+    /// Deletions waiting or running.
+    pub waiting: usize,
+    /// Deletions that succeeded since the start.
+    pub ended_total: u64,
+    /// Deletions abandoned after their bound since the start.
+    pub abandoned_total: u64,
+    /// Deletions never queued because the tool is missing.
+    pub skipped_total: u64,
+}
+
+/// The backend's flow worker: runs the queued deletions one at a time, the
+/// waiting addresses in turn, with no lock held across a call. A failure is
+/// logged once per episode (an episode ends at the next success), as is an
+/// abandonment, with no address nor port.
+async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
+    let mut seen_abandoned = 0u64;
+    let mut warned_failure = false;
+    let mut warned_abandon = false;
+    loop {
+        if shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let job = {
+            let now = Instant::now();
+            let mut queue = shared.queue.lock();
+            queue.expire(now);
+            queue.take(now)
+        };
+        if let Some((id, filter)) = job {
+            let outcome = runner.end_flows(&filter).await;
+            shared
+                .queue
+                .lock()
+                .finish(id, outcome.is_ok(), Instant::now());
+            match outcome {
+                Ok(_) => {
+                    warned_failure = false;
+                    warned_abandon = false;
+                }
+                Err(reason) if !warned_failure => {
+                    tracing::warn!(
+                        error = %reason,
+                        "ending a changed mapping's kernel flows failed; retried, and the forward guard keeps them from delivering meanwhile"
+                    );
+                    warned_failure = true;
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(crate::flows::FLOW_END_SPACING).await;
+        } else {
+            let next = shared.queue.lock().next_ready_at();
+            match next {
+                Some(at) => {
+                    tokio::select! {
+                        () = shared.wake.notified() => {}
+                        () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                    }
+                }
+                None => shared.wake.notified().await,
+            }
+        }
+        let abandoned = shared.queue.lock().abandoned_total();
+        if abandoned > seen_abandoned {
+            if !warned_abandon {
+                tracing::warn!(
+                    abandoned_total = abandoned,
+                    "kernel flow deletions abandoned after their bound; the forward guard keeps those flows from delivering"
+                );
+                warned_abandon = true;
+            }
+            seen_abandoned = abandoned;
+        }
+    }
+}
 type ConsentLedger =
     Arc<parking_lot::Mutex<std::collections::HashMap<(Proto, u16), (Allocation, bool)>>>;
 
@@ -756,36 +955,34 @@ impl KernelMapping {
                     == (other.proto, other.internal_ip, other.dnat_port))
     }
 
+    /// `public_ip` is read only for a mapping with the rewrite, which exists
+    /// only in bidirectional mode.
     fn add_script(&self, table: &str, public_ip: Ipv4Addr) -> String {
-        let render = if self.rewrite {
-            render_add_mapping
-        } else {
-            render_add_inbound_mapping
-        };
-        render(
-            table,
+        let (proto, ext, ip, port) = (
             self.proto,
             self.external_port,
             self.internal_ip,
             self.dnat_port,
-            public_ip,
-        )
+        );
+        if self.rewrite {
+            render_add_mapping(table, proto, ext, ip, port, public_ip)
+        } else {
+            render_add_inbound_mapping(table, proto, ext, ip, port)
+        }
     }
 
     fn absent_script(&self, table: &str, public_ip: Ipv4Addr) -> String {
-        let render = if self.rewrite {
-            render_absent_mapping
-        } else {
-            render_absent_inbound_mapping
-        };
-        render(
-            table,
+        let (proto, ext, ip, port) = (
             self.proto,
             self.external_port,
             self.internal_ip,
             self.dnat_port,
-            public_ip,
-        )
+        );
+        if self.rewrite {
+            render_absent_mapping(table, proto, ext, ip, port, public_ip)
+        } else {
+            render_absent_inbound_mapping(table, proto, ext, ip, port)
+        }
     }
 }
 
@@ -1030,25 +1227,32 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
                 &hairpin.tun_name,
             ));
         }
-        if let Some(mapping) = bidirectional.as_ref() {
-            setup.push_str(&render_bidirectional_setup(table, mapping));
+        // The forward guard rides every setup: a conntrack entry outliving
+        // its forward delivers nothing, with or without the option.
+        match bidirectional.as_ref() {
+            Some(mapping) => setup.push_str(&render_bidirectional_setup(table, mapping)),
+            None => setup.push_str(&render_forward_guard_setup(table)),
         }
         runner.run_script(&setup).await.map_err(|e| nft_error(&e))?;
         // Conntrack outlives the process. A flow a previous daemon rewrote,
         // forwarded through a mapping or hairpinned keeps that translation,
-        // whether or not this one runs the same option or the same mappings.
-        let flows: FlowQueue = Arc::new(parking_lot::Mutex::new(FlowEndQueue::new(Instant::now())));
-        end_flows(
-            runner.as_ref(),
-            &flows,
-            vec![
-                FlowFilter::Marked(CT_MARK_MAPPED_SNAT),
-                FlowFilter::Marked(CT_MARK_MAPPED_DNAT),
-                FlowFilter::Marked(CT_MARK_HAIRPIN),
-            ],
-            0,
-        )
-        .await;
+        // whether or not this one runs the same option or the same mappings:
+        // every marked flow ends at start (doc 99, "Start-up"). The guard
+        // already stops them from delivering, since this setup's sets are
+        // empty; the deletion frees the kernel state.
+        let flows: FlowQueue = Arc::new(FlowShared::new());
+        if !runner.flow_tool_available().await {
+            flows.tool_available.store(false, Ordering::Relaxed);
+            tracing::warn!(
+                "the conntrack tool is missing: changed mappings' existing flows are left to the forward guard and their own timeouts"
+            );
+        }
+        tokio::spawn(run_flow_worker(Arc::clone(&runner), Arc::clone(&flows)));
+        flows.enqueue(vec![
+            FlowFilter::Marked(CT_MARK_MAPPED_SNAT),
+            FlowFilter::Marked(CT_MARK_MAPPED_DNAT),
+            FlowFilter::Marked(CT_MARK_HAIRPIN),
+        ]);
         Ok(Self {
             allocator: Arc::new(Allocator::new()),
             runner,
@@ -1061,64 +1265,84 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             setup: setup.into(),
             guard_ips: Arc::new(parking_lot::Mutex::new(Vec::new())),
             consent: Arc::default(),
+            _flow_worker: FlowWorkerGuard(Arc::clone(&flows)),
             flows,
         })
     }
 
-    fn bidi(&self) -> Option<Bidi<E>> {
-        let mapping = self.bidirectional.as_ref()?;
-        Some(Bidi {
+    fn ops(&self) -> Ops<E> {
+        Ops {
             allocator: Arc::clone(&self.allocator),
             runner: Arc::clone(&self.runner),
             kernel: Arc::clone(&self.kernel),
             table: self.table.clone(),
-            public_ip: mapping.public_ip,
+            public_ip: self.bidirectional.as_ref().map(|m| m.public_ip),
             setup: Arc::clone(&self.setup),
             guard_set: self.portfail_guard.as_ref().map(|g| g.set.clone()),
             guard_ips: Arc::clone(&self.guard_ips),
             consent: Arc::clone(&self.consent),
             flows: Arc::clone(&self.flows),
-        })
+        }
     }
 
     /// The bidirectional configuration this backend was built with, `None`
-    /// when its mappings are inbound only. A deployer keys the upkeep the
-    /// feature needs ([`Self::refresh_liveness`], [`Self::sweep_expired`]) on
-    /// it.
+    /// when its mappings are inbound only. A deployer keys the liveness
+    /// heartbeat ([`Self::refresh_liveness`]) on it.
     #[must_use]
     pub fn bidirectional(&self) -> Option<&BidirectionalMapping> {
         self.bidirectional.as_ref()
     }
 
-    /// Whether the kernel may still hold elements of a mapping to `addr`
-    /// with bidirectional mappings on, including a mapping the allocator no
-    /// longer holds whose removal has not applied yet. A deployer reusing
-    /// tunnel addresses keeps such an address for its departed client until
-    /// this turns false: a rewrite element left behind would hand the next
-    /// tenant the departed one's public port. Always false without the
-    /// feature.
+    /// Whether `addr` must stay out of the address pool: the kernel may still
+    /// hold elements of a mapping to it (including one the allocator no
+    /// longer holds whose removal has not applied yet), or a deletion of
+    /// flows naming it waits or runs ([`crate::flows`]). True in both modes.
+    /// A deployer reusing tunnel addresses keeps such an address for its
+    /// departed client until this turns false.
     #[must_use]
-    ///
-    /// It is also true, in both modes, while a deletion of the address's
-    /// kernel flows waits ([`crate::flows`]): a translation that outlived its
-    /// mapping must not reach the address's next tenant.
     pub fn kernel_names_address(&self, addr: Ipv4Addr) -> bool {
         self.kernel.lock().iter().any(|m| m.internal_ip == addr)
-            || self.flows.lock().names_address(addr)
+            || self.flows.queue.lock().names_address(addr)
     }
 
-    /// Removes from the kernel every mapping that has expired, and retries
-    /// every earlier removal that failed, without waiting for a request to
-    /// sweep them lazily. With bidirectional mappings, a deployer calls it on
-    /// a timer so an expired mapping's elements leave the kernel within a
-    /// bounded delay. A table that vanished under the backend (an `nft`
-    /// reload flushed the ruleset) is rebuilt first. The operation lock is
-    /// held for at most three `nft` calls at a time (probe, rebuild, one
-    /// batch removal), then for one call per mapping retried on its own, so
-    /// NAT-PMP requests are served in between. Every kernel flow whose
-    /// translation a removed mapping carried is then ended ([`crate::flows`]),
-    /// and the flow deletions that wait run. Without the feature only those
-    /// waiting deletions run, and expiry stays lazy, on the next request.
+    /// The state of the kernel-flow deletions, counts only.
+    #[must_use]
+    pub fn flow_end_stats(&self) -> FlowEndStats {
+        let queue = self.flows.queue.lock();
+        FlowEndStats {
+            tool_available: self.flows.tool_available.load(Ordering::Relaxed),
+            waiting: queue.len(),
+            ended_total: queue.ended_total(),
+            abandoned_total: queue.abandoned_total(),
+            skipped_total: self.flows.skipped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Waits until no flow deletion waits nor runs, at most `within`.
+    /// Returns whether the queue emptied. For tests and orderly shutdowns.
+    pub async fn flow_ends_settled(&self, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if self.flows.queue.lock().is_empty() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    /// The periodic upkeep of the kernel's mapping state, in both modes; a
+    /// deployer calls it on a timer. Under the operation lock: expired
+    /// mappings leave the allocator; a table that vanished under the backend
+    /// (an `nft` reload flushed the ruleset) is rebuilt; then the per-mapping
+    /// sets and maps are made to hold exactly what the allocator backs, in
+    /// one transaction ([`render_resync`]), so an element no ledger entry
+    /// backs (a removal that failed, a lost result, an edit behind the
+    /// daemon's back) is gone at the next pass. If that transaction fails,
+    /// the mappings no allocation backs are removed in one batch, then one by
+    /// one, each under the lock for a single `nft` call. The flows of every
+    /// mapping that left are queued for deletion ([`crate::flows`]).
     ///
     /// # Errors
     ///
@@ -1139,21 +1363,8 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         now: Instant,
     ) -> impl Future<Output = Result<(), NatPmpError>> + Send {
         let operations = Arc::clone(&self.operations);
-        let bidi = self.bidi();
-        let runner = Arc::clone(&self.runner);
-        let flows = Arc::clone(&self.flows);
-        async move {
-            let Some(bidi) = bidi else {
-                // Without the feature the sweep only runs the deletions that
-                // wait; expiry stays lazy, on the next request.
-                end_flows(runner.as_ref(), &flows, Vec::new(), usize::MAX).await;
-                return Ok(());
-            };
-            let before = bidi.records();
-            let swept = bidi.sweep(&operations, now).await;
-            bidi.end_transition(&before, usize::MAX).await;
-            swept
-        }
+        let ops = self.ops();
+        async move { ops.sweep(&operations, now).await }
     }
 
     /// Restarts the timeout that keeps the source rewrite and the hairpin
@@ -1292,24 +1503,33 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         lifetime: Duration,
         now: Instant,
     ) -> impl Future<Output = Result<Allocation, NatPmpError>> + Send {
-        let allocator = Arc::clone(&self.allocator);
-        let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let bidi = self.bidi();
-        let flows = Arc::clone(&self.flows);
-        let table = self.table.clone();
-        let rewrite = consents(proto, internal_port, source_port);
+        let ops = self.ops();
+        // Consent exists only with bidirectional mappings: without them no
+        // mapping rewrites a source.
+        let rewrite = self.bidirectional.is_some() && consents(proto, internal_port, source_port);
         let lifetime_secs = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
         async move {
             let _operation = operations.lock().await;
-            // 1. Reserve a port in the Allocator (abuse mitigations
-            // applied). `allocate_at_collecting` also surfaces every
-            // entry it removed as a side effect: expired mappings
-            // swept lazily, and a stale same-tuple mapping reclaimed on
-            // refresh (e.g. the client changed its suggested external
-            // port). Those removals must be mirrored into the kernel or
-            // their DNAT element leaks - the desync this fixes.
-            let outcome = allocator.allocate_at_collecting(
+            // A renewal that changes the mapping (another public port, or the
+            // consent given or withdrawn) spends the request budget like a
+            // new port: each change costs a transaction and kernel-flow
+            // deletions. An unchanged renewal stays free.
+            let current = ops.allocator.snapshot_active().into_iter().find(|a| {
+                (a.internal_ip, a.internal_port, a.proto) == (client_ip, internal_port, proto)
+            });
+            let changes = current.as_ref().is_some_and(|c| {
+                (suggested_external_port != 0 && suggested_external_port != c.external_port)
+                    || ops.consented(c) != rewrite
+            });
+            if changes {
+                ops.allocator.change_allowed_at(client_ip, now)?;
+            }
+            // `allocate_at_collecting` also surfaces every entry it removed
+            // as a side effect (expired mappings swept lazily, a same-tuple
+            // mapping reclaimed on refresh): the install removes their
+            // elements in the same transaction.
+            let outcome = ops.allocator.allocate_at_collecting(
                 client_ip,
                 proto,
                 internal_port,
@@ -1317,76 +1537,11 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
                 lifetime_secs,
                 now,
             );
-
-            if let Some(bidi) = bidi {
-                return bidi.apply(outcome, rewrite).await;
+            let granted = ops.apply(outcome, rewrite).await?;
+            if changes {
+                ops.allocator.record_change_at(client_ip, now);
             }
-
-            // 2. Tear down the nft element of every evicted mapping
-            // FIRST and UNCONDITIONALLY - before surfacing the
-            // allocation result below, so a `RateLimited` /
-            // `QuotaExceeded` / `Exhausted` failure cannot skip it. The
-            // allocator has already removed these entries from `active`,
-            // so any path that drops them without a kernel delete leaks
-            // their DNAT element (the desync `evicted` exists to fix).
-            // Ordering vs. the add (step 3) also matters: a refresh that
-            // keeps the same external port surfaces that port as
-            // evicted, so delete-then-add leaves the (possibly
-            // re-targeted) element correct; add-then-delete would wipe
-            // the freshly added element. A delete failure is logged but
-            // not fatal: the allocator already dropped the entry, and a
-            // residual kernel element is reclaimed on the next allocate
-            // that reuses the port.
-            for ev in &outcome.evicted {
-                let del = render_delete_element(&table, ev.proto, ev.external_port);
-                if let Err(stderr) = runner.run_script(&del).await {
-                    tracing::warn!(
-                        error = %nft_reason(&stderr),
-                        "nft delete element for evicted mapping failed; DNAT rule may linger"
-                    );
-                }
-            }
-            // A forward that left (expired, or moved to another port) stops
-            // delivering at once, rather than while its peer keeps sending.
-            let kept = outcome.result.as_ref().ok().map(dnat_target);
-            let ends = outcome
-                .evicted
-                .iter()
-                .filter(|e| kept != Some(dnat_target(e)))
-                .map(forwarded_flows)
-                .collect();
-            end_flows(runner.as_ref(), &flows, ends, DRAIN_PER_OPERATION).await;
-
-            // Evicted entries are now torn down on every path. Surface
-            // the allocation result; on failure we return here, having
-            // already cleaned up the kernel state above.
-            let alloc = outcome.result?;
-
-            // 3. Inject the nftables rule for the new allocation. If
-            // injection fails, roll back the Allocator to avoid leaking
-            // a phantom mapping that nothing routes to.
-            let script = render_add_element(
-                &table,
-                alloc.proto,
-                alloc.external_port,
-                alloc.internal_ip,
-                dnat_port(&alloc),
-            );
-            if let Err(stderr) = runner.run_script(&script).await {
-                // A timed-out nft process may have applied the add before its
-                // result was lost. Remove that possible rule before freeing the
-                // port for another client.
-                let cleanup = render_delete_element(&table, proto, alloc.external_port);
-                if runner.run_script(&cleanup).await.is_ok() {
-                    allocator.release(&alloc);
-                } else {
-                    tracing::error!(
-                        "uncertain nft add could not be cleaned up; port remains reserved"
-                    );
-                }
-                return Err(nft_error(&stderr));
-            }
-            Ok(alloc)
+            Ok(granted)
         }
     }
 }
@@ -1429,35 +1584,12 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
     }
 
     fn release(&self, alloc: &Allocation) -> impl Future<Output = Result<(), NatPmpError>> + Send {
-        let allocator = Arc::clone(&self.allocator);
-        let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let bidi = self.bidi();
-        let flows = Arc::clone(&self.flows);
-        let table = self.table.clone();
+        let ops = self.ops();
         let alloc = alloc.clone();
         async move {
             let _operation = operations.lock().await;
-            if let Some(bidi) = bidi {
-                return bidi.release(&alloc).await;
-            }
-            // Keep the port reserved until the kernel rule is gone. Releasing
-            // RAM after a failed delete could hand a still-forwarded port to
-            // another client.
-            let script = render_delete_element(&table, alloc.proto, alloc.external_port);
-            runner
-                .run_script(&script)
-                .await
-                .map_err(|e| nft_error(&e))?;
-            allocator.release(&alloc);
-            end_flows(
-                runner.as_ref(),
-                &flows,
-                vec![forwarded_flows(&alloc)],
-                DRAIN_PER_OPERATION,
-            )
-            .await;
-            Ok(())
+            ops.release(&alloc).await
         }
     }
 
@@ -1467,38 +1599,18 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         internal_port: u16,
         proto: Proto,
     ) -> impl Future<Output = Result<bool, NatPmpError>> + Send {
-        let allocator = Arc::clone(&self.allocator);
-        let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let bidi = self.bidi();
-        let flows = Arc::clone(&self.flows);
-        let table = self.table.clone();
+        let ops = self.ops();
         async move {
             let _operation = operations.lock().await;
-            let Some(alloc) = allocator.snapshot_active().into_iter().find(|alloc| {
+            let Some(alloc) = ops.allocator.snapshot_active().into_iter().find(|alloc| {
                 alloc.internal_ip == client_ip
                     && alloc.internal_port == internal_port
                     && alloc.proto == proto
             }) else {
                 return Ok(false);
             };
-            if let Some(bidi) = bidi {
-                bidi.release(&alloc).await?;
-                return Ok(true);
-            }
-            let script = render_delete_element(&table, alloc.proto, alloc.external_port);
-            runner
-                .run_script(&script)
-                .await
-                .map_err(|e| nft_error(&e))?;
-            allocator.release(&alloc);
-            end_flows(
-                runner.as_ref(),
-                &flows,
-                vec![forwarded_flows(&alloc)],
-                DRAIN_PER_OPERATION,
-            )
-            .await;
+            ops.release(&alloc).await?;
             Ok(true)
         }
     }
@@ -1509,10 +1621,8 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
 
     fn restore(&self, entries: Vec<Allocation>) -> impl Future<Output = Vec<Allocation>> + Send {
         let allocator = Arc::clone(&self.allocator);
-        let runner = Arc::clone(&self.runner);
         let operations = Arc::clone(&self.operations);
-        let bidi = self.bidi();
-        let table = self.table.clone();
+        let ops = self.ops();
         async move {
             let _operation = operations.lock().await;
             let mut live = Vec::new();
@@ -1520,29 +1630,12 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
                 // The consent of the request that made a mapping is not
                 // saved: a restored mapping is inbound only until its next
                 // renewal from the mapped socket.
-                let installed = match bidi.as_ref() {
-                    Some(bidi) => {
-                        bidi.note_consent(&alloc, false);
-                        let installed = bidi
-                            .install(&[], Some(KernelMapping::of(&alloc, false)))
-                            .await;
-                        if installed.is_err() {
-                            bidi.forget_consent(&alloc);
-                        }
-                        installed
-                    }
-                    None => runner
-                        .run_script(&render_add_element(
-                            &table,
-                            alloc.proto,
-                            alloc.external_port,
-                            alloc.internal_ip,
-                            dnat_port(&alloc),
-                        ))
-                        .await
-                        .map_err(|e| nft_reason(&e)),
-                };
-                if let Err(reason) = installed {
+                ops.note_consent(&alloc, false);
+                if let Err(reason) = ops
+                    .install(&[], Some(KernelMapping::of(&alloc, false)))
+                    .await
+                {
+                    ops.forget_consent(&alloc);
                     // Drop only this slot, WITHOUT arming a cooldown:
                     // nothing routes to it, so the owner's fresh
                     // re-request must be able to grab it back at once,
@@ -1572,14 +1665,16 @@ pub const MAX_UNCONFIRMED_REMOVALS: usize = 256;
 /// removal failed. Each takes the operation lock for one `nft` call only.
 const MAX_SWEEP_RETRIES: usize = 16;
 
-/// Everything the bidirectional paths need, cloned out of the backend so a
-/// `'static` future can own it.
-struct Bidi<E> {
+/// Everything a mapping operation needs, cloned out of the backend so a
+/// `'static` future can own it. The same in both modes: without
+/// bidirectional mappings no record ever carries the rewrite.
+struct Ops<E> {
     allocator: Arc<Allocator>,
     runner: Arc<E>,
     kernel: Arc<parking_lot::Mutex<Vec<KernelMapping>>>,
     table: String,
-    public_ip: Ipv4Addr,
+    /// The bidirectional public address; `None` without the feature.
+    public_ip: Option<Ipv4Addr>,
     setup: Arc<str>,
     guard_set: Option<String>,
     guard_ips: Arc<parking_lot::Mutex<Vec<Ipv4Addr>>>,
@@ -1587,48 +1682,91 @@ struct Bidi<E> {
     flows: FlowQueue,
 }
 
-impl<E: NftExecutor> Bidi<E> {
-    fn records(&self) -> Vec<KernelMapping> {
-        self.kernel.lock().clone()
+impl<E: NftExecutor> Ops<E> {
+    /// The address a rewrite leaves from; only a rewrite reads it, and a
+    /// rewrite exists only in bidirectional mode.
+    fn public(&self) -> Ipv4Addr {
+        self.public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)
     }
 
-    /// Ends the kernel flows whose translation changed between `before` and
-    /// the records now (see [`transition_ends`]), after the `nft` change.
-    async fn end_transition(&self, before: &[KernelMapping], drain: usize) {
-        let after = self.records();
-        let filters = transition_ends(before, &after, self.public_ip);
-        end_flows(self.runner.as_ref(), &self.flows, filters, drain).await;
+    /// Queues the deletions of the flows a committed change removed or
+    /// rewrote: `removed` left the kernel, `added` entered it.
+    fn end(&self, removed: &[KernelMapping], added: &[KernelMapping]) {
+        self.flows
+            .enqueue(transition_ends(removed, added, self.public_ip));
     }
 
-    /// The bidirectional body of `sweep_expired_at`: the lock is held for at
-    /// most three `nft` calls at a time, then for one call per mapping
-    /// retried on its own.
+    /// Whether `alloc`, the allocator's current grant, carries the rewrite.
+    fn consented(&self, alloc: &Allocation) -> bool {
+        self.consent
+            .lock()
+            .get(&(alloc.proto, alloc.external_port))
+            .is_some_and(|(grant, consented)| grant == alloc && *consented)
+    }
+
+    /// What the kernel must hold: one mapping per allocation, with the
+    /// rewrite only for the current grant whose request consented (never a
+    /// record that merely shares its key).
+    fn ledger_mappings(&self) -> Vec<KernelMapping> {
+        let active = self.allocator.snapshot_active();
+        let ledger = self.consent.lock();
+        let mut out: Vec<KernelMapping> = Vec::with_capacity(active.len());
+        for a in &active {
+            let rewrite = ledger
+                .get(&(a.proto, a.external_port))
+                .is_some_and(|(grant, consented)| grant == a && *consented);
+            let m = KernelMapping::of(a, rewrite);
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// The body of `sweep_expired_at`, under the operation lock for at most
+    /// three `nft` calls at a time, then for one call per mapping retried on
+    /// its own.
     async fn sweep(
         &self,
         operations: &tokio::sync::Mutex<()>,
         now: Instant,
     ) -> Result<(), NatPmpError> {
-        let bidi = self;
         let unconfirmed = {
             let _operation = operations.lock().await;
-            bidi.allocator.sweep_expired_at(now);
-            let active = bidi.allocator.snapshot_active();
-            bidi.consent
+            self.allocator.sweep_expired_at(now);
+            let active = self.allocator.snapshot_active();
+            self.consent
                 .lock()
                 .retain(|_, (grant, _)| active.contains(grant));
-            if bidi.table_missing().await {
-                bidi.rebuild().await.map_err(NatPmpError::Backend)?;
+            if self.table_missing().await {
+                return self.rebuild().await.map_err(NatPmpError::Backend);
             }
-            let unconfirmed = bidi.unconfirmed();
+            // The invariant: every per-mapping element is backed by the
+            // ledger, whatever happened to the kernel behind the records.
+            let before = self.records();
+            let desired = self.ledger_mappings();
+            let script = render_resync(
+                &self.table,
+                self.public_ip.is_some(),
+                self.public(),
+                &desired,
+            );
+            if self.runner.run_script(&script).await.is_ok() {
+                *self.kernel.lock() = desired.clone();
+                self.end(&before, &desired);
+                return Ok(());
+            }
+            let unconfirmed = self.unconfirmed();
             if unconfirmed.is_empty() {
                 return Ok(());
             }
             let script: String = unconfirmed
                 .iter()
-                .map(|m| m.absent_script(&bidi.table, bidi.public_ip))
+                .map(|m| m.absent_script(&self.table, self.public()))
                 .collect();
-            if bidi.runner.run_script(&script).await.is_ok() {
-                bidi.kernel.lock().retain(|m| !unconfirmed.contains(m));
+            if self.runner.run_script(&script).await.is_ok() {
+                self.kernel.lock().retain(|m| !unconfirmed.contains(m));
+                self.end(&unconfirmed, &[]);
                 return Ok(());
             }
             unconfirmed
@@ -1638,7 +1776,7 @@ impl<E: NftExecutor> Bidi<E> {
         let mut left = unconfirmed.len().saturating_sub(MAX_SWEEP_RETRIES);
         for m in unconfirmed.iter().take(MAX_SWEEP_RETRIES) {
             let _operation = operations.lock().await;
-            if bidi.unconfirmed().contains(m) && !bidi.remove_one(m).await {
+            if self.unconfirmed().contains(m) && !self.remove_one(m).await {
                 left += 1;
             }
         }
@@ -1651,26 +1789,10 @@ impl<E: NftExecutor> Bidi<E> {
         }
     }
 
-    /// [`Self::apply_rules`], then the end of every kernel flow whose
-    /// translation it changed.
-    async fn apply(
-        &self,
-        outcome: crate::allocator::AllocateOutcome,
-        rewrite: bool,
-    ) -> Result<Allocation, NatPmpError> {
-        let before = self.records();
-        let result = self.apply_rules(outcome, rewrite).await;
-        self.end_transition(&before, DRAIN_PER_OPERATION).await;
-        result
+    fn records(&self) -> Vec<KernelMapping> {
+        self.kernel.lock().clone()
     }
 
-    /// [`Self::release_rules`], then the end of the released mapping's flows.
-    async fn release(&self, alloc: &Allocation) -> Result<(), NatPmpError> {
-        let before = self.records();
-        let result = self.release_rules(alloc).await;
-        self.end_transition(&before, DRAIN_PER_OPERATION).await;
-        result
-    }
     fn note_consent(&self, alloc: &Allocation, rewrite: bool) {
         self.consent
             .lock()
@@ -1710,7 +1832,7 @@ impl<E: NftExecutor> Bidi<E> {
     /// holds quota without its kernel elements, and whatever the kernel may
     /// still hold of it stays recorded, its address claimed, until a removal
     /// applies.
-    async fn apply_rules(
+    async fn apply(
         &self,
         outcome: crate::allocator::AllocateOutcome,
         rewrite: bool,
@@ -1751,6 +1873,10 @@ impl<E: NftExecutor> Bidi<E> {
     /// worker has not torn down yet, a removal that failed) is removed here
     /// when the new one needs its key, instead of making the install fail.
     ///
+    /// Once the transaction applied, the flows of what it replaced or
+    /// rewrote are queued for deletion, computed from `replaced` and
+    /// `granted` alone.
+    ///
     /// On failure, a table that is gone (an `nft` reload flushed it) is
     /// rebuilt from the allocator, `granted` included; otherwise every
     /// mapping involved is removed on its own, and those whose removal fails
@@ -1772,10 +1898,10 @@ impl<E: NftExecutor> Bidi<E> {
             }
             let mut script: String = replaced
                 .iter()
-                .map(|m| m.absent_script(&self.table, self.public_ip))
+                .map(|m| m.absent_script(&self.table, self.public()))
                 .collect();
             if let Some(g) = granted {
-                script.push_str(&g.add_script(&self.table, self.public_ip));
+                script.push_str(&g.add_script(&self.table, self.public()));
                 // Recorded before the transaction runs: a lost result may
                 // still have applied it.
                 if !held.contains(&g) {
@@ -1788,13 +1914,16 @@ impl<E: NftExecutor> Bidi<E> {
             return Ok(());
         }
         let Err(stderr) = self.runner.run_script(&script).await else {
-            let mut held = self.kernel.lock();
-            held.retain(|m| !replaced.contains(m));
-            if let Some(g) = granted
-                && !held.contains(&g)
             {
-                held.push(g);
+                let mut held = self.kernel.lock();
+                held.retain(|m| !replaced.contains(m));
+                if let Some(g) = granted
+                    && !held.contains(&g)
+                {
+                    held.push(g);
+                }
             }
+            self.end(&replaced, granted.as_slice());
             return Ok(());
         };
         if self.table_missing().await && self.rebuild().await.is_ok() {
@@ -1816,8 +1945,9 @@ impl<E: NftExecutor> Bidi<E> {
     /// `alloc`, the allocation. A copy of a mapping the allocator no longer
     /// holds (the cleanup worker's release of a revoked one) removes only the
     /// elements that back no current allocation, and never releases the
-    /// slot's current holder.
-    async fn release_rules(&self, alloc: &Allocation) -> Result<(), NatPmpError> {
+    /// slot's current holder. Once the removal applied, its flows are queued
+    /// for deletion.
+    async fn release(&self, alloc: &Allocation) -> Result<(), NatPmpError> {
         let current = self
             .allocator
             .snapshot_active()
@@ -1834,7 +1964,7 @@ impl<E: NftExecutor> Bidi<E> {
         if !targets.is_empty() {
             let script: String = targets
                 .iter()
-                .map(|m| m.absent_script(&self.table, self.public_ip))
+                .map(|m| m.absent_script(&self.table, self.public()))
                 .collect();
             if let Err(stderr) = self.runner.run_script(&script).await {
                 if !self.table_missing().await {
@@ -1847,6 +1977,7 @@ impl<E: NftExecutor> Bidi<E> {
                 // through BEFORE the rebuild, which must not reinstall a
                 // mapping its client deleted or never received.
                 self.kernel.lock().retain(|m| !targets.contains(m));
+                self.end(&targets, &[]);
                 if is_current {
                     self.release_grant(alloc);
                 }
@@ -1854,6 +1985,7 @@ impl<E: NftExecutor> Bidi<E> {
                 return Ok(());
             }
             self.kernel.lock().retain(|m| !targets.contains(m));
+            self.end(&targets, &[]);
         }
         if is_current {
             self.release_grant(alloc);
@@ -1861,16 +1993,17 @@ impl<E: NftExecutor> Bidi<E> {
         Ok(())
     }
 
-    /// Removes one mapping in its own transaction, forgetting it if the
-    /// removal applied. Returns whether it did.
+    /// Removes one mapping in its own transaction, forgetting it and queuing
+    /// its flows' deletion if the removal applied. Returns whether it did.
     async fn remove_one(&self, m: &KernelMapping) -> bool {
         match self
             .runner
-            .run_script(&m.absent_script(&self.table, self.public_ip))
+            .run_script(&m.absent_script(&self.table, self.public()))
             .await
         {
             Ok(()) => {
                 self.kernel.lock().retain(|k| k != m);
+                self.end(std::slice::from_ref(m), &[]);
                 true
             }
             Err(stderr) => {
@@ -1898,29 +2031,16 @@ impl<E: NftExecutor> Bidi<E> {
     }
 
     /// Recreates the table from the allocator in ONE transaction: the setup
-    /// script (which resets the table), every allocation's elements, with the
-    /// rewrite only for the allocator's current grant whose request consented
-    /// (never from a record that merely shares its key), and the Port Fail
-    /// guard's last set. The flush took every element with it, so afterwards
-    /// the records are exactly the allocations and no address stays claimed
-    /// for a removal.
+    /// script (which resets the table), every allocation's elements
+    /// ([`Self::ledger_mappings`]), and the Port Fail guard's last set. The
+    /// flush took every element with it, so afterwards the records are
+    /// exactly the allocations and no address stays claimed for a removal;
+    /// the flows of every record not restored are queued for deletion.
     async fn rebuild(&self) -> Result<(), String> {
-        let active = self.allocator.snapshot_active();
-        let mappings: Vec<KernelMapping> = {
-            let ledger = self.consent.lock();
-            active
-                .iter()
-                .map(|a| {
-                    let rewrite = ledger
-                        .get(&(a.proto, a.external_port))
-                        .is_some_and(|(grant, consented)| grant == a && *consented);
-                    KernelMapping::of(a, rewrite)
-                })
-                .collect()
-        };
+        let mappings = self.ledger_mappings();
         let mut script = self.setup.to_string();
         for m in &mappings {
-            script.push_str(&m.add_script(&self.table, self.public_ip));
+            script.push_str(&m.add_script(&self.table, self.public()));
         }
         if let Some(set) = self.guard_set.as_deref() {
             for ip in self.guard_ips.lock().iter() {
@@ -1932,7 +2052,8 @@ impl<E: NftExecutor> Bidi<E> {
         }
         match self.runner.run_script(&script).await {
             Ok(()) => {
-                *self.kernel.lock() = mappings;
+                let before = std::mem::replace(&mut *self.kernel.lock(), mappings.clone());
+                self.end(&before, &mappings);
                 tracing::warn!("the NAT-PMP table was missing; rebuilt from the recorded mappings");
                 Ok(())
             }
@@ -1945,33 +2066,9 @@ impl<E: NftExecutor> Bidi<E> {
     }
 }
 
-/// How many waiting deletions a mapping operation runs after its own.
-const DRAIN_PER_OPERATION: usize = 2;
-
-/// Where a DNAT-only forward sends its traffic: what a re-grant must keep
-/// for its flows to stay valid.
-fn dnat_target(alloc: &Allocation) -> (Proto, u16, Ipv4Addr, u16) {
-    (
-        alloc.proto,
-        alloc.external_port,
-        alloc.internal_ip,
-        dnat_port(alloc),
-    )
-}
-
-/// The flows a DNAT-only forward delivered to its socket.
-fn forwarded_flows(alloc: &Allocation) -> FlowFilter {
-    FlowFilter::To {
-        proto: alloc.proto,
-        addr: alloc.internal_ip,
-        port: Some(dnat_port(alloc)),
-        public: None,
-        ext: Some(alloc.external_port),
-    }
-}
-
-/// The kernel flows to end when the recorded mappings go from `before` to
-/// `after`.
+/// The kernel flows to end when the mappings `removed` left the kernel and
+/// `added` entered it, in one committed change. Both lists are what the
+/// change itself replaced and granted, never a scan of the whole table.
 ///
 /// For a mapping that left: the flows forwarded through its port, unless a
 /// mapping of the same port to the same socket replaced it; and, when it
@@ -1979,22 +2076,23 @@ fn forwarded_flows(alloc: &Allocation) -> FlowFilter {
 /// replacement carries the same rewrite. For a mapping that arrived with the
 /// rewrite: every flow of its socket, so a flow opened before (masqueraded,
 /// or on a previous port) takes the mapping at its next packet. A renewal
-/// that changes nothing ends nothing.
+/// that changes nothing ends nothing. Every filter names one socket of the
+/// mapping's own address.
 fn transition_ends(
-    before: &[KernelMapping],
-    after: &[KernelMapping],
-    public: Ipv4Addr,
+    removed: &[KernelMapping],
+    added: &[KernelMapping],
+    public: Option<Ipv4Addr>,
 ) -> Vec<FlowFilter> {
     let mut out = Vec::new();
-    let added: Vec<&KernelMapping> = after.iter().filter(|m| !before.contains(m)).collect();
-    let mut removed: Vec<&KernelMapping> = Vec::new();
-    for m in before.iter().filter(|m| !after.contains(m)) {
-        if !removed.contains(&m) {
-            removed.push(m);
+    let arrived: Vec<&KernelMapping> = added.iter().filter(|m| !removed.contains(m)).collect();
+    let mut left: Vec<&KernelMapping> = Vec::new();
+    for m in removed.iter().filter(|m| !added.contains(m)) {
+        if !left.contains(&m) {
+            left.push(m);
         }
     }
-    for r in removed {
-        let successor = added.iter().find(|g| {
+    for r in left {
+        let successor = arrived.iter().find(|g| {
             (g.proto, g.internal_ip, g.dnat_port, g.external_port)
                 == (r.proto, r.internal_ip, r.dnat_port, r.external_port)
         });
@@ -2002,69 +2100,32 @@ fn transition_ends(
             out.push(FlowFilter::To {
                 proto: r.proto,
                 addr: r.internal_ip,
-                port: Some(r.dnat_port),
-                public: Some(public),
-                ext: Some(r.external_port),
+                port: r.dnat_port,
+                public,
+                ext: r.external_port,
             });
         }
-        if r.rewrite && !successor.is_some_and(|g| g.rewrite) {
+        if r.rewrite
+            && let Some(public) = public
+            && !successor.is_some_and(|g| g.rewrite)
+        {
             out.push(FlowFilter::From {
                 proto: r.proto,
                 addr: r.internal_ip,
-                port: Some(r.dnat_port),
+                port: r.dnat_port,
                 via: Some(SocketAddrV4::new(public, r.external_port)),
             });
         }
     }
-    for g in added.into_iter().filter(|g| g.rewrite) {
+    for g in arrived.into_iter().filter(|g| g.rewrite) {
         out.push(FlowFilter::From {
             proto: g.proto,
             addr: g.internal_ip,
-            port: Some(g.dnat_port),
+            port: g.dnat_port,
             via: None,
         });
     }
     crate::flows::coalesce(&out)
-}
-
-/// Runs up to `drain` deletions that were already waiting, then `filters`
-/// under the deletion budget: each that gets a token runs now, the others
-/// wait, and one that fails waits too, logged without any address or port,
-/// for the next operation or sweep rather than a retry on the spot.
-async fn end_flows<E: NftExecutor>(
-    runner: &E,
-    queue: &parking_lot::Mutex<FlowEndQueue>,
-    filters: Vec<FlowFilter>,
-    drain: usize,
-) {
-    for _ in 0..drain {
-        let Some(filter) = queue.lock().next_ready(Instant::now()) else {
-            break;
-        };
-        end_one(runner, queue, filter).await;
-    }
-    for filter in filters {
-        let go = queue.lock().take_token(Instant::now());
-        if go {
-            end_one(runner, queue, filter).await;
-        } else {
-            queue.lock().defer(filter);
-        }
-    }
-}
-
-async fn end_one<E: NftExecutor>(
-    runner: &E,
-    queue: &parking_lot::Mutex<FlowEndQueue>,
-    filter: FlowFilter,
-) {
-    if let Err(reason) = runner.end_flows(&filter).await {
-        tracing::warn!(
-            error = %reason,
-            "ending a changed mapping's kernel flows failed; retried later"
-        );
-        queue.lock().defer(filter);
-    }
 }
 
 /// What of an `nft` failure may travel in an error or a log, in every mode:
@@ -2091,6 +2152,7 @@ fn nft_reason(stderr: &str) -> String {
 }
 
 /// [`nft_reason`] for the other tools the backend runs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the shell executor is Linux-only
 pub(crate) fn redact(stderr: &str) -> String {
     nft_reason(stderr)
 }
@@ -2170,25 +2232,45 @@ impl NftExecutor for ShellNftExecutor {
         }
     }
 
-    fn end_flows(&self, filter: &FlowFilter) -> impl Future<Output = Result<usize, String>> + Send {
+    fn end_flows(
+        &self,
+        filter: &FlowFilter,
+    ) -> impl Future<Output = Result<usize, NatPmpError>> + Send {
         let args = crate::flows::conntrack_args(filter);
         async move {
             let mut command = warrenguard_systool::SystemTool::Conntrack
                 .tokio_command()
-                .map_err(|e| format!("failed to spawn conntrack: {e}"))?;
+                .map_err(|e| NatPmpError::Backend(format!("failed to spawn conntrack: {e}")))?;
             command.args(&args);
             run_conntrack_command(command, crate::flows::CONNTRACK_COMMAND_TIMEOUT).await
         }
     }
+
+    async fn flow_tool_available(&self) -> bool {
+        let Ok(mut command) = warrenguard_systool::SystemTool::Conntrack.tokio_command() else {
+            return false;
+        };
+        command
+            .arg("--version")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        matches!(
+            tokio::time::timeout(crate::flows::CONNTRACK_COMMAND_TIMEOUT, command.status()).await,
+            Ok(Ok(status)) if status.success()
+        )
+    }
 }
 
 /// Runs a `conntrack -D` and reads its outcome. Its stdout, the deleted
-/// entries with their addresses and ports, is never read.
+/// entries with their addresses and ports, goes to the null device: it is
+/// never read, and an unread pipe would stall a large deletion.
 #[cfg(target_os = "linux")]
 async fn run_conntrack_command(
     mut command: tokio::process::Command,
     timeout: Duration,
-) -> Result<usize, String> {
+) -> Result<usize, NatPmpError> {
     use std::process::Stdio;
 
     command
@@ -2198,14 +2280,13 @@ async fn run_conntrack_command(
         .stderr(Stdio::piped());
     let child = command
         .spawn()
-        .map_err(|e| format!("failed to spawn conntrack: {e}"))?;
+        .map_err(|e| NatPmpError::Backend(format!("failed to spawn conntrack: {e}")))?;
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
-        .map_err(|_| "conntrack timed out".to_string())?
-        .map_err(|e| format!("failed to wait for conntrack: {e}"))?;
+        .map_err(|_| NatPmpError::Backend("conntrack timed out".to_string()))?
+        .map_err(|e| NatPmpError::Backend(format!("failed to wait for conntrack: {e}")))?;
     crate::flows::conntrack_outcome(&String::from_utf8_lossy(&output.stderr))
 }
-
 #[cfg(target_os = "linux")]
 async fn run_nft_command(
     mut command: tokio::process::Command,
@@ -2259,21 +2340,31 @@ mod shell_nft_executor_tests {
 
         let result = run_conntrack_command(command, Duration::from_millis(50)).await;
 
-        assert_eq!(result, Err("conntrack timed out".to_string()));
+        assert_eq!(
+            result.map_err(|e| e.to_string()),
+            Err(NatPmpError::Backend("conntrack timed out".to_string()).to_string())
+        );
     }
 
     #[tokio::test]
     async fn conntrack_s_answer_is_read_from_its_stderr_and_its_stdout_never() {
+        // A deletion of many entries lists every one on stdout, far more than
+        // a pipe holds: piped and unread, the process would block on its
+        // write and the call would time out.
         let mut command = warrenguard_systool::SystemTool::Sh
             .tokio_command()
             .expect("every Linux host has a shell");
         command.arg("-c").arg(
-            "echo 'udp 17 29 src=10.66.0.42 sport=40001'; \
-             echo 'conntrack v1.4.8 (conntrack-tools): 1 flow entries have been deleted.' >&2; exit 0",
+            "i=0; while [ $i -lt 4000 ]; do \
+               echo 'udp 17 29 src=10.66.0.42 dst=198.51.100.7 sport=40001 dport=3478 src=198.51.100.7'; \
+               i=$((i+1)); done; \
+             echo 'conntrack v1.4.8 (conntrack-tools): 4000 flow entries have been deleted.' >&2; exit 0",
         );
         assert_eq!(
-            run_conntrack_command(command, Duration::from_secs(5)).await,
-            Ok(1)
+            run_conntrack_command(command, Duration::from_secs(5))
+                .await
+                .ok(),
+            Some(4000)
         );
     }
 

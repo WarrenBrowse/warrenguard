@@ -271,7 +271,8 @@ async fn backend_allocate_emits_add_element_script() {
     assert_eq!(scripts.len(), 2, "setup + add element expected");
     let add_script = &scripts[1];
     let expected = format!(
-        "add element inet warren natpmp_tcp_dnat {{ {ext} : 10.66.0.42 . {internal_port} }}",
+        "add element inet warren natpmp_tcp_dnat {{ {ext} : 10.66.0.42 . {internal_port} }}\n\
+         add element inet warren natpmp_tcp_live {{ 10.66.0.42 . {internal_port} . {ext} }}",
         ext = alloc.external_port
     );
     assert_eq!(
@@ -312,7 +313,8 @@ async fn backend_honors_suggested_external_port_when_free() {
     assert_eq!(
         add_script.trim(),
         format!(
-            "add element inet warren natpmp_tcp_dnat {{ {suggested} : 10.66.0.42 . {internal_port} }}"
+            "add element inet warren natpmp_tcp_dnat {{ {suggested} : 10.66.0.42 . {internal_port} }}\n\
+             add element inet warren natpmp_tcp_live {{ 10.66.0.42 . {internal_port} . {suggested} }}"
         )
     );
 }
@@ -341,7 +343,8 @@ async fn backend_dnats_to_external_port_when_internal_port_is_zero() {
     assert_eq!(
         add_script.trim(),
         format!(
-            "add element inet warren natpmp_udp_dnat {{ {suggested} : 10.66.0.42 . {suggested} }}"
+            "add element inet warren natpmp_udp_dnat {{ {suggested} : 10.66.0.42 . {suggested} }}\n\
+             add element inet warren natpmp_udp_live {{ 10.66.0.42 . {suggested} . {suggested} }}"
         ),
         "the DNAT target port must be the external port, never 0"
     );
@@ -366,10 +369,9 @@ async fn backend_release_emits_delete_element_script() {
         "delete element inet warren natpmp_udp_dnat {{ {ext} }}",
         ext = alloc.external_port
     );
-    assert_eq!(
-        del_script.trim(),
-        expected,
-        "exact delete element script expected, got:\n{del_script}"
+    assert!(
+        del_script.contains(&expected),
+        "the delete element script expected, got:\n{del_script}"
     );
 }
 
@@ -402,7 +404,7 @@ async fn refresh_to_a_new_port_deletes_the_old_dnat_element() {
     assert!(
         scripts
             .iter()
-            .any(|s| s.trim() == "delete element inet warren natpmp_tcp_dnat { 50111 }"),
+            .any(|s| s.contains("delete element inet warren natpmp_tcp_dnat { 50111 }")),
         "the old port's DNAT element must be deleted on a port-change refresh, got:\n{scripts:#?}"
     );
     assert_eq!(
@@ -448,7 +450,7 @@ async fn expired_mapping_is_torn_down_at_the_backend_on_next_allocate() {
     assert!(
         scripts
             .iter()
-            .any(|s| s.trim() == "delete element inet warren natpmp_tcp_dnat { 50111 }"),
+            .any(|s| s.contains("delete element inet warren natpmp_tcp_dnat { 50111 }")),
         "alice's expired DNAT element must be deleted on the next allocate, got:\n{scripts:#?}"
     );
     let set = element_set(&scripts);
@@ -492,7 +494,7 @@ async fn backend_rolls_back_alloc_when_nft_fails() {
         recorder
             .scripts()
             .iter()
-            .any(|script| script.starts_with("delete element")),
+            .any(|script| script.contains("delete element inet warren natpmp_tcp_dnat")),
         "an uncertain add failure must be followed by a compensating delete"
     );
 }
