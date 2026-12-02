@@ -382,6 +382,8 @@ pub struct IpAllocator {
     reclaim: Option<RestartReclaim>,
     /// `None` until the deployer wires [`Self::set_address_claims`].
     claims: Option<Claims>,
+    /// `None` until the deployer sets [`Self::set_release_quarantine`].
+    quarantine: Option<Quarantine>,
     /// The key of the last connection that held each address, `None` for a
     /// keyless one, recorded once claims are wired. A claimed address goes
     /// back to that key only: whatever still routes to it was left by that
@@ -392,6 +394,15 @@ pub struct IpAllocator {
     /// deployer declares one. The destination gate admits them, and the
     /// hosts of one that lies inside the pool are never handed out.
     service_prefixes: Vec<(Ipv4Addr, u8)>,
+}
+
+/// Addresses kept from every other key for a while after their last holder
+/// released them (see [`IpAllocator::set_release_quarantine`]).
+#[derive(Debug)]
+struct Quarantine {
+    period: Duration,
+    /// When each address went back to the free set. Bounded by the subnet.
+    released: HashMap<Ipv4Addr, Instant>,
 }
 
 /// Whether `addr` lies inside `network / prefix_len`.
@@ -506,6 +517,7 @@ impl IpAllocator {
             sticky: HashMap::new(),
             reclaim: None,
             claims: None,
+            quarantine: None,
             last_holder: HashMap::new(),
             service_prefixes: Vec::new(),
         })
@@ -516,6 +528,29 @@ impl IpAllocator {
     /// serving; a later call replaces the earlier claims.
     pub fn set_address_claims(&mut self, claims: Arc<dyn AddressClaims>) {
         self.claims = Some(Claims(claims));
+    }
+
+    /// Keep a released address from every key but its last holder's for
+    /// `period`. The kernel may still hold flows of the departed session (a
+    /// remote that keeps sending to it, a translation whose deletion failed),
+    /// and their packets follow the address, not the session: the next
+    /// holder of the address would receive them. The last holder, a client
+    /// reconnecting with its key, still gets its address back. Call it once,
+    /// on a freshly built pool, before serving.
+    pub fn set_release_quarantine(&mut self, period: Duration) {
+        self.quarantine = Some(Quarantine {
+            period,
+            released: HashMap::new(),
+        });
+    }
+
+    /// Whether `addr` was released less than the quarantine period ago.
+    fn quarantined(&self, addr: Ipv4Addr) -> bool {
+        self.quarantine.as_ref().is_some_and(|q| {
+            q.released
+                .get(&addr)
+                .is_some_and(|at| at.elapsed() < q.period)
+        })
     }
 
     /// Let clients take back, by naming them, the `eligible` addresses for
@@ -548,8 +583,11 @@ impl IpAllocator {
         if let Some(reclaim) = self.reclaim.as_mut() {
             reclaim.eligible.remove(&addr);
         }
-        if self.claims.is_some() {
+        if self.claims.is_some() || self.quarantine.is_some() {
             self.last_holder.insert(addr, owner);
+        }
+        if let Some(q) = self.quarantine.as_mut() {
+            q.released.remove(&addr);
         }
         self.used.hold(conn, addr, owner);
     }
@@ -592,9 +630,11 @@ impl IpAllocator {
     /// Whether something outside the pool still routes traffic to `addr`
     /// (see [`AddressClaims`]).
     fn claimed(&self, addr: Ipv4Addr) -> bool {
-        self.claims
-            .as_ref()
-            .is_some_and(|claims| claims.0.is_claimed(addr))
+        self.quarantined(addr)
+            || self
+                .claims
+                .as_ref()
+                .is_some_and(|claims| claims.0.is_claimed(addr))
     }
 
     /// Remove and return a uniformly random unclaimed free host, or `None`
@@ -855,6 +895,9 @@ impl IpAllocator {
         if let Some((addr, true)) = self.used.release(conn)
             && !self.serves(addr)
         {
+            if let Some(q) = self.quarantine.as_mut() {
+                q.released.insert(addr, Instant::now());
+            }
             self.free.push(addr);
         }
     }
@@ -2735,5 +2778,48 @@ mod tests {
         pool.release(2);
 
         assert_eq!(pool.allocate_for_pubkey(3, [0x17; 32]), Some(live));
+    }
+
+    #[test]
+    fn a_released_address_goes_to_no_other_key_within_its_quarantine() {
+        // A /30 has one host: without the quarantine the next key would draw
+        // the departed session's address, and whatever the kernel still
+        // sends to it.
+        let net = Ipv4Addr::new(10, 66, 0, 0);
+        let gw = Ipv4Addr::new(10, 66, 0, 1);
+        let mut pool = IpAllocator::with_seed(net, 30, gw, 7).expect("/30 pool");
+        pool.set_release_quarantine(Duration::from_millis(200));
+        let alice = [1u8; 32];
+        let bob = [2u8; 32];
+        let first = pool.allocate_for_pubkey(1, alice).expect("alice");
+        pool.release(1);
+        assert_eq!(
+            pool.allocate_for_pubkey(2, bob),
+            None,
+            "bob waits out the quarantine"
+        );
+        assert_eq!(
+            pool.allocate_for_pubkey(3, alice),
+            Some(first),
+            "alice reconnecting gets her address back"
+        );
+        pool.release(3);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            pool.allocate_for_pubkey(4, bob),
+            Some(first),
+            "free once it ends"
+        );
+    }
+
+    #[test]
+    fn a_keyless_session_never_draws_a_quarantined_address() {
+        let net = Ipv4Addr::new(10, 66, 0, 0);
+        let gw = Ipv4Addr::new(10, 66, 0, 1);
+        let mut pool = IpAllocator::with_seed(net, 30, gw, 7).expect("/30 pool");
+        pool.set_release_quarantine(Duration::from_secs(60));
+        pool.allocate(1).expect("first");
+        pool.release(1);
+        assert_eq!(pool.allocate(2), None);
     }
 }

@@ -338,6 +338,8 @@ struct KernelModel {
     end_fail_all: Mutex<bool>,
     /// Each flow deletion takes this long, as a walk of a full table does.
     end_delay: Mutex<Duration>,
+    /// The next flow deletions panic in the worker that runs them.
+    end_panics_left: Mutex<usize>,
     /// `conntrack --version` fails at start.
     tool_missing: Mutex<bool>,
     /// Every `nft` script as it ran and every flow deletion, interleaved in
@@ -634,6 +636,14 @@ impl NftExecutor for KernelModel {
             *left = left.saturating_sub(1);
             fail
         } || *self.end_fail_all.lock();
+        {
+            let mut panics = self.end_panics_left.lock();
+            if *panics > 0 {
+                *panics -= 1;
+                drop(panics);
+                panic!("simulated defect in the flow worker");
+            }
+        }
         self.events_handle().lock().push(Event::End(*filter));
         if !fail {
             self.ends.lock().push(*filter);
@@ -1921,9 +1931,11 @@ async fn a_deletion_that_never_succeeds_is_abandoned_within_its_bound_and_frees_
         .expect("the delete stands");
     assert!(b.kernel_names_address(ALICE));
     settled(&b, &kernel).await;
+    // Five attempts with 1, 2, 4, 8 s between them and the worker's pause
+    // after each: about 16 s on the one clock the worker reads.
     assert!(
-        t0.elapsed() <= warrenguard_natpmp_server::flows::MAX_AGE,
-        "abandoned within its bound, after {:?}",
+        t0.elapsed() >= Duration::from_secs(15) && t0.elapsed() <= Duration::from_secs(18),
+        "abandoned after {:?}",
         t0.elapsed()
     );
     settled(&b, &kernel).await;
@@ -1936,9 +1948,9 @@ async fn a_deletion_that_never_succeeds_is_abandoned_within_its_bound_and_frees_
 
 #[tokio::test]
 async fn a_client_changing_its_mappings_in_a_loop_is_rate_limited_and_its_queue_bounded() {
-    // Each consent flip is a change: it spends the per-source request budget
+    // Giving consent is a change: it spends the per-source request budget
     // like a new port, so a loop of flips is refused long before it could
-    // flood the deletions of anyone.
+    // flood the deletions of anyone. Withdrawing it is never refused.
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
@@ -1954,7 +1966,7 @@ async fn a_client_changing_its_mappings_in_a_loop_is_rate_limited_and_its_queue_
             .await
         {
             Ok(_) => {
-                if kernel.rewrites("udp", ALICE, 40_001) != before {
+                if !before && kernel.rewrites("udp", ALICE, 40_001) {
                     applied += 1;
                 }
             }
@@ -1971,15 +1983,126 @@ async fn a_client_changing_its_mappings_in_a_loop_is_rate_limited_and_its_queue_
         "{applied} consent changes applied, {refused} refused, the budget is {budget}"
     );
     assert!(refused > 0);
-    // An unchanged renewal is never refused.
+    // A withdrawal and an unchanged renewal are never refused, budget or not.
     b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 0, LIFETIME)
         .await
-        .map(|_| ())
-        .or_else(|e| match e {
-            NatPmpError::RateLimited { .. } => Ok(()),
-            e => Err(e),
-        })
-        .expect("a renewal");
+        .expect("a withdrawal or a renewal");
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 0, LIFETIME)
+        .await
+        .expect("an unchanged renewal");
+    assert!(!kernel.rewrites("udp", ALICE, 40_001));
+}
+
+#[tokio::test]
+async fn withdrawing_consent_is_never_refused_even_with_the_budget_spent() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    // Spend the whole budget on new ports.
+    for i in 0..warrenguard_config::NATPMP_RATE_LIMIT_MAX_PER_WINDOW as u16 {
+        let _ = b
+            .allocate_from(from(BOB, 41_000 + i), Proto::Udp, 41_000 + i, 0, LIFETIME)
+            .await;
+        let _ = b.release_by_client(BOB, 41_000 + i, Proto::Udp).await;
+    }
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    for _ in 0..warrenguard_config::NATPMP_RATE_LIMIT_MAX_PER_WINDOW {
+        let _ = b
+            .allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_002, LIFETIME)
+            .await;
+        let _ = b
+            .allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+            .await;
+    }
+    assert!(
+        b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_003, LIFETIME)
+            .await
+            .is_err(),
+        "the budget is spent"
+    );
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 0, LIFETIME)
+        .await
+        .expect("the client stopped asking for the stable port: never refused");
+    assert!(!kernel.rewrites("udp", ALICE, 40_001));
+}
+
+#[tokio::test]
+async fn re_creating_a_deleted_leg_in_a_loop_is_bounded_by_the_budget() {
+    // The client holds the TCP leg on a port, then maps and deletes the UDP
+    // leg on it in a loop: the re-add owns the port through the TCP leg, so
+    // the allocator does not charge it; the backend does.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Tcp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("tcp leg");
+    let mut granted = 0;
+    for _ in 0..60 {
+        if b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+            .await
+            .is_ok()
+        {
+            granted += 1;
+            b.release_by_client(ALICE, 40_001, Proto::Udp)
+                .await
+                .expect("delete");
+        }
+    }
+    let budget = warrenguard_config::NATPMP_RATE_LIMIT_MAX_PER_WINDOW;
+    assert!(
+        granted <= budget + 1,
+        "{granted} re-creations in one window, the budget is {budget}"
+    );
+}
+
+#[tokio::test]
+async fn a_worker_that_dies_is_restarted_and_its_queue_served() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    assert!(b.flow_end_stats().worker_alive);
+    *kernel.end_panics_left.lock() = 1;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    b.release_by_client(ALICE, 40_001, Proto::Udp)
+        .await
+        .expect("delete");
+    settled(&b, &kernel).await;
+    let stats = b.flow_end_stats();
+    assert_eq!(stats.worker_restarts, 1, "{stats:?}");
+    assert!(stats.worker_alive, "{stats:?}");
+    assert!(
+        ends_after(&b, &kernel)
+            .await
+            .contains(&forwarded(ALICE, 40_001, 60_001)),
+        "the queue was served by the new worker"
+    );
+    assert!(!b.kernel_names_address(ALICE));
+}
+
+#[tokio::test]
+async fn a_failed_resync_is_counted_and_retried_at_the_next_pass() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    kernel.plant("natpmp_udp_dnat", "60001", Some("10.66.0.42 . 40001"));
+    kernel.plant("natpmp_udp_live", "10.66.0.42 . 40001 . 60001", None);
+    kernel.fail_containing.lock().push("flush map".into());
+    for _ in 0..warrenguard_natpmp_server::nftables::RESYNC_EVERY {
+        b.sweep_expired().await.expect("sweep");
+    }
+    assert_eq!(b.flow_end_stats().resync_failures_total, 1);
+    assert!(
+        !kernel.naming(ALICE).is_empty(),
+        "the failed resync removed nothing"
+    );
+    b.sweep_expired().await.expect("the next pass resyncs");
+    assert!(
+        kernel.naming(ALICE).is_empty(),
+        "{:?}",
+        kernel.naming(ALICE)
+    );
 }
 
 #[tokio::test]
@@ -2019,7 +2142,7 @@ fn changed_element(filter: &FlowFilter) -> Option<(String, String, bool)> {
             format!("{addr} . {port}"),
             via.is_none(),
         )),
-        FlowFilter::Marked(_) => None,
+        FlowFilter::Marked(_) | FlowFilter::AllFrom(_) | FlowFilter::AllTo(_) => None,
     }
 }
 
@@ -2284,7 +2407,9 @@ async fn an_element_no_ledger_entry_backs_is_gone_after_the_next_sweep_in_both_m
                 None,
             );
         }
-        b.sweep_expired().await.expect("sweep");
+        for _ in 0..warrenguard_natpmp_server::nftables::RESYNC_EVERY {
+            b.sweep_expired().await.expect("sweep");
+        }
         assert!(
             kernel.naming(ALICE).is_empty(),
             "bidirectional {bidirectional}: {:?}",
@@ -2418,4 +2543,34 @@ async fn a_request_never_waits_on_a_flow_deletion() {
         "the requests waited {:?} behind a deletion",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn a_departed_client_s_address_stays_held_when_its_flows_cannot_be_deleted() {
+    // The tool is missing: a departed client's flows end only by timing out,
+    // and their packets follow its address, so the address stays named.
+    let kernel = KernelModel::new();
+    *kernel.tool_missing.lock() = true;
+    let b = backend(&kernel).await;
+    b.client_departed(ALICE);
+    assert!(b.kernel_names_address(ALICE));
+    assert!(!b.kernel_names_address(BOB));
+}
+
+#[tokio::test]
+async fn a_departed_client_s_flows_are_deleted_by_address_both_ways() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    kernel.clear_ends();
+    b.client_departed(ALICE);
+    assert!(
+        b.kernel_names_address(ALICE),
+        "claimed until the deletion ran"
+    );
+    assert_eq!(
+        ends_after(&b, &kernel).await,
+        vec![FlowFilter::AllFrom(ALICE), FlowFilter::AllTo(ALICE)]
+    );
+    assert!(!b.kernel_names_address(ALICE));
 }

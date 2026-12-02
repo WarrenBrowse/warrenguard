@@ -65,6 +65,11 @@ pub enum FlowFilter {
         /// The forwarded port.
         ext: u16,
     },
+    /// Every flow `addr` opened, any protocol and port: a departed client's.
+    AllFrom(Ipv4Addr),
+    /// Every flow whose replies go to `addr`, any protocol and port: what
+    /// reached a departed client, forwarded or hairpinned.
+    AllTo(Ipv4Addr),
     /// Every flow carrying the conntrack mark bit `mark`.
     Marked(u32),
 }
@@ -75,7 +80,10 @@ impl FlowFilter {
     #[must_use]
     pub fn addr(&self) -> Option<Ipv4Addr> {
         match self {
-            Self::From { addr, .. } | Self::To { addr, .. } => Some(*addr),
+            Self::From { addr, .. }
+            | Self::To { addr, .. }
+            | Self::AllFrom(addr)
+            | Self::AllTo(addr) => Some(*addr),
             Self::Marked(_) => None,
         }
     }
@@ -99,26 +107,11 @@ impl FlowFilter {
                     via: v2,
                 },
             ) => (p1, a1, s1) == (p2, a2, s2) && (v1.is_none() || v1 == v2),
+            (Self::AllFrom(a1), Self::From { addr: a2, .. } | Self::AllFrom(a2))
+            | (Self::AllTo(a1), Self::To { addr: a2, .. } | Self::AllTo(a2)) => a1 == a2,
             _ => self == other,
         }
     }
-}
-
-/// Drops from `filters` every filter another one covers, keeping the first
-/// of identical ones. The result names exactly the flows `filters` names.
-#[must_use]
-pub(crate) fn coalesce(filters: &[FlowFilter]) -> Vec<FlowFilter> {
-    let mut out: Vec<FlowFilter> = Vec::with_capacity(filters.len());
-    for (i, f) in filters.iter().enumerate() {
-        let covered = filters
-            .iter()
-            .enumerate()
-            .any(|(j, other)| j != i && other.covers(f) && (!f.covers(other) || j < i));
-        if !covered {
-            out.push(*f);
-        }
-    }
-    out
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the shell executor is Linux-only
@@ -165,6 +158,12 @@ pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
             }
             args.extend(["--orig-port-dst".into(), ext.to_string()]);
         }
+        FlowFilter::AllFrom(addr) => {
+            args.extend(["--orig-src".into(), addr.to_string()]);
+        }
+        FlowFilter::AllTo(addr) => {
+            args.extend(["--reply-src".into(), addr.to_string()]);
+        }
         FlowFilter::Marked(mark) => {
             args.extend(["--mark".into(), format!("{mark:#010x}/{mark:#010x}")]);
         }
@@ -192,6 +191,26 @@ pub(crate) fn conntrack_outcome(stderr: &str) -> Result<usize, NatPmpError> {
     }
     Err(NatPmpError::Backend(crate::nftables::redact(stderr)))
 }
+
+/// The deletion the backend runs once at start to learn whether deletions
+/// work here: a loopback source no tunnel flow can carry, so it matches
+/// nothing and answers "0 flow entries have been deleted".
+pub const PROBE: FlowFilter = FlowFilter::From {
+    proto: Proto::Udp,
+    addr: Ipv4Addr::new(127, 255, 255, 254),
+    port: 9,
+    via: None,
+};
+
+/// How long the address of a departed client stays named once the deletion
+/// of its flows was abandoned, or could not be queued (the tool missing).
+/// Its flows then end only by timing out, and until then their packets
+/// follow the address: a TCP peer retransmits for about 15 min (Linux,
+/// `tcp_retries2` 15), and an idle connection's peer may send keepalive
+/// probes from 2 h of idleness for 9 x 75 s more, each refreshing an entry
+/// whose established timeout the image sets to 7440 s. 2 h 15 min covers
+/// both; a UDP peer that never stops sending is covered by no finite hold.
+pub const DEPARTED_HOLD: Duration = Duration::from_secs(8_100);
 
 /// How many times one filter runs before it is abandoned.
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -255,6 +274,9 @@ pub struct FlowEndQueue {
     last_served: Option<Option<Ipv4Addr>>,
     ended: u64,
     abandoned: u64,
+    /// Addresses of departed clients whose flows could not be deleted, kept
+    /// named until the instant given (see [`DEPARTED_HOLD`]).
+    held: std::collections::HashMap<Ipv4Addr, Instant>,
 }
 
 impl FlowEndQueue {
@@ -269,11 +291,16 @@ impl FlowEndQueue {
     /// never merged with: it may have walked past the entries this change
     /// left.
     pub fn push(&mut self, filter: FlowFilter, now: Instant) -> Pushed {
-        if self
+        if let Some(entry) = self
             .entries
-            .iter()
-            .any(|e| !e.in_flight && e.filter.covers(&filter))
+            .iter_mut()
+            .find(|e| !e.in_flight && e.filter.covers(&filter))
         {
+            // The new change deserves the whole budget: the waiting entry
+            // that now carries it starts over, attempts and age.
+            entry.attempts = 0;
+            entry.queued_at = now;
+            entry.not_before = entry.not_before.min(now);
             return Pushed::Coalesced;
         }
         if let Some(addr) = filter.addr()
@@ -285,6 +312,7 @@ impl FlowEndQueue {
                 >= MAX_PENDING_PER_ADDRESS
         {
             self.abandoned += 1;
+            self.hold_if_departure(&filter, now);
             return Pushed::Abandoned;
         }
         self.entries
@@ -347,8 +375,9 @@ impl FlowEndQueue {
         if entry.attempts >= MAX_ATTEMPTS
             || now.saturating_duration_since(entry.queued_at) >= MAX_AGE
         {
-            self.entries.remove(at);
+            let gone = self.entries.remove(at);
             self.abandoned += 1;
+            self.hold_if_departure(&gone.filter, now);
             return Finished::Abandoned;
         }
         entry.not_before = now + backoff(entry.attempts);
@@ -358,12 +387,42 @@ impl FlowEndQueue {
     /// Abandons every waiting filter older than [`MAX_AGE`] at `now`, and
     /// returns how many: a filter that never gets a turn still ends.
     pub fn expire(&mut self, now: Instant) -> usize {
-        let before = self.entries.len();
-        self.entries
-            .retain(|e| e.in_flight || now.saturating_duration_since(e.queued_at) < MAX_AGE);
-        let gone = before - self.entries.len();
-        self.abandoned += gone as u64;
-        gone
+        let (kept, gone): (Vec<Entry>, Vec<Entry>) = self
+            .entries
+            .drain(..)
+            .partition(|e| e.in_flight || now.saturating_duration_since(e.queued_at) < MAX_AGE);
+        self.entries = kept;
+        self.abandoned += gone.len() as u64;
+        for e in &gone {
+            self.hold_if_departure(&e.filter, now);
+        }
+        self.held.retain(|_, until| *until > now);
+        gone.len()
+    }
+
+    /// Keeps the address of a departure filter that could not run named for
+    /// [`DEPARTED_HOLD`] from `now`: its flows may still deliver to whoever
+    /// holds the address next, until they time out.
+    pub fn hold_if_departure(&mut self, filter: &FlowFilter, now: Instant) {
+        if let FlowFilter::AllFrom(addr) | FlowFilter::AllTo(addr) = *filter {
+            let until = now + DEPARTED_HOLD;
+            let held = self.held.entry(addr).or_insert(until);
+            *held = (*held).max(until);
+        }
+    }
+
+    /// Puts the filters marked in flight back to waiting, each counted as
+    /// one failed attempt: their worker ended before it reported.
+    pub fn requeue_in_flight(&mut self, now: Instant) {
+        let ids: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|e| e.in_flight)
+            .map(|e| e.id)
+            .collect();
+        for id in ids {
+            self.finish(id, false, now);
+        }
     }
 
     /// When the earliest waiting filter becomes ready, if any waits.
@@ -376,10 +435,12 @@ impl FlowEndQueue {
             .min()
     }
 
-    /// Whether a filter naming `addr` waits or runs.
+    /// Whether a filter naming `addr` waits or runs at `now`, or a departure
+    /// deletion of it was abandoned less than [`DEPARTED_HOLD`] ago.
     #[must_use]
-    pub fn names_address(&self, addr: Ipv4Addr) -> bool {
+    pub fn names_address(&self, addr: Ipv4Addr, now: Instant) -> bool {
         self.entries.iter().any(|e| e.filter.addr() == Some(addr))
+            || self.held.get(&addr).is_some_and(|until| *until > now)
     }
 
     /// How many filters wait or run.
@@ -578,10 +639,6 @@ mod tests {
         q.push(wide, now);
         assert_eq!(q.push(scoped, now), Pushed::Coalesced);
         assert_eq!(q.len(), 2, "{q:?}");
-        assert_eq!(
-            coalesce(&[scoped, wide, other_socket]),
-            vec![wide, other_socket]
-        );
     }
 
     #[test]
@@ -591,11 +648,11 @@ mod tests {
         q.push(to(A, 60_001), now);
         let (id, _) = q.take(now).expect("ready");
         assert!(
-            q.names_address(A),
+            q.names_address(A, now),
             "while the deletion runs the stale flow may still exist: the address stays claimed"
         );
         assert_eq!(q.finish(id, true, now), Finished::Ended);
-        assert!(!q.names_address(A));
+        assert!(!q.names_address(A, now));
         assert_eq!(q.ended_total(), 1);
     }
 
@@ -609,12 +666,12 @@ mod tests {
             let (id, _) = q.take(now).expect("ready");
             assert_eq!(q.finish(id, false, now), Finished::Retry);
             assert!(q.take(now).is_none(), "attempt {attempt} backs off");
-            assert!(q.names_address(A));
+            assert!(q.names_address(A, now));
             now = q.next_ready_at().expect("waits");
         }
         let (id, _) = q.take(now).expect("last attempt");
         assert_eq!(q.finish(id, false, now), Finished::Abandoned);
-        assert!(!q.names_address(A));
+        assert!(!q.names_address(A, now));
         assert_eq!(q.abandoned_total(), 1);
     }
 
@@ -625,8 +682,23 @@ mod tests {
         q.push(to(A, 60_001), t0);
         assert_eq!(q.expire(t0 + MAX_AGE - Duration::from_secs(1)), 0);
         assert_eq!(q.expire(t0 + MAX_AGE), 1);
-        assert!(!q.names_address(A));
+        assert!(!q.names_address(A, t0 + MAX_AGE));
         assert_eq!(q.abandoned_total(), 1);
+    }
+
+    #[test]
+    fn a_departed_client_s_address_stays_held_when_its_deletion_is_abandoned() {
+        // A mapping change's filter frees its address when abandoned (the
+        // forward guard covers what it leaves); a departure's does not, its
+        // flows reach whoever holds the address next until they time out.
+        let t0 = Instant::now();
+        let mut q = FlowEndQueue::new();
+        q.push(FlowFilter::AllFrom(A), t0);
+        let gone = t0 + MAX_AGE;
+        assert_eq!(q.expire(gone), 1);
+        assert!(q.names_address(A, gone));
+        assert!(q.names_address(A, gone + DEPARTED_HOLD - Duration::from_secs(1)));
+        assert!(!q.names_address(A, gone + DEPARTED_HOLD));
     }
 
     #[test]
@@ -663,5 +735,61 @@ mod tests {
             order[..2].contains(&Some(B)),
             "B's single deletion runs within one turn of A's twenty: {order:?}"
         );
+    }
+
+    #[test]
+    fn a_change_merged_into_a_failing_entry_restarts_its_budget() {
+        let t0 = Instant::now();
+        let mut q = FlowEndQueue::new();
+        q.push(to(A, 60_001), t0);
+        for _ in 1..MAX_ATTEMPTS {
+            let (id, _) = q.take(q.next_ready_at().expect("waits")).expect("ready");
+            q.finish(id, false, t0);
+        }
+        let later = t0 + Duration::from_secs(100);
+        assert_eq!(q.push(to(A, 60_001), later), Pushed::Coalesced);
+        let (id, _) = q.take(later).expect("ready at once");
+        assert_eq!(
+            q.finish(id, false, later),
+            Finished::Retry,
+            "the new change is not abandoned on the old one's spent attempts"
+        );
+        assert_eq!(
+            q.expire(later + Duration::from_secs(60)),
+            0,
+            "nor on its age"
+        );
+    }
+
+    #[test]
+    fn a_filter_whose_worker_died_waits_again() {
+        let now = Instant::now();
+        let mut q = FlowEndQueue::new();
+        q.push(to(A, 60_001), now);
+        q.take(now).expect("in flight");
+        q.requeue_in_flight(now);
+        assert!(q.names_address(A, now));
+        let ready = q.next_ready_at().expect("waits again");
+        assert!(q.take(ready).is_some(), "and runs at its next turn");
+    }
+
+    #[test]
+    fn a_departed_client_s_flows_are_named_by_its_address_alone() {
+        assert_eq!(
+            conntrack_args(&FlowFilter::AllFrom(A)),
+            ["-D", "--orig-src", "10.66.0.42"]
+        );
+        assert_eq!(
+            conntrack_args(&FlowFilter::AllTo(A)),
+            ["-D", "--reply-src", "10.66.0.42"]
+        );
+        assert!(FlowFilter::AllFrom(A).covers(&FlowFilter::From {
+            proto: Proto::Udp,
+            addr: A,
+            port: 1,
+            via: None
+        }));
+        assert!(FlowFilter::AllTo(A).covers(&to(A, 60_001)));
+        assert!(!FlowFilter::AllTo(A).covers(&to(B, 60_001)));
     }
 }
