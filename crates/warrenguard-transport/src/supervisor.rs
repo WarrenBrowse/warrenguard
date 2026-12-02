@@ -1475,8 +1475,39 @@ impl MultiHopSupervisor {
                         // gap) and defer-close the old one. A failed overlap
                         // dial keeps the current session (the cold path still
                         // covers a real death).
-                        match self.try_overlap().await {
-                            Some((new_bundle, new_primary, new_target, new_lead)) => {
+                        //
+                        // The current session's death is watched while the
+                        // overlap dials: a datapath wedge asks for an overlap
+                        // over the path that just died, and a dial over it can
+                        // take minutes to give up, all of them with a dead
+                        // session published as live. Its death takes the cold
+                        // path at once, as it does outside an overlap.
+                        let dialled = tokio::select! {
+                            dialled = self.try_overlap() => Ok(dialled),
+                            err = bundle.closed() => Err(err),
+                            () = dead_path_watch({
+                                let sample = bundle.clone();
+                                move || {
+                                    sample
+                                        .clients()
+                                        .iter()
+                                        .map(|c| c.quinn_stats().udp_rx.datagrams)
+                                        .sum()
+                                }
+                            }) => {
+                                tracing::warn!(
+                                    silent_secs = dead_path_secs(),
+                                    "no datagram received on any bonded session while an \
+                                     overlap dialled; forcing redial"
+                                );
+                                watchdog_forced = true;
+                                bundle.force_close_for_reconnect();
+                                Err(bundle.closed().await)
+                            }
+                        };
+                        match dialled {
+                            Err(close_err) => close_err,
+                            Ok(Some((new_bundle, new_primary, new_target, new_lead))) => {
                                 if !pre_swap_allows(
                                     self.config.pre_swap_check.as_ref(),
                                     new_bundle.clone(),
@@ -1544,7 +1575,7 @@ impl MultiHopSupervisor {
                                 );
                                 continue;
                             }
-                            None => continue,
+                            Ok(None) => continue,
                         }
                     }
                 };
@@ -5425,6 +5456,69 @@ mod run_tests {
         drop(rx);
         drop(handle);
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    /// A session that dies while an overlap dials takes the cold path at once:
+    /// the overlap dial, hung here on an exit that never answers, does not
+    /// keep a dead session published as live until it gives up (a datapath
+    /// wedge asks for an overlap over the path that died, and on the bench a
+    /// dial over it took 134 s to fail, the UI showing Connected throughout).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_that_dies_while_an_overlap_dials_is_given_up_at_once() {
+        let operational_key = SigningKey::from_bytes(&[0x52; 32]);
+        let serving = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6a; 16]));
+        let hanging = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6b; 16]));
+        let config = config_with_fake_exit(&serving, &operational_key);
+        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let handle = supervisor.handle();
+        let task = tokio::spawn(supervisor.run());
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("the cold dial publishes a session")
+            .expect("watch sender alive");
+        let _ = rx.borrow_and_update();
+
+        // The overlap's handshake reaches an exit that answers nothing.
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        hanging.on_next_dial(move || {
+            let _ = reached_tx.send(());
+            std::thread::sleep(Duration::from_secs(8));
+        });
+        handle.migrate_to(circuit_to(
+            &hanging,
+            hanging.relay.relay_id,
+            &operational_key,
+        ));
+        tokio::task::spawn_blocking(move || reached_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("joined")
+            .expect("the overlap dials the hanging exit");
+        let _ = serving.downlink.send((
+            WarrenControlMessage::RouteAnchorAck {
+                status: 0,
+                max_routes: 0,
+            },
+            Some(0),
+        ));
+
+        let given_up = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if rx.borrow_and_update().is_none() {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(
+            given_up.is_ok(),
+            "the dead session is unpublished while the overlap still dials"
+        );
+
+        task.abort();
+        drop(handle);
     }
 
     /// A deployer tells which circuit carries traffic from the published
