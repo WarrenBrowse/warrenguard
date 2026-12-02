@@ -885,8 +885,9 @@ impl FlowShared {
     }
 }
 
-/// Ends every flow of the tunnel address `prefixes`, both directions, as
-/// this process, and returns whether every deletion ran. A deployer calls it
+/// Ends every flow of the tunnel address `prefixes`, both directions (what
+/// they originated, and every flow a forward delivered to them), as this
+/// process, and returns whether every deletion ran. A deployer calls it
 /// once at start, before its address pool hands out a first address, beside
 /// the backend's own deletion of the marked flows: the previous process's
 /// flows follow the addresses, and only then is an address never held by
@@ -898,8 +899,11 @@ pub async fn end_pool_flows<E: NftExecutor>(
 ) -> bool {
     let mut all = true;
     for &(addr, len) in prefixes {
-        for reply in [false, true] {
-            let filter = FlowFilter::Prefix { addr, len, reply };
+        // The same two commands the image's launcher runs as root.
+        for filter in [
+            FlowFilter::Prefix { addr, len },
+            FlowFilter::DnatIn { v6: addr.is_ipv6() },
+        ] {
             if let Err(reason) = runner.end_flows(&filter).await {
                 tracing::warn!(error = %reason, "deleting the tunnel pool's flows at start failed");
                 all = false;
