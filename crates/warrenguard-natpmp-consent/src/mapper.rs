@@ -669,6 +669,9 @@ pub struct ConsentMapper<A: Authorizer, S: SlotProvider> {
     lease_rx: mpsc::Receiver<LeaseEvent>,
     released_tx: mpsc::Sender<LocalPort>,
     released_rx: mpsc::Receiver<LocalPort>,
+    /// Set once the mapper stops: a delete is no longer sent again, the
+    /// teardown keeping a single attempt within its own bound.
+    stopping: watch::Sender<bool>,
     leases: HashMap<LocalPort, Lease<A::Owner, S::Slot>>,
     /// Ports whose delete is on its way; no new lease until it has gone.
     releasing: HashSet<LocalPort>,
@@ -729,6 +732,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             lease_rx,
             released_tx,
             released_rx,
+            stopping: watch::Sender::new(false),
             leases: HashMap::new(),
             releasing: HashSet::new(),
             requested_after_release: HashSet::new(),
@@ -796,6 +800,7 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
                 }
             }
         }
+        self.stopping.send_replace(true);
         let mut ports: Vec<(u64, LocalPort)> =
             self.leases.iter().map(|(p, l)| (l.started, *p)).collect();
         ports.sort_unstable_by(|a, b| b.cmp(a));
@@ -1161,12 +1166,25 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
         let slot = Arc::clone(&lease.slot);
         drop(lease);
         let released_tx = self.released_tx.clone();
+        let mut stopping = self.stopping.subscribe();
         tokio::spawn(async move {
             if let Some(mut handle) = handle {
                 stop_loop(&mut handle).await;
-                handle.release().await;
+                let answered = handle.release().await;
+                // The slot comes back with the first delete; a delete lost on
+                // the way is sent again without holding it, the port staying
+                // listed as releasing until the retries are through. A
+                // teardown cuts them: it keeps its single attempt.
+                drop(slot);
+                if !answered && !*stopping.borrow_and_update() {
+                    tokio::select! {
+                        _ = handle.confirm_release() => {}
+                        _ = stopping.wait_for(|stopping| *stopping) => {}
+                    }
+                }
+            } else {
+                drop(slot);
             }
-            drop(slot);
             let _ = released_tx.send(port).await;
         });
         self.publish_end(port, reason);

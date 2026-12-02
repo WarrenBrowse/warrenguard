@@ -105,6 +105,9 @@ pub(crate) struct ScriptedExit {
     pub(crate) host_uplink: Arc<Mutex<Vec<Vec<u8>>>>,
     pub(crate) policy: Arc<Mutex<ExitPolicy>>,
     grants: Arc<AtomicUsize>,
+    /// Deletes received and left unanswered before the policy answers
+    /// again, like deletes lost on the way back.
+    pub(crate) lose_deletes: Arc<AtomicUsize>,
 }
 
 impl ScriptedExit {
@@ -114,6 +117,7 @@ impl ScriptedExit {
             host_uplink: Arc::default(),
             policy: Arc::new(Mutex::new(policy)),
             grants: Arc::default(),
+            lose_deletes: Arc::default(),
         }
     }
 
@@ -150,6 +154,19 @@ impl ScriptedExit {
                     credential: credential_trailer(&payload).map(<[u8]>::to_vec),
                 });
                 if matches!(*exit.policy.lock(), ExitPolicy::Silent) {
+                    continue;
+                }
+                if matches!(
+                    request,
+                    Request::Map {
+                        lifetime_secs: 0,
+                        ..
+                    }
+                ) && exit
+                    .lose_deletes
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
                     continue;
                 }
                 let response = match request {

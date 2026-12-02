@@ -902,10 +902,11 @@ async fn the_mapper_returns_only_once_its_deletes_are_through() {
     assert_eq!(rig.budget.free(), 5, "the slot is back when it returns");
 }
 
-// A port being released is in the table until its delete is through and its
-// slot is back: whoever waits for the slot watches that.
+// A port being released is in the table until its deletes are through:
+// whoever waits for the port or a slot watches that. Its slot comes back once
+// the first delete is answered or out of time, while any later one is sent.
 #[tokio::test(start_paused = true)]
-async fn a_port_being_released_is_listed_until_its_slot_is_back() {
+async fn a_port_being_released_is_listed_until_its_deletes_are_through() {
     let mut rig = rig(
         config(),
         TableAuthorizer::allowing(&[47_001]),
@@ -931,8 +932,108 @@ async fn a_port_being_released_is_listed_until_its_slot_is_back() {
     assert_eq!(rig.budget.free(), 4, "and its slot is still held");
 
     tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.budget.free(), 5, "the first delete is out of time");
+    assert!(
+        table.borrow_and_update().releasing.contains(&port(47_001)),
+        "the delete is sent again"
+    );
+    tokio::time::sleep(warrenguard_natpmp_client::RELEASE_RETRY_BUDGET).await;
     assert!(table.borrow_and_update().releasing.is_empty());
-    assert_eq!(rig.budget.free(), 5);
+}
+
+// A lease released while the tunnel stays up whose first delete is lost: the
+// delete is sent again and answered, the mapping is gone within the
+// retries' first window, and the mapper serves another port meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_lost_delete_is_sent_again_while_the_mapper_goes_on() {
+    let mut rig = rig(
+        config(),
+        TableAuthorizer::allowing(&[47_001, 47_002]),
+        Budget::new(5),
+        grant(),
+        true,
+    );
+    let mut table = rig.events.leases();
+    rig.app_sends_from(47_001);
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Mapped { .. })
+    ));
+    rig.exit
+        .lose_deletes
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    let started = tokio::time::Instant::now();
+    rig.handle().release(port(47_001)).expect("queued");
+    rig.handle().request(port(47_002)).expect("queued");
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Unmapped {
+            reason: UnmapReason::Released,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Mapped { .. })
+    ));
+    assert!(
+        table.borrow_and_update().releasing.contains(&port(47_001)),
+        "the other port was served while the first delete waited"
+    );
+
+    assert!(
+        eventually(Duration::from_secs(1), || table
+            .borrow_and_update()
+            .releasing
+            .is_empty())
+        .await
+    );
+    assert_eq!(
+        rig.lifetimes_for(47_001),
+        vec![600, 0, 0],
+        "sent again once"
+    );
+    assert!(
+        started.elapsed() <= Duration::from_millis(600),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(rig.budget.free(), 4, "only the other port holds a slot");
+}
+
+// A teardown while a delete is being sent again: the retries stop and the
+// mapper returns within the time a single release takes.
+#[tokio::test(start_paused = true)]
+async fn a_teardown_cuts_the_retries_of_a_delete() {
+    let mut rig = rig(
+        config(),
+        TableAuthorizer::allowing(&[47_001]),
+        Budget::new(5),
+        grant(),
+        true,
+    );
+    rig.app_sends_from(47_001);
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Mapped { .. })
+    ));
+    *rig.exit.policy.lock() = ExitPolicy::Silent;
+    rig.handle().release(port(47_001)).expect("queued");
+    // Past the first attempt's window: the delete is being sent again.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    rig.handle = None;
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(LIMIT, &mut rig.mapper)
+        .await
+        .expect("the mapper ends")
+        .expect("no panic");
+    assert!(
+        started.elapsed() <= warrenguard_natpmp_client::RELEASE_BUDGET,
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 // A release task that dies never says it is done: the mapper still returns,
