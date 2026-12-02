@@ -319,6 +319,8 @@ pub struct RefreshLoopHandle {
     transport: Arc<dyn GatewayTransport>,
     protos: ForwardProtos,
     internal_port: u16,
+    /// The legs whose delete [`Self::release`] sent unanswered.
+    unanswered: Vec<MapProto>,
 }
 
 impl RefreshLoopHandle {
@@ -355,7 +357,7 @@ impl RefreshLoopHandle {
     /// before allocating a new one - without this, the exit's
     /// per-client quota (default 1) refuses the new allocation until
     /// the old lease expires (~1 h).
-    pub async fn release(&mut self) {
+    pub async fn release(&mut self) -> bool {
         // Step 1: stop the loop and wait for it to end. Any in-flight
         // `request_map` aborts because the cancel channel races against the
         // request future inside the loop (see `tokio::select! { biased; ...
@@ -365,9 +367,46 @@ impl RefreshLoopHandle {
         self.stop().await;
         // Step 2: issue the lifetime=0 Map, once per leg (a dual-proto
         // pair frees both its slots).
+        self.unanswered.clear();
         for &proto in self.protos.legs() {
-            send_release(self.transport.as_ref(), proto, self.internal_port).await;
+            if !send_release(self.transport.as_ref(), proto, self.internal_port).await {
+                self.unanswered.push(proto);
+            }
         }
+        self.unanswered.is_empty()
+    }
+
+    /// For a release made while the tunnel stays up: sends the delete again
+    /// on every leg [`Self::release`] left unanswered, up to
+    /// [`crate::RELEASE_RETRY_ATTEMPTS`] more times within
+    /// [`crate::RELEASE_RETRY_BUDGET`], the legs at once. A lost delete
+    /// would otherwise leave the mapping on the exit until its life ends.
+    /// Returns whether every leg is answered.
+    ///
+    /// A teardown keeps [`Self::release`]'s single attempt: it has a bound of
+    /// its own, and the session that carries the deletes ends with it.
+    pub async fn confirm_release(&mut self) -> bool {
+        let legs = std::mem::take(&mut self.unanswered);
+        let transport = self.transport.as_ref();
+        let port = self.internal_port;
+        match legs.as_slice() {
+            [] => true,
+            [only] => resend_release(transport, *only, port).await,
+            [first, second, ..] => {
+                let (first, second) = tokio::join!(
+                    resend_release(transport, *first, port),
+                    resend_release(transport, *second, port)
+                );
+                first && second
+            }
+        }
+    }
+
+    /// [`Self::release`], then [`Self::confirm_release`]: the release of a
+    /// mapping while the tunnel stays up.
+    pub async fn release_confirmed(&mut self) -> bool {
+        self.release().await;
+        self.confirm_release().await
     }
 
     /// Waits for the loop task to exit. Useful for tests; in production
@@ -411,7 +450,11 @@ impl RefreshLoopHandle {
 /// exit GCs the mapping at its lease expiry anyway if the packet is
 /// lost. Shared by [`RefreshLoopHandle::release`] and the dual-pair
 /// atomic-abort path inside the refresh loop.
-async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, internal_port: u16) {
+async fn send_release(
+    transport: &dyn GatewayTransport,
+    proto: MapProto,
+    internal_port: u16,
+) -> bool {
     let outcome = tokio::time::timeout(
         crate::RELEASE_BUDGET,
         crate::request_map_via(
@@ -425,6 +468,7 @@ async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, interna
         ),
     )
     .await;
+    let answered = outcome.as_ref().is_ok_and(answered_release);
     match outcome {
         Ok(Ok(_)) => {
             // Server confirmed the release.
@@ -450,6 +494,45 @@ async fn send_release(transport: &dyn GatewayTransport, proto: MapProto, interna
             );
         }
     }
+    answered
+}
+
+/// Whether the exit answered a delete: any answer counts, a refusal of a
+/// mapping it no longer holds included. A timeout or a transport error is
+/// no answer.
+fn answered_release(result: &Result<crate::NatPmpMapping, crate::NatPmpClientError>) -> bool {
+    !matches!(
+        result,
+        Err(crate::NatPmpClientError::Timeout | crate::NatPmpClientError::Io(_))
+    )
+}
+
+/// The retries of one leg's delete ([`RefreshLoopHandle::confirm_release`]).
+async fn resend_release(
+    transport: &dyn GatewayTransport,
+    proto: MapProto,
+    internal_port: u16,
+) -> bool {
+    let outcome = tokio::time::timeout(
+        crate::RELEASE_RETRY_BUDGET,
+        crate::request_map_via(
+            transport,
+            proto,
+            internal_port,
+            0,
+            0,
+            crate::RELEASE_RETRY_ATTEMPTS,
+            None,
+        ),
+    )
+    .await;
+    let answered = outcome.as_ref().is_ok_and(answered_release);
+    if !answered {
+        tracing::debug!(
+            "NAT-PMP release: no answer after the retries; the mapping ends with its lifetime"
+        );
+    }
+    answered
 }
 
 /// Spawns the auto-renewing NAT-PMP loop. Returns a handle the caller
@@ -989,6 +1072,7 @@ pub fn spawn_refresh_loop_via(
         transport,
         protos,
         internal_port,
+        unanswered: Vec::new(),
     }
 }
 

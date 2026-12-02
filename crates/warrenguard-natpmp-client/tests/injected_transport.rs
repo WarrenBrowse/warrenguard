@@ -10,7 +10,8 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use warrenguard_natpmp_client::{
     BoxFuture, ForwardProtos, GatewayFlow, GatewayTransport, MappingSpec, NatPmpEvent,
-    request_map_via, spawn_refresh_loop_via,
+    RELEASE_RETRY_ATTEMPTS, RELEASE_RETRY_BUDGET, RefreshLoopHandle, request_map_via,
+    spawn_refresh_loop_via,
 };
 use warrenguard_natpmp_protocol::{
     MapProto, Request, Response, ResultCode, credential_trailer, parse_request, serialize_response,
@@ -142,6 +143,91 @@ impl GatewayFlow for ScriptedFlow {
 
 fn map_of(datagram: &[u8]) -> Request {
     parse_request(datagram).expect("the flow carried a well-formed NAT-PMP request")
+}
+
+/// The deletes (lifetime 0) the gateway was sent.
+fn deletes(gateway: &ScriptedGateway) -> usize {
+    gateway
+        .sent()
+        .iter()
+        .filter(|s| {
+            matches!(
+                map_of(&s.datagram),
+                Request::Map {
+                    lifetime_secs: 0,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// A UDP mapping of `port` on `gateway`, once it is granted; the gateway
+/// then loses the next `lose` datagrams.
+async fn mapped(gateway: &ScriptedGateway, port: u16, lose: u32) -> RefreshLoopHandle {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = spawn_refresh_loop_via(
+        MappingSpec::new(ForwardProtos::Udp, port, 300),
+        Arc::new(gateway.clone()),
+        tx,
+    );
+    assert!(matches!(rx.recv().await, Some(NatPmpEvent::Mapped { .. })));
+    *gateway.drop_first.lock() = lose;
+    handle
+}
+
+// A mapping released while the tunnel stays up: the first delete is lost,
+// the next is answered, and the mapping is gone a quarter of a second
+// later instead of at the end of its life.
+#[tokio::test(start_paused = true)]
+async fn a_lost_delete_made_while_the_tunnel_stays_up_is_sent_again() {
+    let gateway = ScriptedGateway::new(50_011, 300);
+    let mut handle = mapped(&gateway, 47_011, 1).await;
+    let started = tokio::time::Instant::now();
+
+    assert!(
+        handle.release_confirmed().await,
+        "the second delete is answered"
+    );
+
+    assert_eq!(deletes(&gateway), 2);
+    assert!(
+        started.elapsed() <= Duration::from_millis(260),
+        "sent again once the first attempt's 250 ms window closed: {:?}",
+        started.elapsed()
+    );
+}
+
+// Every delete lost: the attempts stop at their bound, about 2 s in, and the
+// mapping's own short life ends it.
+#[tokio::test(start_paused = true)]
+async fn deletes_made_while_the_tunnel_stays_up_stop_at_their_bound() {
+    let gateway = ScriptedGateway::new(50_012, 300);
+    let mut handle = mapped(&gateway, 47_012, u32::MAX).await;
+    let started = tokio::time::Instant::now();
+
+    assert!(!handle.release_confirmed().await, "nothing answered");
+
+    assert_eq!(deletes(&gateway), 1 + RELEASE_RETRY_ATTEMPTS as usize);
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(1750)
+            && took <= Duration::from_millis(250) + RELEASE_RETRY_BUDGET,
+        "{took:?}"
+    );
+}
+
+// A teardown's release keeps its single attempt.
+#[tokio::test(start_paused = true)]
+async fn a_teardown_release_sends_one_delete() {
+    let gateway = ScriptedGateway::new(50_013, 300);
+    let mut handle = mapped(&gateway, 47_013, u32::MAX).await;
+    let started = tokio::time::Instant::now();
+
+    assert!(!handle.release().await, "unanswered");
+
+    assert_eq!(deletes(&gateway), 1);
+    assert!(started.elapsed() <= Duration::from_millis(260));
 }
 
 #[tokio::test]

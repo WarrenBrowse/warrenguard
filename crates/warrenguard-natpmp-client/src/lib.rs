@@ -140,6 +140,25 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 /// expiry.
 pub const RELEASE_BUDGET: Duration = Duration::from_millis(750);
 
+/// More deletes a release made while the tunnel stays up sends on a leg its
+/// first delete left unanswered, with the RFC 6886 §3.1 doubling: answer
+/// windows of 250, 500 and 1000 ms after the first attempt's 250 ms, so
+/// deletes leave at 0, 0.25, 0.5 and 1 s and the last window closes at 2 s.
+/// A delete lost in the tunnel is resent within a quarter of a second; past
+/// 2 s with no answer from an exit a few hundred milliseconds away, the
+/// tunnel itself is failing, and the mapping's short life ends it.
+pub const RELEASE_RETRY_ATTEMPTS: u32 = 3;
+
+/// The bound on those retries, opening their exchange included: their
+/// windows (1.75 s) and a quarter of a second to open.
+pub const RELEASE_RETRY_BUDGET: Duration = Duration::from_secs(2);
+
+// The retries' windows fit their budget.
+const _: () = assert!(
+    INITIAL_TIMEOUT_MS * ((1 << RELEASE_RETRY_ATTEMPTS) - 1)
+        < RELEASE_RETRY_BUDGET.as_millis() as u64
+);
+
 /// Initial timeout before retry, RFC §3.1 ("client should give up
 /// receiving the response after 250ms"). Doubled on each retry.
 pub const INITIAL_TIMEOUT_MS: u64 = 250;
