@@ -382,8 +382,16 @@ pub struct IpAllocator {
     reclaim: Option<RestartReclaim>,
     /// `None` until the deployer wires [`Self::set_address_claims`].
     claims: Option<Claims>,
-    /// `None` until the deployer sets [`Self::set_release_quarantine`].
-    quarantine: Option<Quarantine>,
+    /// When each free address was last released; an address never held
+    /// since the pool was built has no entry and counts as released at
+    /// `built`. Bounded by the subnet.
+    released_at: HashMap<Ipv4Addr, Instant>,
+    /// When the pool was built.
+    built: Instant,
+    /// See [`Self::set_reuse_age`]; zero draws among every free address.
+    reuse_age: Duration,
+    /// How long the address last drawn for a new session had been free.
+    last_draw_age: Option<Duration>,
     /// The key of the last connection that held each address, `None` for a
     /// keyless one, recorded once claims are wired. A claimed address goes
     /// back to that key only: whatever still routes to it was left by that
@@ -394,15 +402,6 @@ pub struct IpAllocator {
     /// deployer declares one. The destination gate admits them, and the
     /// hosts of one that lies inside the pool are never handed out.
     service_prefixes: Vec<(Ipv4Addr, u8)>,
-}
-
-/// Addresses kept from every other key for a while after their last holder
-/// released them (see [`IpAllocator::set_release_quarantine`]).
-#[derive(Debug)]
-struct Quarantine {
-    period: Duration,
-    /// When each address went back to the free set. Bounded by the subnet.
-    released: HashMap<Ipv4Addr, Instant>,
 }
 
 /// Whether `addr` lies inside `network / prefix_len`.
@@ -517,7 +516,10 @@ impl IpAllocator {
             sticky: HashMap::new(),
             reclaim: None,
             claims: None,
-            quarantine: None,
+            released_at: HashMap::new(),
+            built: Instant::now(),
+            reuse_age: Duration::ZERO,
+            last_draw_age: None,
             last_holder: HashMap::new(),
             service_prefixes: Vec::new(),
         })
@@ -530,27 +532,32 @@ impl IpAllocator {
         self.claims = Some(Claims(claims));
     }
 
-    /// Keep a released address from every key but its last holder's for
-    /// `period`. The kernel may still hold flows of the departed session (a
-    /// remote that keeps sending to it, a translation whose deletion failed),
-    /// and their packets follow the address, not the session: the next
-    /// holder of the address would receive them. The last holder, a client
-    /// reconnecting with its key, still gets its address back. Call it once,
-    /// on a freshly built pool, before serving.
-    pub fn set_release_quarantine(&mut self, period: Duration) {
-        self.quarantine = Some(Quarantine {
-            period,
-            released: HashMap::new(),
-        });
+    /// Draw a new session's address among those free for at least `age`,
+    /// at random, and when none is, take the one released longest ago. The
+    /// kernel may still hold flows of a departed session (a remote that keeps
+    /// sending to it, a translation nobody deleted), and their packets follow
+    /// the address, not the session: the longer an address rests before it
+    /// serves another key, the less of them is left. A session is never
+    /// refused while an address is free, and a key reconnecting still gets
+    /// its sticky address back. Call it once, on a freshly built pool,
+    /// before serving.
+    pub fn set_reuse_age(&mut self, age: Duration) {
+        self.reuse_age = age;
     }
 
-    /// Whether `addr` was released less than the quarantine period ago.
-    fn quarantined(&self, addr: Ipv4Addr) -> bool {
-        self.quarantine.as_ref().is_some_and(|q| {
-            q.released
-                .get(&addr)
-                .is_some_and(|at| at.elapsed() < q.period)
-        })
+    /// How long the address last drawn for a new session (not a key taking
+    /// its own address back) had been free, or since the pool was built for
+    /// one never held. The protection against a departed session's flows is
+    /// this age: a deployer exports it, and alerts when it falls under the
+    /// longest a kernel flow can outlive its session.
+    #[must_use]
+    pub fn last_draw_age(&self) -> Option<Duration> {
+        self.last_draw_age
+    }
+
+    /// How long `addr` has been free at `now`.
+    fn free_for(&self, addr: Ipv4Addr, now: Instant) -> Duration {
+        now.saturating_duration_since(*self.released_at.get(&addr).unwrap_or(&self.built))
     }
 
     /// Let clients take back, by naming them, the `eligible` addresses for
@@ -583,12 +590,10 @@ impl IpAllocator {
         if let Some(reclaim) = self.reclaim.as_mut() {
             reclaim.eligible.remove(&addr);
         }
-        if self.claims.is_some() || self.quarantine.is_some() {
+        if self.claims.is_some() {
             self.last_holder.insert(addr, owner);
         }
-        if let Some(q) = self.quarantine.as_mut() {
-            q.released.remove(&addr);
-        }
+        self.released_at.remove(&addr);
         self.used.hold(conn, addr, owner);
     }
 
@@ -630,29 +635,56 @@ impl IpAllocator {
     /// Whether something outside the pool still routes traffic to `addr`
     /// (see [`AddressClaims`]).
     fn claimed(&self, addr: Ipv4Addr) -> bool {
-        self.quarantined(addr)
-            || self
-                .claims
-                .as_ref()
-                .is_some_and(|claims| claims.0.is_claimed(addr))
+        self.claims
+            .as_ref()
+            .is_some_and(|claims| claims.0.is_claimed(addr))
     }
 
-    /// Remove and return a uniformly random unclaimed free host, or `None`
-    /// when there is none. A claimed host drawn is swapped past the part of
-    /// `free` still to draw from, so each is asked about once and the first
-    /// unclaimed host drawn is uniform among the unclaimed ones. O(1) when
-    /// nothing is claimed.
+    /// Remove and return a free unclaimed host for a new session, or `None`
+    /// when there is none: drawn uniformly among those free for at least the
+    /// reuse age, else the one free longest. The draw is random so that the
+    /// address a session gets says nothing about the order of arrivals nor
+    /// lets a client aim at the address another just left; the fallback is
+    /// ordered, the price of never refusing a session while a host is free.
+    ///
+    /// The age is read before the claim, so the claim (which scans the
+    /// NAT-PMP table) is asked only of the hosts that qualify: O(1) claim
+    /// questions when nothing is claimed. With no aged host left (churn
+    /// above the free count over the reuse age), the fallback sorts the free
+    /// hosts by age, O(free log free), then asks the claim of each from the
+    /// oldest until one is unclaimed.
     fn pop_random(&mut self) -> Option<Ipv4Addr> {
+        let now = Instant::now();
         let mut undrawn = self.free.len();
         while undrawn > 0 {
             let idx = self.rng.bounded(undrawn);
-            if !self.claimed(self.free[idx]) {
-                return Some(self.free.swap_remove(idx));
+            let addr = self.free[idx];
+            if self.free_for(addr, now) >= self.reuse_age && !self.claimed(addr) {
+                return Some(self.take_drawn(idx, now));
             }
             undrawn -= 1;
             self.free.swap(idx, undrawn);
         }
-        None
+        let mut by_age: Vec<(Duration, usize)> = self
+            .free
+            .iter()
+            .enumerate()
+            .map(|(idx, &addr)| (self.free_for(addr, now), idx))
+            .collect();
+        by_age.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let idx = by_age
+            .into_iter()
+            .map(|(_, idx)| idx)
+            .find(|&idx| !self.claimed(self.free[idx]))?;
+        Some(self.take_drawn(idx, now))
+    }
+
+    /// Takes `free[idx]` out for a new session, recording how long it was
+    /// free.
+    fn take_drawn(&mut self, idx: usize, now: Instant) -> Ipv4Addr {
+        let addr = self.free.swap_remove(idx);
+        self.last_draw_age = Some(self.free_for(addr, now));
+        addr
     }
 
     /// Allocate an IPv4 for `conn`. Idempotent : if `conn` is already
@@ -895,9 +927,7 @@ impl IpAllocator {
         if let Some((addr, true)) = self.used.release(conn)
             && !self.serves(addr)
         {
-            if let Some(q) = self.quarantine.as_mut() {
-                q.released.insert(addr, Instant::now());
-            }
+            self.released_at.insert(addr, Instant::now());
             self.free.push(addr);
         }
     }
@@ -970,6 +1000,9 @@ impl IpAllocator {
     }
 }
 
+/// How many sticky bindings the v6 pool keeps; past it the resting ones go.
+pub const MAX_V6_BINDINGS: usize = 65_536;
+
 /// Multi-hop IPv6 pool allocator over a `/64` ULA prefix (default
 /// `fdcc:f:1::/64`, RFC 4193). Companion to [`IpAllocator`] for the
 /// dual-stack multi-hop control `/v2` (cf. `docs/31-MULTIHOP-IPV6-V2-DESIGN.md`).
@@ -979,9 +1012,12 @@ impl IpAllocator {
 /// RANDOM interface ID drawn from an OS-seeded PRNG (never a monotonic
 /// counter: arrival order must not be a positional signal, same
 /// anti-correlation rationale as the v4 allocator), avoiding the reserved
-/// offsets `0` (network) and `1` (gateway) and any live one. A `recycled`
-/// set reuses offsets returned by [`Self::release`] first to keep the
-/// address space from wandering unboundedly.
+/// offsets `0` (network) and `1` (gateway) and any live one. An offset is
+/// never handed to another key: a released one is kept only for the key
+/// whose sticky binding names it, so the kernel's flows of a departed
+/// session, which follow the address, reach nobody else. A /64 has room for
+/// fresh offsets for the life of any process: a fresh draw collides with
+/// one of `n` offsets ever used with probability `n / 2^64`.
 ///
 /// The sticky-by-pubkey semantics mirror [`IpAllocator::allocate_for_pubkey`]
 /// exactly: a reconnecting identity lands on its previous interface ID as
@@ -1000,12 +1036,16 @@ pub struct IpAllocatorV6 {
     /// Gateway address (network offset `1`), owned by the exit-side TUN.
     gateway: Ipv6Addr,
     rng: SplitMix64,
-    /// Offsets returned by `release`, reused before drawing a fresh one.
-    recycled: Vec<u64>,
+    /// Released offsets kept for the key whose sticky binding names them,
+    /// at most one per binding, so bounded by [`MAX_V6_BINDINGS`].
+    recycled: HashSet<u64>,
     /// Live allocations and the pubkey behind each, mirror of
     /// [`IpAllocator::used`].
     used: Holdings<u64>,
     sticky: HashMap<[u8; 32], u64>,
+    /// The keys in the order they were bound, oldest first, for
+    /// `trim_bindings`.
+    order: std::collections::VecDeque<[u8; 32]>,
 }
 
 impl IpAllocatorV6 {
@@ -1031,9 +1071,10 @@ impl IpAllocatorV6 {
             network,
             gateway,
             rng: SplitMix64::new(seed),
-            recycled: Vec::new(),
+            recycled: HashSet::new(),
             used: Holdings::new(),
             sticky: HashMap::new(),
+            order: std::collections::VecDeque::new(),
         }
     }
 
@@ -1049,16 +1090,9 @@ impl IpAllocatorV6 {
     /// Returns `None` only after an astronomically improbable run of
     /// collisions - a `/64` is never exhausted in any real deployment.
     fn pop_offset(&mut self) -> Option<u64> {
-        if !self.recycled.is_empty() {
-            let idx = self.rng.bounded(self.recycled.len());
-            return Some(self.recycled.swap_remove(idx));
-        }
         for _ in 0..64 {
             let offset = self.rng.next_u64();
-            if offset < 2 {
-                continue;
-            }
-            if self.used.is_held(offset) {
+            if offset < 2 || self.used.is_held(offset) || self.recycled.contains(&offset) {
                 continue;
             }
             return Some(offset);
@@ -1118,8 +1152,7 @@ impl IpAllocatorV6 {
             }
         }
         if let Some(&preferred) = self.sticky.get(&pubkey) {
-            if let Some(pos) = self.recycled.iter().position(|&o| o == preferred) {
-                self.recycled.swap_remove(pos);
+            if self.recycled.remove(&preferred) {
                 self.used.hold(conn, preferred, Some(pubkey));
                 return Some(self.addr_of(preferred));
             }
@@ -1140,20 +1173,9 @@ impl IpAllocatorV6 {
         }
         let offset = self.pop_offset()?;
         self.used.hold(conn, offset, Some(pubkey));
-        // Self-cleaning (mirror of the v4 allocator): if the minted
-        // offset was sticky-bound to a *different* pubkey, drop that
-        // stale binding so `sticky.len()` never exceeds the count of
-        // distinct in-use offsets. A client rotating its signing key on
-        // every reconnect therefore cannot inflate the exit's RSS.
-        let stale_owner = self
-            .sticky
-            .iter()
-            .find_map(|(k, &o)| if o == offset { Some(*k) } else { None });
-        if let Some(stale) = stale_owner
-            && stale != pubkey
-        {
-            self.sticky.remove(&stale);
-        }
+        // A fresh offset is never another key's (offsets are not reissued),
+        // so there is no stale binding to clean; a key rotating on every
+        // reconnect is bounded by `trim_bindings` instead.
         // Binding-move guard, mirror of the v4 allocator: never steal the
         // sticky binding from a live incumbent session.
         let incumbent_live = self
@@ -1161,7 +1183,12 @@ impl IpAllocatorV6 {
             .get(&pubkey)
             .is_some_and(|&o| self.held_by_pubkey(o, &pubkey));
         if !incumbent_live {
-            self.sticky.insert(pubkey, offset);
+            // The key's previous offset, if it rested, now serves nobody.
+            if let Some(old) = self.sticky.insert(pubkey, offset) {
+                self.recycled.remove(&old);
+            }
+            self.order.push_back(pubkey);
+            self.trim_bindings();
         }
         Some(self.addr_of(offset))
     }
@@ -1194,8 +1221,38 @@ impl IpAllocatorV6 {
         // interface ID once no other connection still holds it, so a
         // bonded sibling sharing the offset never has it recycled out
         // from under it.
-        if let Some((offset, true)) = self.used.release(conn) {
-            self.recycled.push(offset);
+        let owner = self.used.owner_of(conn).copied();
+        if let Some((offset, true)) = self.used.release(conn)
+            && owner.is_some_and(|key| self.sticky.get(&key) == Some(&offset))
+        {
+            self.recycled.insert(offset);
+        }
+    }
+
+    /// Drops resting bindings past [`MAX_V6_BINDINGS`], with their kept
+    /// offsets: a client rotating its key on every reconnect cannot grow the
+    /// exit's memory, and a dropped offset is never handed out again either.
+    fn trim_bindings(&mut self) {
+        // The order may name a key twice (it re-bound) or a key whose
+        // binding left: rebuilt when it doubles, so it stays O(bindings).
+        if self.order.len() > 2 * MAX_V6_BINDINGS {
+            self.order = self.sticky.keys().copied().collect();
+        }
+        let mut tries = self.order.len();
+        while self.sticky.len() > MAX_V6_BINDINGS && tries > 0 {
+            tries -= 1;
+            let Some(key) = self.order.pop_front() else {
+                return;
+            };
+            let Some(&offset) = self.sticky.get(&key) else {
+                continue;
+            };
+            if self.used.is_held(offset) {
+                self.order.push_back(key);
+                continue;
+            }
+            self.sticky.remove(&key);
+            self.recycled.remove(&offset);
         }
     }
 
@@ -1865,22 +1922,15 @@ mod tests {
     }
 
     #[test]
-    fn v6_release_recycles_offset_before_advancing_counter() {
+    fn v6_a_released_offset_never_serves_another_session() {
         let mut pool = IpAllocatorV6::new(NET6);
-        let a = pool.allocate(1).expect("allocate"); // offset 2
-        pool.allocate(2).expect("allocate"); // offset 3
-        assert_eq!(pool.recycled_count(), 0);
+        let a = pool.allocate(1).expect("allocate");
+        pool.allocate(2).expect("allocate");
         pool.release(1);
-        assert_eq!(pool.recycled_count(), 1, "freed offset queued for reuse");
-        assert_eq!(pool.used_count(), 1);
-        // A fresh conn must reuse the recycled offset (2), not mint a new
-        // one (4), keeping the address space dense.
-        let revived = pool.allocate(3).expect("reuse recycled");
-        assert_eq!(
-            revived, a,
-            "recycled offset reissued before counter advance"
-        );
-        assert_eq!(pool.recycled_count(), 0);
+        assert_eq!(pool.recycled_count(), 0, "a keyless offset is not kept");
+        for conn in 3..200 {
+            assert_ne!(pool.allocate(conn).expect("fresh"), a);
+        }
     }
 
     #[test]
@@ -1918,60 +1968,41 @@ mod tests {
     }
 
     #[test]
-    fn v6_sticky_falls_back_when_offset_is_held_by_another_conn() {
-        // pubkey A takes offset 2, releases it; pubkey B then grabs the
-        // recycled offset 2; pubkey A reconnects -> its sticky offset is
-        // live under B, so A must get a FRESH offset (no aliasing).
+    fn v6_another_key_never_gets_a_released_offset_its_owner_comes_back_to() {
         let mut pool = IpAllocatorV6::new(NET6);
         let pubkey_a = [0xAA; 32];
         let pubkey_b = [0xBB; 32];
         let a_first = pool.allocate_for_pubkey(1, pubkey_a).expect("A first");
         pool.release(1);
-        let b_first = pool.allocate_for_pubkey(2, pubkey_b).expect("B reuses");
+        assert_eq!(pool.recycled_count(), 1, "kept for A");
+        let b_first = pool.allocate_for_pubkey(2, pubkey_b).expect("B");
+        assert_ne!(a_first, b_first, "B never gets A's resting offset");
         assert_eq!(
-            a_first, b_first,
-            "B legitimately reuses the recycled offset"
-        );
-        let a_reconnect = pool
-            .allocate_for_pubkey(3, pubkey_a)
-            .expect("A gets a fresh offset, never None on a /64");
-        assert_ne!(
-            a_reconnect, a_first,
-            "A must NOT alias an interface ID currently held by B"
+            pool.allocate_for_pubkey(3, pubkey_a).expect("A back"),
+            a_first,
+            "A reconnecting gets its offset back"
         );
     }
 
     #[test]
-    fn v6_sticky_map_self_cleans_when_offsets_are_recycled_to_other_pubkeys() {
-        // Wave 1: 4 pubkeys take offsets 2..=5. Release all. Wave 2: 4
-        // DIFFERENT pubkeys reuse the same recycled offsets. The sticky
-        // map must evict the stale owners, staying bounded by the in-use
-        // offset count (4) instead of growing to 8.
-        let mut pool = IpAllocatorV6::new(NET6);
-        for i in 0u8..4 {
+    fn v6_bindings_are_bounded_and_a_dropped_offset_is_never_reissued() {
+        let mut pool = IpAllocatorV6::with_seed(NET6, 11);
+        let mut first = Vec::new();
+        for i in 0..(MAX_V6_BINDINGS as u64 + 100) {
             let mut pk = [0u8; 32];
-            pk[0] = i;
-            pool.allocate_for_pubkey(u64::from(i), pk)
-                .expect("wave-1 allocate");
+            pk[..8].copy_from_slice(&i.to_le_bytes());
+            let addr = pool.allocate_for_pubkey(i, pk).expect("allocate");
+            if i < 100 {
+                first.push(addr);
+            }
+            pool.release(i);
         }
-        assert_eq!(pool.sticky_count(), 4);
-        for i in 0u8..4 {
-            pool.release(u64::from(i));
+        assert!(pool.sticky_count() <= MAX_V6_BINDINGS);
+        assert!(pool.recycled_count() <= MAX_V6_BINDINGS);
+        for conn in 0..1_000 {
+            let got = pool.allocate(1_000_000 + conn).expect("fresh");
+            assert!(!first.contains(&got), "an old offset came back");
         }
-        assert_eq!(pool.recycled_count(), 4);
-        assert_eq!(pool.sticky_count(), 4, "release keeps sticky bindings");
-
-        for i in 0u8..4 {
-            let mut pk = [0u8; 32];
-            pk[0] = 100 + i;
-            pool.allocate_for_pubkey(100u64 + u64::from(i), pk)
-                .expect("wave-2 allocate");
-        }
-        assert_eq!(
-            pool.sticky_count(),
-            4,
-            "self-cleaning: sticky.len() bounded by in-use offsets (4), not grown to 8"
-        );
     }
 
     // ---- Per-session placement intents (two-live-sessions collision) ----
@@ -2781,45 +2812,81 @@ mod tests {
     }
 
     #[test]
-    fn a_released_address_goes_to_no_other_key_within_its_quarantine() {
-        // A /30 has one host: without the quarantine the next key would draw
-        // the departed session's address, and whatever the kernel still
-        // sends to it.
+    fn a_new_key_gets_the_address_released_longest_ago() {
+        // A /29 has five hosts. Hold them all, release three in turn: with no
+        // host free for the reuse age, the next key gets the oldest release.
+        let net = Ipv4Addr::new(10, 66, 0, 0);
+        let gw = Ipv4Addr::new(10, 66, 0, 1);
+        let mut pool = IpAllocator::with_seed(net, 29, gw, 7).expect("/29 pool");
+        pool.set_reuse_age(Duration::from_secs(3600));
+        let held: Vec<Ipv4Addr> = (1..=5)
+            .map(|c| pool.allocate_for_pubkey(c, [c as u8; 32]).expect("host"))
+            .collect();
+        for conn in [3, 1, 4] {
+            pool.release(conn);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let next = pool.allocate_for_pubkey(9, [9; 32]).expect("never refused");
+        assert_eq!(next, held[2], "the first released, conn 3's address");
+        assert!(pool.last_draw_age().expect("age") >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn a_session_is_never_refused_while_an_address_is_free() {
         let net = Ipv4Addr::new(10, 66, 0, 0);
         let gw = Ipv4Addr::new(10, 66, 0, 1);
         let mut pool = IpAllocator::with_seed(net, 30, gw, 7).expect("/30 pool");
-        pool.set_release_quarantine(Duration::from_millis(200));
-        let alice = [1u8; 32];
-        let bob = [2u8; 32];
-        let first = pool.allocate_for_pubkey(1, alice).expect("alice");
+        pool.set_reuse_age(Duration::from_secs(3600));
+        let first = pool.allocate_for_pubkey(1, [1; 32]).expect("first");
         pool.release(1);
         assert_eq!(
-            pool.allocate_for_pubkey(2, bob),
-            None,
-            "bob waits out the quarantine"
-        );
-        assert_eq!(
-            pool.allocate_for_pubkey(3, alice),
+            pool.allocate_for_pubkey(2, [2; 32]),
             Some(first),
-            "alice reconnecting gets her address back"
-        );
-        pool.release(3);
-        std::thread::sleep(Duration::from_millis(250));
-        assert_eq!(
-            pool.allocate_for_pubkey(4, bob),
-            Some(first),
-            "free once it ends"
+            "the only free host goes to the new key, however young"
         );
     }
 
     #[test]
-    fn a_keyless_session_never_draws_a_quarantined_address() {
+    fn a_key_cycling_fresh_sessions_cannot_make_another_key_fail() {
         let net = Ipv4Addr::new(10, 66, 0, 0);
         let gw = Ipv4Addr::new(10, 66, 0, 1);
-        let mut pool = IpAllocator::with_seed(net, 30, gw, 7).expect("/30 pool");
-        pool.set_release_quarantine(Duration::from_secs(60));
-        pool.allocate(1).expect("first");
-        pool.release(1);
-        assert_eq!(pool.allocate(2), None);
+        let mut pool = IpAllocator::with_seed(net, 28, gw, 7).expect("/28 pool");
+        pool.set_reuse_age(Duration::from_secs(3600));
+        let churner = [7u8; 32];
+        for conn in 0..1_000u64 {
+            pool.allocate_for_pubkey_with_intent(conn, churner, SessionIntent::Fresh)
+                .expect("the churner is served too");
+            pool.release(conn);
+        }
+        assert!(
+            pool.allocate_for_pubkey(5_000, [8; 32]).is_some(),
+            "another key is served"
+        );
+    }
+
+    #[test]
+    fn an_address_free_for_the_reuse_age_is_drawn_before_a_younger_one() {
+        let net = Ipv4Addr::new(10, 66, 0, 0);
+        let gw = Ipv4Addr::new(10, 66, 0, 1);
+        let mut pool = IpAllocator::with_seed(net, 29, gw, 3).expect("/29 pool");
+        pool.set_reuse_age(Duration::from_millis(50));
+        let held: Vec<Ipv4Addr> = (1..=5)
+            .map(|c| pool.allocate_for_pubkey(c, [c as u8; 32]).expect("host"))
+            .collect();
+        pool.release(2);
+        std::thread::sleep(Duration::from_millis(60));
+        pool.release(4);
+        for round in 0..20u64 {
+            let got = pool
+                .allocate_for_pubkey(100 + round, [100 + round as u8; 32])
+                .expect("host");
+            assert_eq!(got, held[1], "the aged host, never the fresh release");
+            pool.release(100 + round);
+            std::thread::sleep(Duration::from_millis(60));
+            // Keep conn 4's address the young one.
+            let back = pool.allocate_for_pubkey(4, [4; 32]).expect("own");
+            assert_eq!(back, held[3]);
+            pool.release(4);
+        }
     }
 }

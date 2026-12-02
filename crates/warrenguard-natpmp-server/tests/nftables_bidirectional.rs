@@ -2142,7 +2142,7 @@ fn changed_element(filter: &FlowFilter) -> Option<(String, String, bool)> {
             format!("{addr} . {port}"),
             via.is_none(),
         )),
-        FlowFilter::Marked(_) | FlowFilter::AllFrom(_) | FlowFilter::AllTo(_) => None,
+        FlowFilter::Marked(_) => None,
     }
 }
 
@@ -2543,34 +2543,4 @@ async fn a_request_never_waits_on_a_flow_deletion() {
         "the requests waited {:?} behind a deletion",
         started.elapsed()
     );
-}
-
-#[tokio::test]
-async fn a_departed_client_s_address_stays_held_when_its_flows_cannot_be_deleted() {
-    // The tool is missing: a departed client's flows end only by timing out,
-    // and their packets follow its address, so the address stays named.
-    let kernel = KernelModel::new();
-    *kernel.tool_missing.lock() = true;
-    let b = backend(&kernel).await;
-    b.client_departed(ALICE);
-    assert!(b.kernel_names_address(ALICE));
-    assert!(!b.kernel_names_address(BOB));
-}
-
-#[tokio::test]
-async fn a_departed_client_s_flows_are_deleted_by_address_both_ways() {
-    let kernel = KernelModel::new();
-    let b = backend(&kernel).await;
-    settled(&b, &kernel).await;
-    kernel.clear_ends();
-    b.client_departed(ALICE);
-    assert!(
-        b.kernel_names_address(ALICE),
-        "claimed until the deletion ran"
-    );
-    assert_eq!(
-        ends_after(&b, &kernel).await,
-        vec![FlowFilter::AllFrom(ALICE), FlowFilter::AllTo(ALICE)]
-    );
-    assert!(!b.kernel_names_address(ALICE));
 }

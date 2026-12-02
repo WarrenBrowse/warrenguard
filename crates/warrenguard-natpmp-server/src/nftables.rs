@@ -829,14 +829,6 @@ impl FlowShared {
         if !self.tool_available.load(Ordering::Relaxed) {
             self.skipped
                 .fetch_add(filters.len() as u64, Ordering::Relaxed);
-            // A departed client's flows cannot be deleted: its address stays
-            // named until they time out. A mapping change needs no such
-            // hold, the forward guard covers what it leaves.
-            let now = clock();
-            let mut queue = self.queue.lock();
-            for filter in &filters {
-                queue.hold_if_departure(filter, now);
-            }
             return;
         }
         let now = clock();
@@ -909,12 +901,24 @@ pub struct FlowEndStats {
 }
 
 /// Runs the backend's flow worker for as long as the backend lives, and
-/// starts a new one whenever it ends (a panic in the tool's handling, say):
-/// a stopped worker would leave every address that later gets a filter
-/// claimed for the life of the process. Before a restart the filter the
-/// dead worker was running goes back to waiting.
+/// starts a new one whenever it ends: a stopped worker would leave every
+/// address that later gets a filter claimed for the life of the process.
+/// Before a restart the filter the dead worker was running goes back to
+/// waiting.
+///
+/// The restart only happens in a build that unwinds. Both release profiles
+/// set `panic = "abort"` (warrenguard and warren-core `Cargo.toml`), so in
+/// production a panic in the worker ends the whole exit process, and s6
+/// restarts it; what this loop catches there is a worker that returned.
+/// Restarts back off, 0.1 s doubling to 30 s, reset once a worker has run a
+/// minute, so a worker that ends at once never spins.
 async fn supervise_flow_worker<E: NftExecutor + 'static>(runner: Arc<E>, shared: FlowQueue) {
+    const FIRST: Duration = Duration::from_millis(100);
+    const CAP: Duration = Duration::from_secs(30);
+    const STEADY: Duration = Duration::from_secs(60);
+    let mut pause = FIRST;
     loop {
+        let started = tokio::time::Instant::now();
         let task = tokio::spawn(run_flow_worker(Arc::clone(&runner), Arc::clone(&shared)));
         let ended = task.await;
         if shared.closed.load(Ordering::Relaxed) {
@@ -922,10 +926,16 @@ async fn supervise_flow_worker<E: NftExecutor + 'static>(runner: Arc<E>, shared:
         }
         shared.worker_restarts.fetch_add(1, Ordering::Relaxed);
         shared.queue.lock().requeue_in_flight(clock());
+        if started.elapsed() >= STEADY {
+            pause = FIRST;
+        }
         tracing::error!(
             panicked = ended.is_err(),
+            pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
             "the kernel-flow deletion worker ended; restarting it"
         );
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(CAP);
     }
 }
 
@@ -1403,7 +1413,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
     #[must_use]
     pub fn kernel_names_address(&self, addr: Ipv4Addr) -> bool {
         self.kernel.lock().iter().any(|m| m.internal_ip == addr)
-            || self.flows.queue.lock().names_address(addr, clock())
+            || self.flows.queue.lock().names_address(addr)
     }
 
     /// The state of the kernel-flow deletions, counts only.
@@ -1420,17 +1430,6 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             skipped_total: self.flows.skipped.load(Ordering::Relaxed),
             resync_failures_total: self.flows.resync_failures.load(Ordering::Relaxed),
         }
-    }
-
-    /// A client's tunnel session ended: queues the deletion of every flow of
-    /// its address, both directions, whatever its mappings. The address-wide
-    /// filter is the right width here, the client is gone; until it ran or
-    /// was abandoned the address stays named by
-    /// [`Self::kernel_names_address`]. A deployer calls it when it sees the
-    /// session gone.
-    pub fn client_departed(&self, addr: Ipv4Addr) {
-        self.flows
-            .enqueue(vec![FlowFilter::AllFrom(addr), FlowFilter::AllTo(addr)]);
     }
 
     /// Waits until no flow deletion waits nor runs, at most `within`.
@@ -1666,6 +1665,35 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
     }
 }
 
+impl<E: NftExecutor + 'static> NftablesBackend<E> {
+    /// The client's delete (`Map` with lifetime 0) at `now`, the clock its
+    /// requests read too: a re-created mapping is a change within the rate
+    /// window of this instant.
+    ///
+    /// # Errors
+    ///
+    /// The `nft` removal failed; the mapping stands.
+    pub fn release_by_client_at(
+        &self,
+        client_ip: Ipv4Addr,
+        internal_port: u16,
+        proto: Proto,
+        now: Instant,
+    ) -> impl Future<Output = Result<bool, NatPmpError>> + Send {
+        let operations = Arc::clone(&self.operations);
+        let ops = self.ops();
+        async move {
+            let _operation = operations.lock().await;
+            let Some(alloc) = ops.allocator.current_for(client_ip, internal_port, proto) else {
+                return Ok(false);
+            };
+            ops.release(&alloc).await?;
+            ops.note_deleted(client_ip, internal_port, proto, now);
+            Ok(true)
+        }
+    }
+}
+
 impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
     fn allocate(
         &self,
@@ -1719,17 +1747,7 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         internal_port: u16,
         proto: Proto,
     ) -> impl Future<Output = Result<bool, NatPmpError>> + Send {
-        let operations = Arc::clone(&self.operations);
-        let ops = self.ops();
-        async move {
-            let _operation = operations.lock().await;
-            let Some(alloc) = ops.allocator.current_for(client_ip, internal_port, proto) else {
-                return Ok(false);
-            };
-            ops.release(&alloc).await?;
-            ops.note_deleted(client_ip, internal_port, proto, Instant::now());
-            Ok(true)
-        }
+        self.release_by_client_at(client_ip, internal_port, proto, Instant::now())
     }
 
     fn rate_limit_status(&self, client_ip: Ipv4Addr) -> crate::protocol::RateLimitInfo {
