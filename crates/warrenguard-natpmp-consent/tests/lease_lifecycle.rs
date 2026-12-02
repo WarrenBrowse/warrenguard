@@ -902,9 +902,8 @@ async fn the_mapper_returns_only_once_its_deletes_are_through() {
     assert_eq!(rig.budget.free(), 5, "the slot is back when it returns");
 }
 
-// A port being released is in the table until its deletes are through:
-// whoever waits for the port or a slot watches that. Its slot comes back once
-// the first delete is answered or out of time, while any later one is sent.
+// A port being released is in the table until its deletes are through, and
+// so is its slot: whoever waits for the port or a slot watches that.
 #[tokio::test(start_paused = true)]
 async fn a_port_being_released_is_listed_until_its_deletes_are_through() {
     let mut rig = rig(
@@ -932,13 +931,57 @@ async fn a_port_being_released_is_listed_until_its_deletes_are_through() {
     assert_eq!(rig.budget.free(), 4, "and its slot is still held");
 
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(rig.budget.free(), 5, "the first delete is out of time");
     assert!(
         table.borrow_and_update().releasing.contains(&port(47_001)),
         "the delete is sent again"
     );
+    assert_eq!(rig.budget.free(), 4, "with its slot still held");
     tokio::time::sleep(warrenguard_natpmp_client::RELEASE_RETRY_BUDGET).await;
     assert!(table.borrow_and_update().releasing.is_empty());
+    assert_eq!(rig.budget.free(), 5);
+}
+
+// Every slot full and the deletes unanswered: the released lease's slot,
+// and the entitlement it presents, back no other mapping while the old one
+// may still stand at the exit, until the retries are over.
+#[tokio::test(start_paused = true)]
+async fn a_slot_whose_deletes_go_unanswered_backs_no_other_mapping_before_the_bound() {
+    let mut rig = rig(
+        config(),
+        TableAuthorizer::allowing(&[47_001, 47_002]),
+        Budget::new(1),
+        grant(),
+        true,
+    );
+    rig.app_sends_from(47_001);
+    assert!(matches!(
+        rig.next_event().await,
+        Some(ConsentEvent::Mapped { .. })
+    ));
+    rig.exit
+        .lose_deletes
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+
+    let released = tokio::time::Instant::now();
+    rig.handle().release(port(47_001)).expect("queued");
+    // Past the first delete's window, while it is sent again.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    rig.handle().request(port(47_002)).expect("queued");
+    rig.settle().await;
+    assert!(
+        rig.exit.maps_for(47_002).is_empty(),
+        "no mapping on the slot before the bound"
+    );
+    assert_eq!(rig.budget.free(), 0, "the slot is still the old lease's");
+
+    tokio::time::sleep_until(
+        released
+            + Duration::from_millis(warrenguard_natpmp_client::INITIAL_TIMEOUT_MS)
+            + warrenguard_natpmp_client::RELEASE_RETRY_BUDGET
+            + Duration::from_millis(100),
+    )
+    .await;
+    assert_eq!(rig.budget.free(), 1, "back once the retries are over");
 }
 
 // A lease released while the tunnel stays up whose first delete is lost: the

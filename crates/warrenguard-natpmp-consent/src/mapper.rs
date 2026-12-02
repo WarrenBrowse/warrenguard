@@ -1171,17 +1171,18 @@ impl<A: Authorizer, S: SlotProvider> ConsentMapper<A, S> {
             if let Some(mut handle) = handle {
                 stop_loop(&mut handle).await;
                 let answered = handle.release().await;
-                // The slot comes back with the first delete; a delete lost on
-                // the way is sent again without holding it, the port staying
-                // listed as releasing until the retries are through. A
-                // teardown cuts them: it keeps its single attempt.
-                drop(slot);
+                // A delete lost on the way is sent again, the port listed as
+                // releasing and its slot held until the retries are through:
+                // the slot's entitlement backs no other mapping while this one
+                // may still stand at the exit. A teardown cuts the retries: it
+                // keeps its single attempt.
                 if !answered && !*stopping.borrow_and_update() {
                     tokio::select! {
                         _ = handle.confirm_release() => {}
                         _ = stopping.wait_for(|stopping| *stopping) => {}
                     }
                 }
+                drop(slot);
             } else {
                 drop(slot);
             }
