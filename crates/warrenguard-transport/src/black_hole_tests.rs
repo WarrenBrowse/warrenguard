@@ -427,16 +427,29 @@ async fn recovery_after_squeeze(secs: f64, limit: Duration) -> (Option<Duration>
 
 /// The squeeze lengths the bench measured (0.5, 5 and 30 s). Ignored by
 /// default: real time, and the 5 s and 30 s cases depend on the quinn fork's
-/// MTU search after a verdict.
+/// MTU search after a verdict (`black_hole_recovery`).
+///
+/// The bound is per case. While the squeeze lasts, the searches after the
+/// verdict back off by doubling from the cooldown, so the wait in force when
+/// the squeeze ends is at most the squeeze's length (and at most the search
+/// interval); the budget is back one search after that wait, plus the cooldown
+/// a verdict near the end may add. One second of slack covers the search
+/// itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real-time squeeze measurement, see the doc"]
 async fn the_budget_comes_back_within_seconds_of_the_end_of_a_long_squeeze() {
+    use warrenguard_transport_core::transport_config::{BLACK_HOLE_COOLDOWN, MTU_SEARCH_INTERVAL};
     let mut slow = Vec::new();
     for secs in [0.5, 5.0, 30.0] {
+        let bound = Duration::from_secs_f64(secs).min(MTU_SEARCH_INTERVAL)
+            + BLACK_HOLE_COOLDOWN
+            + Duration::from_secs(1);
         let (back, verdicts) = recovery_after_squeeze(secs, Duration::from_secs(75)).await;
-        println!("squeeze {secs} s: verdicts {verdicts}, budget back {back:?} after its end");
-        if verdicts > 0 && back.is_none_or(|d| d >= Duration::from_secs(5)) {
-            slow.push((secs, back));
+        println!(
+            "squeeze {secs} s: verdicts {verdicts}, budget back {back:?} after its end, bound {bound:?}"
+        );
+        if verdicts > 0 && back.is_none_or(|d| d > bound) {
+            slow.push((secs, back, bound));
         }
     }
     assert!(slow.is_empty(), "the budget stayed low: {slow:?}");
