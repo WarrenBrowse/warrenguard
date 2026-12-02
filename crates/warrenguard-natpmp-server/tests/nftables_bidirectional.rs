@@ -2544,3 +2544,28 @@ async fn a_request_never_waits_on_a_flow_deletion() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn a_mapping_granted_again_before_its_deletion_ran_keeps_its_flows() {
+    // The reaper released the forward; its deletion failed once and waits
+    // to retry. The client comes back and gets the identical forward: the
+    // waiting deletion would now end the new forward's flows, so it goes.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("forward");
+    settled(&b, &kernel).await;
+    kernel.clear_ends();
+    *kernel.end_failures_left.lock() = 1;
+    let alloc = b.allocator().snapshot_active()[0].clone();
+    b.release(&alloc).await.expect("reaped");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("the identical forward again");
+    assert!(
+        ends_after(&b, &kernel).await.is_empty(),
+        "the retry would have ended the new forward's flows"
+    );
+}

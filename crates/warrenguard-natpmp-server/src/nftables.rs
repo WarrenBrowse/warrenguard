@@ -819,6 +819,29 @@ impl FlowShared {
         }
     }
 
+    /// Drops the waiting deletions of the flows `mapping` translates: it is
+    /// in the kernel again, identical, so its flows are valid again.
+    fn revive(&self, mapping: &KernelMapping, public: Option<Ipv4Addr>) {
+        let mut queue = self.queue.lock();
+        queue.cancel(&FlowFilter::To {
+            proto: mapping.proto,
+            addr: mapping.internal_ip,
+            port: mapping.dnat_port,
+            public,
+            ext: mapping.external_port,
+        });
+        if mapping.rewrite
+            && let Some(public) = public
+        {
+            queue.cancel(&FlowFilter::From {
+                proto: mapping.proto,
+                addr: mapping.internal_ip,
+                port: mapping.dnat_port,
+                via: Some(SocketAddrV4::new(public, mapping.external_port)),
+            });
+        }
+    }
+
     /// Queues `filters` and wakes the worker. Called only once the `nft`
     /// change they come from has applied. Without the tool nothing is queued,
     /// so nothing claims an address for a deletion that cannot run.
@@ -935,6 +958,9 @@ async fn supervise_flow_worker<E: NftExecutor + 'static>(runner: Arc<E>, shared:
             "the kernel-flow deletion worker ended; restarting it"
         );
         tokio::time::sleep(pause).await;
+        if shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
         pause = (pause * 2).min(CAP);
     }
 }
@@ -1864,6 +1890,9 @@ impl<E: NftExecutor> Ops<E> {
     /// Queues the deletions of the flows a committed change removed or
     /// rewrote: `removed` left the kernel, `added` entered it.
     fn end(&self, removed: &[KernelMapping], added: &[KernelMapping]) {
+        for mapping in added {
+            self.flows.revive(mapping, self.public_ip);
+        }
         self.flows
             .enqueue(transition_ends(removed, added, self.public_ip));
     }

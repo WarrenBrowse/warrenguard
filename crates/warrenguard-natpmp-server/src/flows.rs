@@ -365,6 +365,14 @@ impl FlowEndQueue {
         gone.len()
     }
 
+    /// Drops the waiting filters equal to `filter`: the change they follow
+    /// was undone (the identical mapping granted again) before they ran, and
+    /// running them now would end the new mapping's flows. One in flight
+    /// cannot be stopped.
+    pub fn cancel(&mut self, filter: &FlowFilter) {
+        self.entries.retain(|e| e.in_flight || e.filter != *filter);
+    }
+
     /// Puts the filters marked in flight back to waiting, each counted as
     /// one failed attempt: their worker ended before it reported.
     pub fn requeue_in_flight(&mut self, now: Instant) {
