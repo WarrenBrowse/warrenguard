@@ -2142,7 +2142,7 @@ fn changed_element(filter: &FlowFilter) -> Option<(String, String, bool)> {
             format!("{addr} . {port}"),
             via.is_none(),
         )),
-        FlowFilter::Marked(_) => None,
+        FlowFilter::Marked(_) | FlowFilter::Prefix { .. } => None,
     }
 }
 

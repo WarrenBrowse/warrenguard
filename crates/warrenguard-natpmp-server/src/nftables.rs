@@ -823,6 +823,9 @@ impl FlowShared {
     /// in the kernel again, identical, so its flows are valid again.
     fn revive(&self, mapping: &KernelMapping, public: Option<Ipv4Addr>) {
         let mut queue = self.queue.lock();
+        if queue.is_empty() {
+            return;
+        }
         queue.cancel(&FlowFilter::To {
             proto: mapping.proto,
             addr: mapping.internal_ip,
@@ -880,6 +883,30 @@ impl FlowShared {
             }
         }
     }
+}
+
+/// Ends every flow of the tunnel address `prefixes`, both directions, as
+/// this process, and returns whether every deletion ran. A deployer calls it
+/// once at start, before its address pool hands out a first address, beside
+/// the backend's own deletion of the marked flows: the previous process's
+/// flows follow the addresses, and only then is an address never held by
+/// this process clean for any session. Awaited, not queued: the pool must
+/// not serve before it ran.
+pub async fn end_pool_flows<E: NftExecutor>(
+    runner: &E,
+    prefixes: &[(std::net::IpAddr, u8)],
+) -> bool {
+    let mut all = true;
+    for &(addr, len) in prefixes {
+        for reply in [false, true] {
+            let filter = FlowFilter::Prefix { addr, len, reply };
+            if let Err(reason) = runner.end_flows(&filter).await {
+                tracing::warn!(error = %reason, "deleting the tunnel pool's flows at start failed");
+                all = false;
+            }
+        }
+    }
+    all
 }
 
 /// Stops the backend's flow worker when the backend goes.

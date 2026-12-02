@@ -67,6 +67,17 @@ pub enum FlowFilter {
     },
     /// Every flow carrying the conntrack mark bit `mark`.
     Marked(u32),
+    /// Every flow of the tunnel addresses in `addr / len`, in one direction:
+    /// originated there, or (`reply`) answering there. Run once at start,
+    /// before the pool hands out its first address.
+    Prefix {
+        /// The prefix's network address, IPv4 or IPv6.
+        addr: std::net::IpAddr,
+        /// Its length.
+        len: u8,
+        /// `--reply-src` rather than `--orig-src`.
+        reply: bool,
+    },
 }
 
 impl FlowFilter {
@@ -76,7 +87,7 @@ impl FlowFilter {
     pub fn addr(&self) -> Option<Ipv4Addr> {
         match self {
             Self::From { addr, .. } | Self::To { addr, .. } => Some(*addr),
-            Self::Marked(_) => None,
+            Self::Marked(_) | Self::Prefix { .. } => None,
         }
     }
 
@@ -147,6 +158,13 @@ pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
                 args.extend(["--orig-dst".into(), public.to_string()]);
             }
             args.extend(["--orig-port-dst".into(), ext.to_string()]);
+        }
+        FlowFilter::Prefix { addr, len, reply } => {
+            if addr.is_ipv6() {
+                args.extend(["-f".into(), "ipv6".into()]);
+            }
+            let side = if reply { "--reply-src" } else { "--orig-src" };
+            args.extend([side.into(), format!("{addr}/{len}")]);
         }
         FlowFilter::Marked(mark) => {
             args.extend(["--mark".into(), format!("{mark:#010x}/{mark:#010x}")]);
@@ -716,5 +734,25 @@ mod tests {
         assert!(q.names_address(A));
         let ready = q.next_ready_at().expect("waits again");
         assert!(q.take(ready).is_some(), "and runs at its next turn");
+    }
+
+    #[test]
+    fn a_pool_prefix_is_deleted_both_ways_in_its_family() {
+        let v4 = FlowFilter::Prefix {
+            addr: std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)),
+            len: 16,
+            reply: false,
+        };
+        assert_eq!(conntrack_args(&v4), ["-D", "--orig-src", "10.66.0.0/16"]);
+        let v6 = FlowFilter::Prefix {
+            addr: "fdcc:f:1::".parse().expect("v6"),
+            len: 64,
+            reply: true,
+        };
+        assert_eq!(
+            conntrack_args(&v6),
+            ["-D", "-f", "ipv6", "--reply-src", "fdcc:f:1::/64"]
+        );
+        assert_eq!(v4.addr(), None, "it claims no address");
     }
 }
