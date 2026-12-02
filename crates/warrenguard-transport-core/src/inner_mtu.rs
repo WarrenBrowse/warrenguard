@@ -464,8 +464,117 @@ pub(crate) fn l4_pseudo_sum(
     words(src) + words(dst) + u32::from(proto) + len
 }
 
+/// What this pump told the local stack about the path MTU, so it can take it
+/// back once the tunnel carries more again.
+///
+/// A fragmentation-needed reflected into the TUN is cached by the inner
+/// kernel for its own lifetime (Linux: ten minutes, `ip_rt_mtu_expires`), and
+/// an ICMP can only lower a cached path MTU, never raise it. After a transient
+/// black-hole verdict the tunnel recovers within seconds, but a socket that
+/// keeps the don't-fragment flag on (`IP_PMTUDISC_DO`) then fails a send above
+/// the reflected value with `EMSGSIZE` for the rest of those ten minutes. The
+/// pump records the smallest value it reflected, and once the live budget is
+/// back above it, [`Self::due`] says the cached exceptions should be dropped.
+#[derive(Debug, Default, Clone)]
+pub struct ReflectedPmtu {
+    reflected: Option<usize>,
+    last_flush: Option<std::time::Instant>,
+}
+
+impl ReflectedPmtu {
+    /// Shortest spacing between two flushes: a flush drops every learned path
+    /// MTU of the host, so a budget that flaps around the reflected value
+    /// must not turn into a flush per packet.
+    pub const MIN_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Records that a fragmentation-needed naming `budget` was written into
+    /// the TUN.
+    pub fn note_reflected(&mut self, budget: usize) {
+        self.reflected = Some(self.reflected.map_or(budget, |r| r.min(budget)));
+    }
+
+    /// Whether anything reflected still waits to be taken back. Cheap: the
+    /// pump checks it on every packet before reading the live budget.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.reflected.is_some()
+    }
+
+    /// Whether the kernel's cached path MTUs should be flushed now, given the
+    /// tunnel's live `budget`. Returns true once per recovery, and clears the
+    /// record when it does.
+    pub fn due(&mut self, budget: usize, now: std::time::Instant) -> bool {
+        let Some(reflected) = self.reflected else {
+            return false;
+        };
+        if budget <= reflected {
+            return false;
+        }
+        if self
+            .last_flush
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::MIN_FLUSH_INTERVAL)
+        {
+            return false;
+        }
+        self.reflected = None;
+        self.last_flush = Some(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod reflected_pmtu {
+        use super::super::ReflectedPmtu;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn nothing_reflected_means_nothing_to_take_back() {
+            let mut r = ReflectedPmtu::default();
+            assert!(!r.pending());
+            assert!(!r.due(1_400, Instant::now()));
+        }
+
+        #[test]
+        fn a_budget_back_above_the_reflected_value_asks_for_one_flush() {
+            let mut r = ReflectedPmtu::default();
+            let now = Instant::now();
+            r.note_reflected(1_076);
+            assert!(r.pending());
+            assert!(!r.due(1_076, now), "still at the reflected value");
+            assert!(r.due(1_366, now), "the tunnel carries more again");
+            assert!(!r.pending(), "taken back once");
+            assert!(!r.due(1_366, now));
+        }
+
+        #[test]
+        fn the_smallest_reflected_value_is_the_one_to_beat() {
+            let mut r = ReflectedPmtu::default();
+            let now = Instant::now();
+            r.note_reflected(1_200);
+            r.note_reflected(1_076);
+            r.note_reflected(1_150);
+            assert!(
+                r.due(1_100, now),
+                "above 1076, the smallest the kernel was told"
+            );
+        }
+
+        #[test]
+        fn flushes_are_spaced_by_the_minimum_interval() {
+            let mut r = ReflectedPmtu::default();
+            let now = Instant::now();
+            r.note_reflected(1_076);
+            assert!(r.due(1_366, now));
+            r.note_reflected(1_076);
+            assert!(
+                !r.due(1_366, now + Duration::from_secs(1)),
+                "a flap right after"
+            );
+            assert!(r.pending(), "kept for later");
+            assert!(r.due(1_366, now + ReflectedPmtu::MIN_FLUSH_INTERVAL));
+        }
+    }
 
     /// A truncated IPv4 buffer whose header length field is too small to
     /// reach the protocol byte is not an ICMP error, and never panics.

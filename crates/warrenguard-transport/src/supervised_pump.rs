@@ -33,7 +33,8 @@ use warrenguard_daita::DaitaState;
 use warrenguard_multihop::WarrenControlMessage;
 use warrenguard_pump::{TunIoTolerance, is_daita_dummy, record_uplink_too_large_drop};
 use warrenguard_transport_core::{
-    PacketDevice, clamp_downlink_syn, clamp_uplink_syn, is_tcp_syn, uplink_frag_needed,
+    PacketDevice, ReflectedPmtu, clamp_downlink_syn, clamp_uplink_syn, is_tcp_syn,
+    uplink_frag_needed,
 };
 
 use crate::bundle::MultiHopBundle;
@@ -431,13 +432,61 @@ fn clamp_downlink_to_budget(client: &MultiHopBundle, pkt: &mut [u8]) {
 /// Fragmentation-Needed / Packet-Too-Big from the tunnel gateway, so the
 /// local stack's PMTUD converges per-destination instead of black-holing
 /// non-TCP flows (inner QUIC, UDP) that the MSS clamp cannot cover.
-async fn reflect_frag_needed<T: PacketDevice>(tun: &T, client: &MultiHopBundle, dropped: &[u8]) {
-    if let Some(ptb) = frag_needed_reduction(dropped, client.max_inner_payload())
-        && let Err(e) = tun.send(&ptb).await
-    {
+async fn reflect_frag_needed<T: PacketDevice>(
+    tun: &T,
+    client: &MultiHopBundle,
+    dropped: &[u8],
+) -> Option<usize> {
+    let budget = client.max_inner_payload();
+    let ptb = frag_needed_reduction(dropped, budget)?;
+    if let Err(e) = tun.send(&ptb).await {
         tracing::trace!(error = %e, "frag-needed reflection tun write failed");
+        return None;
+    }
+    Some(budget)
+}
+
+/// Where Linux takes a request to drop its cached route state: what
+/// `ip route flush cache` writes. A write bumps the namespace's exception
+/// generation (`net/ipv4/route.c`, `ipv4_sysctl_rtcache_flush`), and every
+/// cached path MTU learned from an ICMP is reset on its next use.
+#[cfg(target_os = "linux")]
+const KERNEL_PMTU_FLUSH: &str = "/proc/sys/net/ipv4/route/flush";
+
+/// Asks the kernel behind `path` to drop its cached path MTUs.
+#[cfg(any(target_os = "linux", test))]
+fn flush_kernel_pmtu_cache_at(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(path, b"1")
+}
+
+/// Once the tunnel's live budget is back above what this pump reflected into
+/// the TUN, takes the reflection back: the inner kernel would otherwise keep
+/// the reduced path MTU for ten minutes, and a don't-fragment sender above it
+/// fails with `EMSGSIZE` that long. Linux only; elsewhere a no-op, see
+/// [`ReflectedPmtu`].
+fn take_back_reflected_pmtu(reflected: &mut ReflectedPmtu, client: &MultiHopBundle) {
+    if reflected.pending() && reflected.due(client.max_inner_payload(), Instant::now()) {
+        flush_kernel_pmtu_cache();
     }
 }
+
+#[cfg(target_os = "linux")]
+fn flush_kernel_pmtu_cache() {
+    tokio::task::spawn_blocking(|| {
+        match flush_kernel_pmtu_cache_at(std::path::Path::new(KERNEL_PMTU_FLUSH)) {
+            Ok(()) => tracing::info!(
+                "tunnel budget back above the reflected path MTU, kernel path-MTU cache flushed"
+            ),
+            Err(e) => tracing::debug!(error = %e, "kernel path-MTU cache flush failed"),
+        }
+    });
+}
+
+/// macOS sends a don't-fragment IPv4 datagram against the interface MTU, not
+/// the route's learned one (XNU `bsd/netinet/ip_output.c`), and the Windows
+/// path cache is not established from code: nothing to take back there yet.
+#[cfg(not(target_os = "linux"))]
+fn flush_kernel_pmtu_cache() {}
 
 /// The fragmentation-needed answer to `dropped` when `budget` is a reduction
 /// below its length, else nothing. A message naming an MTU at or above the
@@ -481,6 +530,7 @@ async fn answer_stale_source<T: PacketDevice>(
 /// are logged at trace/debug level and tolerated.
 pub async fn run_uplink<T: PacketDevice>(rx: ClientWatch, tun: T) -> Result<()> {
     let mut tun_io = TunIoTolerance::new("uplink tun recv");
+    let mut reflected = ReflectedPmtu::default();
     loop {
         let mut packet = match tun.recv().await {
             Ok(p) => {
@@ -505,12 +555,15 @@ pub async fn run_uplink<T: PacketDevice>(rx: ClientWatch, tun: T) -> Result<()> 
         if answer_stale_source(&tun, &client, &packet).await {
             continue;
         }
+        take_back_reflected_pmtu(&mut reflected, &client);
         clamp_uplink_to_budget(&client, &mut packet);
         match client.send(&packet).await {
             Ok(()) => {}
             Err(MultiHopError::Send(quinn::SendDatagramError::TooLarge)) => {
                 record_uplink_too_large_drop(packet.len(), client.max_datagram_size());
-                reflect_frag_needed(&tun, &client, &packet).await;
+                if let Some(budget) = reflect_frag_needed(&tun, &client, &packet).await {
+                    reflected.note_reflected(budget);
+                }
             }
             Err(MultiHopError::Send(_)) | Err(MultiHopError::Recv(_)) => {
                 tracing::debug!("uplink send on dying connection, supervisor will reconnect");
@@ -555,6 +608,7 @@ pub async fn run_uplink_with_daita<T: PacketDevice>(
     // the silent drop paths (mid-reconnect / TooLarge / dying-conn)
     // against the wire trace. Resets after each 5 s report.
     let mut from_tun = 0u64;
+    let mut reflected = ReflectedPmtu::default();
     let mut no_session = 0u64;
     let mut sent_real = 0u64;
     let mut sent_padding = 0u64;
@@ -604,6 +658,7 @@ pub async fn run_uplink_with_daita<T: PacketDevice>(
                     continue;
                 }
                 let mut packet = packet;
+                take_back_reflected_pmtu(&mut reflected, &client);
                 clamp_uplink_to_budget(&client, &mut packet);
                 match client.send(&packet).await {
                     Ok(()) => {
@@ -614,7 +669,9 @@ pub async fn run_uplink_with_daita<T: PacketDevice>(
                     Err(MultiHopError::Send(quinn::SendDatagramError::TooLarge)) => {
                         too_large += 1;
                         record_uplink_too_large_drop(packet.len(), client.max_datagram_size());
-                        reflect_frag_needed(&tun, &client, &packet).await;
+                        if let Some(budget) = reflect_frag_needed(&tun, &client, &packet).await {
+                            reflected.note_reflected(budget);
+                        }
                     }
                     Err(MultiHopError::Send(_)) | Err(MultiHopError::Recv(_)) => {
                         dying += 1;
@@ -1076,6 +1133,18 @@ mod tests {
         let ptb = frag_needed_reduction(&pkt, 1076).expect("a reduction is reflected");
         assert_eq!((ptb[20], ptb[21]), (3, 4), "ICMP fragmentation needed");
         assert_eq!(u16::from_be_bytes([ptb[26], ptb[27]]), 1076);
+    }
+
+    #[test]
+    fn the_flush_writes_what_ip_route_flush_cache_writes() {
+        let dir = std::env::temp_dir().join(format!("pmtu-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("flush");
+        std::fs::write(&path, b"").expect("seed");
+        flush_kernel_pmtu_cache_at(&path).expect("write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"1");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::remove_dir(&dir).expect("rmdir");
     }
 
     #[test]
