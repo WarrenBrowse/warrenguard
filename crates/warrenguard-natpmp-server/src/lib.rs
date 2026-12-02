@@ -18,6 +18,7 @@
 //!   cross-platform.
 
 pub mod allocator;
+pub mod flows;
 pub mod nftables;
 pub mod protocol;
 pub mod server;

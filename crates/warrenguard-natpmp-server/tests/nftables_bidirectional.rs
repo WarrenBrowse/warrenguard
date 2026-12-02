@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use warrenguard_natpmp_server::flows::{FLOW_END_BURST, FlowFilter};
 use warrenguard_natpmp_server::nftables::{
     BidirectionalMapping, CT_MARK_HAIRPIN, CT_MARK_MAPPED_DNAT, CT_MARK_MAPPED_SNAT,
     HAIRPIN_SOURCE_PORT_MAX, HAIRPIN_SOURCE_PORT_MIN, NftExecutor, NftablesBackend,
@@ -193,14 +194,14 @@ fn a_flow_outliving_its_mapping_is_dropped() {
         .into_iter()
         .filter(|l| l.ends_with(" drop"))
         .collect();
-    assert_eq!(drops.len(), 4, "{drops:?}");
+    assert_eq!(drops.len(), 5, "{drops:?}");
     for proto in ["tcp", "udp"] {
         assert!(drops.contains(&format!(
             "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto {proto} ct reply ip saddr . ct reply proto-src . ct original ip daddr . ct original proto-dst != @natpmp_{proto}_live drop",
             m = CT_MARK_MAPPED_DNAT
         ).as_str()));
         assert!(drops.contains(&format!(
-            "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto {proto} ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst != @natpmp_{proto}_live drop",
+            "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto {proto} ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst != @natpmp_{proto}_rewrite drop",
             m = CT_MARK_MAPPED_SNAT
         ).as_str()));
     }
@@ -219,7 +220,7 @@ fn a_flow_the_mapping_snat_translated_is_marked_after_the_nat_chains() {
         "add chain inet warren natpmp_mark_snat { type filter hook postrouting priority srcnat + 10 ; policy accept ; }"
     ));
     assert!(rule_lines(&s).contains(&format!(
-        "add rule inet warren natpmp_mark_snat ct state new ct status snat meta l4proto udp ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst @natpmp_udp_live ct mark set ct mark or {CT_MARK_MAPPED_SNAT:#010x}"
+        "add rule inet warren natpmp_mark_snat ct state new ct status snat meta l4proto udp ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst @natpmp_udp_rewrite ct mark set ct mark or {CT_MARK_MAPPED_SNAT:#010x}"
     ).as_str()));
 }
 
@@ -237,12 +238,13 @@ fn the_mark_bits_are_distinct_single_bits() {
 }
 
 #[test]
-fn add_mapping_installs_the_three_elements_together() {
+fn add_mapping_installs_its_four_elements_together() {
     assert_eq!(
         render_add_mapping("warren", Proto::Udp, 60_001, ALICE, 40_001, PUBLIC),
         "add element inet warren natpmp_udp_dnat { 60001 : 10.66.0.42 . 40001 }\n\
          add element inet warren natpmp_udp_snat { 10.66.0.42 . 40001 : 203.0.113.1 . 60001 }\n\
-         add element inet warren natpmp_udp_live { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n"
+         add element inet warren natpmp_udp_live { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n\
+         add element inet warren natpmp_udp_rewrite { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n"
     );
 }
 
@@ -256,12 +258,13 @@ fn an_inbound_mapping_installs_no_rewrite() {
 }
 
 #[test]
-fn delete_mapping_removes_the_three_elements_together() {
+fn delete_mapping_removes_its_four_elements_together() {
     assert_eq!(
         render_delete_mapping("warren", Proto::Tcp, 60_001, ALICE, 40_001, PUBLIC),
         "delete element inet warren natpmp_tcp_dnat { 60001 }\n\
          delete element inet warren natpmp_tcp_snat { 10.66.0.42 . 40001 }\n\
-         delete element inet warren natpmp_tcp_live { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n"
+         delete element inet warren natpmp_tcp_live { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n\
+         delete element inet warren natpmp_tcp_rewrite { 10.66.0.42 . 40001 . 203.0.113.1 . 60001 }\n"
     );
 }
 
@@ -272,7 +275,7 @@ fn absent_mapping_removes_what_exists_and_tolerates_what_does_not() {
 
     let mut present = Elements::new();
     KernelModel::apply(&mut present, &add).expect("install");
-    assert_eq!(present.len(), 3);
+    assert_eq!(present.len(), 4);
     KernelModel::apply(&mut present, &absent).expect("removing a present mapping applies");
     assert!(present.is_empty(), "{present:?}");
 
@@ -327,6 +330,10 @@ struct KernelModel {
     fail_containing: Mutex<Vec<String>>,
     /// Each element script takes this long.
     delay: Mutex<Duration>,
+    /// Every flow deletion the backend asked for, in order.
+    ends: Mutex<Vec<FlowFilter>>,
+    /// The next flow deletions fail, as a missing `conntrack` would.
+    end_failures_left: Mutex<usize>,
 }
 
 impl KernelModel {
@@ -383,7 +390,11 @@ impl KernelModel {
                 continue;
             }
             let set = toks[4];
-            if !set.ends_with("_dnat") && !set.ends_with("_snat") && !set.ends_with("_live") {
+            if !set.ends_with("_dnat")
+                && !set.ends_with("_snat")
+                && !set.ends_with("_live")
+                && !set.ends_with("_rewrite")
+            {
                 continue;
             }
             let body = toks[5].trim_start_matches('{').trim_end_matches('}').trim();
@@ -458,8 +469,33 @@ impl KernelModel {
                     "rewrite {key} : {value} has no DNAT element forwarding {ext} to it"
                 ));
             }
+            let twin = (format!("{proto}_rewrite"), format!("{key} . {value}"));
+            if !state.contains_key(&twin) {
+                out.push(format!("rewrite {key} : {value} has no rewrite-set twin"));
+            }
+        }
+        for (set, key) in state.keys() {
+            let Some(proto) = set.strip_suffix("_rewrite") else {
+                continue;
+            };
+            let parts: Vec<&str> = key.split(" . ").collect();
+            let snat = (
+                format!("{proto}_snat"),
+                format!("{} . {}", parts[0], parts[1]),
+            );
+            if state.get(&snat) != Some(&Some(format!("{} . {}", parts[2], parts[3]))) {
+                out.push(format!("rewrite-set element {key} has no rewrite"));
+            }
         }
         out
+    }
+
+    fn ends(&self) -> Vec<FlowFilter> {
+        self.ends.lock().clone()
+    }
+
+    fn clear_ends(&self) {
+        self.ends.lock().clear();
     }
 }
 
@@ -521,6 +557,28 @@ impl NftExecutor for KernelModel {
                 tokio::time::sleep(delay).await;
             }
             result
+        }
+    }
+
+    fn end_flows(
+        &self,
+        filter: &FlowFilter,
+    ) -> impl std::future::Future<Output = Result<usize, String>> + Send {
+        let fail = {
+            let mut left = self.end_failures_left.lock();
+            let fail = *left > 0;
+            *left = left.saturating_sub(1);
+            fail
+        };
+        if !fail {
+            self.ends.lock().push(*filter);
+        }
+        async move {
+            if fail {
+                Err("conntrack: Operation failed: simulated".to_string())
+            } else {
+                Ok(1)
+            }
         }
     }
 }
@@ -1014,7 +1072,7 @@ async fn a_revoked_mapping_still_in_the_kernel_never_blocks_its_socket_from_mapp
         kernel.rewrites("udp", ALICE, 40_001),
         "the new mapping is intact"
     );
-    assert_eq!(kernel.elements().len(), 3);
+    assert_eq!(kernel.elements().len(), 4);
     assert_coherent(&kernel);
 }
 
@@ -1034,7 +1092,7 @@ async fn a_late_release_of_a_revoked_mapping_spares_the_same_port_reclaimed() {
         .expect("the owner reclaims its pinned port");
     b.release(&old).await.expect("release of the stale copy");
     assert_eq!(b.allocator().snapshot_active(), vec![reclaimed]);
-    assert_eq!(kernel.elements().len(), 3, "{:?}", kernel.elements());
+    assert_eq!(kernel.elements().len(), 4, "{:?}", kernel.elements());
     assert_coherent(&kernel);
 }
 
@@ -1059,7 +1117,7 @@ async fn the_sweep_removes_an_expired_mapping_without_waiting_for_a_request() {
     b.sweep_expired_at(t0 + Duration::from_secs(60))
         .await
         .expect("nothing expired yet");
-    assert_eq!(kernel.elements().len(), 6);
+    assert_eq!(kernel.elements().len(), 8);
 
     b.sweep_expired_at(t0 + LIFETIME + Duration::from_secs(1))
         .await
@@ -1108,7 +1166,7 @@ async fn a_failed_release_keeps_the_whole_mapping() {
     kernel.arm_failure();
     let err = b.release(&a).await.expect_err("the delete failed");
     assert_eq!(b.allocator().active_count(), 1);
-    assert_eq!(kernel.elements().len(), 3);
+    assert_eq!(kernel.elements().len(), 4);
     assert!(b.kernel_names_address(ALICE));
     assert_coherent(&kernel);
     let shown = err.to_string();
@@ -1202,7 +1260,7 @@ async fn a_table_flushed_under_the_daemon_is_rebuilt_from_its_recorded_state_on_
     );
     assert!(kernel.holds("natpmp_udp_dnat", "60002"));
     assert!(kernel.rewrites("udp", BOB, 40_003));
-    assert_eq!(kernel.elements().len(), 8);
+    assert_eq!(kernel.elements().len(), 10);
     assert_eq!(b.allocator().active_count(), 3);
     assert_coherent(&kernel);
 }
@@ -1237,7 +1295,7 @@ async fn the_sweep_rebuilds_a_flushed_table_and_forgets_what_the_flush_removed()
         !b.kernel_names_address(BOB),
         "the flush removed Bob's elements, so his address is free"
     );
-    assert_eq!(kernel.elements().len(), 3);
+    assert_eq!(kernel.elements().len(), 4);
 }
 
 #[tokio::test]
@@ -1449,5 +1507,338 @@ async fn a_rebuild_gives_the_rewrite_only_to_the_exact_grant_that_consented() {
     assert!(
         !kernel.rewrites("udp", ALICE, 40_001),
         "the rewrite belongs to the grant that consented, not to its slot"
+    );
+}
+
+// ---------------------------------------- the kernel's existing translations ---
+
+fn sock(ip: Ipv4Addr, port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(ip, port)
+}
+
+fn rewritten(ip: Ipv4Addr, port: u16, ext: u16) -> FlowFilter {
+    FlowFilter::From {
+        proto: Proto::Udp,
+        addr: ip,
+        port: Some(port),
+        via: Some(sock(PUBLIC, ext)),
+    }
+}
+
+fn socket_flows(ip: Ipv4Addr, port: u16) -> FlowFilter {
+    FlowFilter::From {
+        proto: Proto::Udp,
+        addr: ip,
+        port: Some(port),
+        via: None,
+    }
+}
+
+fn forwarded(ip: Ipv4Addr, port: u16, ext: u16) -> FlowFilter {
+    FlowFilter::To {
+        proto: Proto::Udp,
+        addr: ip,
+        port: Some(port),
+        public: Some(PUBLIC),
+        ext: Some(ext),
+    }
+}
+
+#[tokio::test]
+async fn a_restart_ends_every_flow_a_previous_daemon_marked() {
+    // Conntrack outlives the process: a flow the previous daemon rewrote or
+    // hairpinned keeps its translation into the next one, option on or off.
+    for bidirectional in [true, false] {
+        let kernel = KernelModel::new();
+        if bidirectional {
+            backend(&kernel).await;
+        } else {
+            NftablesBackend::new(Arc::clone(&kernel))
+                .await
+                .expect("setup");
+        }
+        let ends = kernel.ends();
+        for mark in [CT_MARK_MAPPED_SNAT, CT_MARK_MAPPED_DNAT, CT_MARK_HAIRPIN] {
+            assert!(
+                ends.contains(&FlowFilter::Marked(mark)),
+                "{mark:#x}: {ends:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn consent_withdrawn_ends_the_flows_its_rewrite_translated_and_nothing_else() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    kernel.clear_ends();
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("renewed without consent");
+    assert_eq!(
+        kernel.ends(),
+        vec![rewritten(ALICE, 40_001, 60_001)],
+        "the socket's flows still leaving from the public port end; its forwarded flows \
+         keep arriving, the forward did not change"
+    );
+}
+
+#[tokio::test]
+async fn consent_given_ends_the_socket_s_flows_so_they_take_the_mapping() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("plain");
+    kernel.clear_ends();
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("now consenting");
+    assert_eq!(kernel.ends(), vec![socket_flows(ALICE, 40_001)]);
+}
+
+#[tokio::test]
+async fn a_new_public_port_ends_the_old_port_s_flows_both_ways() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("first port");
+    kernel.clear_ends();
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_002, LIFETIME)
+        .await
+        .expect("moved");
+    let ends = kernel.ends();
+    assert!(ends.contains(&forwarded(ALICE, 40_001, 60_001)), "{ends:?}");
+    assert!(
+        ends.contains(&socket_flows(ALICE, 40_001)),
+        "the socket's outbound flows, those on the old port included, take the new one: {ends:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_renewal_that_changes_nothing_ends_nothing() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    for _ in 0..3 {
+        b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+            .await
+            .expect("renewal");
+    }
+    let after_first: Vec<FlowFilter> = kernel
+        .ends()
+        .into_iter()
+        .filter(|f| !matches!(f, FlowFilter::Marked(_)))
+        .collect();
+    assert_eq!(
+        after_first,
+        vec![socket_flows(ALICE, 40_001)],
+        "only the creation ends flows"
+    );
+}
+
+#[tokio::test]
+async fn a_release_ends_the_forward_and_the_rewrite() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    b.allocate_from(from(BOB, 5_351), Proto::Udp, 40_002, 60_002, LIFETIME)
+        .await
+        .expect("plain");
+    kernel.clear_ends();
+    assert!(
+        b.release_by_client(ALICE, 40_001, Proto::Udp)
+            .await
+            .expect("delete")
+    );
+    assert_eq!(
+        kernel.ends(),
+        vec![
+            forwarded(ALICE, 40_001, 60_001),
+            rewritten(ALICE, 40_001, 60_001)
+        ]
+    );
+    kernel.clear_ends();
+    assert!(
+        b.release_by_client(BOB, 40_002, Proto::Udp)
+            .await
+            .expect("delete")
+    );
+    assert_eq!(kernel.ends(), vec![forwarded(BOB, 40_002, 60_002)]);
+}
+
+#[tokio::test]
+async fn an_expired_or_reaped_mapping_ends_its_flows() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let t0 = Instant::now();
+    b.allocate_from_at(
+        from(ALICE, 40_001),
+        Proto::Udp,
+        40_001,
+        60_001,
+        LIFETIME,
+        t0,
+    )
+    .await
+    .expect("mapping");
+    let reaped = b
+        .allocate_from_at(from(BOB, 40_002), Proto::Udp, 40_002, 60_002, LONG, t0)
+        .await
+        .expect("mapping");
+    kernel.clear_ends();
+    b.sweep_expired_at(t0 + LIFETIME + Duration::from_secs(1))
+        .await
+        .expect("sweep");
+    assert!(kernel.ends().contains(&forwarded(ALICE, 40_001, 60_001)));
+    assert!(kernel.ends().contains(&rewritten(ALICE, 40_001, 60_001)));
+    kernel.clear_ends();
+    b.allocator().take_active_for_port(reaped.external_port);
+    b.release(&reaped)
+        .await
+        .expect("the cleanup worker's release");
+    assert!(kernel.ends().contains(&forwarded(BOB, 40_002, 60_002)));
+}
+
+#[tokio::test]
+async fn without_the_feature_a_released_forward_ends_its_flows() {
+    // An inbound flow opened through a forwarded port kept arriving after the
+    // port was deleted, and kept arriving at whoever held the address next.
+    let kernel = KernelModel::new();
+    let b = NftablesBackend::new(Arc::clone(&kernel))
+        .await
+        .expect("setup");
+    b.allocate(ALICE, Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("mapping");
+    kernel.clear_ends();
+    assert!(
+        b.release_by_client(ALICE, 40_001, Proto::Udp)
+            .await
+            .expect("delete")
+    );
+    assert_eq!(
+        kernel.ends(),
+        vec![FlowFilter::To {
+            proto: Proto::Udp,
+            addr: ALICE,
+            port: Some(40_001),
+            public: None,
+            ext: Some(60_001),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_end_waits_keeps_its_address_named_and_is_retried() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("consenting");
+    kernel.clear_ends();
+    *kernel.end_failures_left.lock() = 2;
+    assert!(
+        b.release_by_client(ALICE, 40_001, Proto::Udp)
+            .await
+            .expect("the delete stands")
+    );
+    assert!(kernel.ends().is_empty(), "both ends failed");
+    assert!(
+        b.kernel_names_address(ALICE),
+        "while its translations may live, the address is not handed to another session"
+    );
+    b.sweep_expired().await.expect("the sweep retries");
+    assert_eq!(
+        kernel.ends(),
+        vec![
+            forwarded(ALICE, 40_001, 60_001),
+            rewritten(ALICE, 40_001, 60_001)
+        ]
+    );
+    assert!(!b.kernel_names_address(ALICE));
+}
+
+#[tokio::test]
+async fn a_client_changing_its_mappings_in_a_loop_cannot_exceed_the_deletion_budget() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    for i in 0..60u16 {
+        let source = if i % 2 == 0 { 40_001 } else { 5_351 };
+        b.allocate_from(from(ALICE, source), Proto::Udp, 40_001, 60_001, LIFETIME)
+            .await
+            .expect("renewal flipping consent");
+    }
+    let ran = kernel.ends().len();
+    assert!(
+        ran <= FLOW_END_BURST as usize + 1,
+        "{ran} deletions ran in a loop of consent flips: the budget paces them"
+    );
+    assert!(
+        b.kernel_names_address(ALICE),
+        "what could not run yet waits, and keeps the address claimed"
+    );
+}
+
+#[test]
+fn the_rewrite_set_holds_consenting_mappings_and_the_guard_checks_it() {
+    let s = setup();
+    assert!(s.contains(
+        "add set inet warren natpmp_udp_rewrite { type ipv4_addr . inet_service . ipv4_addr . inet_service ; }"
+    ));
+    let rules = rule_lines(&s);
+    assert!(rules.contains(&format!(
+        "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} meta l4proto udp ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst != @natpmp_udp_rewrite drop",
+        m = CT_MARK_MAPPED_SNAT
+    ).as_str()), "a flow rewritten for a consent since withdrawn is dropped even when its forward stays");
+    assert!(rules.contains(&format!(
+        "add rule inet warren natpmp_mark_snat ct state new ct status snat meta l4proto udp ct original ip saddr . ct original proto-src . ct reply ip daddr . ct reply proto-dst @natpmp_udp_rewrite ct mark set ct mark or {CT_MARK_MAPPED_SNAT:#010x}"
+    ).as_str()), "only a flow the rewrite translated is marked as rewritten");
+}
+
+#[test]
+fn a_lapsed_gate_stops_the_flows_it_opened() {
+    let rules = setup();
+    let lapse = format!(
+        "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} != 0x00000000 meta l4proto != @natpmp_alive drop",
+        m = CT_MARK_MAPPED_SNAT | CT_MARK_HAIRPIN
+    );
+    assert!(
+        rule_lines(&rules).contains(&lapse.as_str()),
+        "a dead daemon cannot end flows, so the rewritten and hairpin ones stop at the guard: {rules}"
+    );
+}
+
+#[tokio::test]
+async fn without_the_feature_a_forward_moved_to_another_port_ends_the_old_port_s_flows() {
+    let kernel = KernelModel::new();
+    let b = NftablesBackend::new(Arc::clone(&kernel))
+        .await
+        .expect("setup");
+    b.allocate(ALICE, Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("first port");
+    b.allocate(ALICE, Proto::Udp, 40_001, 60_001, LIFETIME)
+        .await
+        .expect("renewal on the same port");
+    kernel.clear_ends();
+    b.allocate(ALICE, Proto::Udp, 40_001, 60_002, LIFETIME)
+        .await
+        .expect("moved");
+    assert_eq!(
+        kernel.ends(),
+        vec![FlowFilter::To {
+            proto: Proto::Udp,
+            addr: ALICE,
+            port: Some(40_001),
+            public: None,
+            ext: Some(60_001),
+        }],
+        "the old port stops delivering; the renewal before ended nothing"
     );
 }

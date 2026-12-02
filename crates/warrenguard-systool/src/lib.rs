@@ -51,6 +51,8 @@ pub enum SystemTool {
     Ip,
     /// `nft`, Linux nftables.
     Nft,
+    /// `conntrack`, Linux connection tracking (conntrack-tools).
+    Conntrack,
     /// `netstat`.
     Netstat,
     /// `route`, the BSD routing tool.
@@ -71,10 +73,11 @@ pub enum SystemTool {
 
 impl SystemTool {
     /// Every tool this crate knows.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Sh,
         Self::Ip,
         Self::Nft,
+        Self::Conntrack,
         Self::Netstat,
         Self::Route,
         Self::Ifconfig,
@@ -92,6 +95,7 @@ impl SystemTool {
             Self::Sh => "sh",
             Self::Ip => "ip",
             Self::Nft => "nft",
+            Self::Conntrack => "conntrack",
             Self::Netstat => "netstat",
             Self::Route => "route",
             Self::Ifconfig => "ifconfig",
