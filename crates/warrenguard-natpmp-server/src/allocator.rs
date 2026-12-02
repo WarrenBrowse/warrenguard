@@ -1615,6 +1615,25 @@ impl Allocator {
         self.inner.lock().rate_limit_log.len()
     }
 
+    /// The live mapping of `(client_ip, internal_port, proto)`, if any, read
+    /// under the lock without copying the table.
+    #[must_use]
+    pub fn current_for(
+        &self,
+        client_ip: Ipv4Addr,
+        internal_port: u16,
+        proto: Proto,
+    ) -> Option<Allocation> {
+        self.inner
+            .lock()
+            .active
+            .values()
+            .find(|a| {
+                (a.internal_ip, a.internal_port, a.proto) == (client_ip, internal_port, proto)
+            })
+            .cloned()
+    }
+
     /// Whether `client_ip` may make one more change at `now`: a renewal that
     /// moves its mapping to another public port, or that gives or withdraws
     /// the source-rewrite consent. A change costs the backend a transaction

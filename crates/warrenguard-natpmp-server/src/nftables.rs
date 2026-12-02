@@ -1515,9 +1515,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             // consent given or withdrawn) spends the request budget like a
             // new port: each change costs a transaction and kernel-flow
             // deletions. An unchanged renewal stays free.
-            let current = ops.allocator.snapshot_active().into_iter().find(|a| {
-                (a.internal_ip, a.internal_port, a.proto) == (client_ip, internal_port, proto)
-            });
+            let current = ops.allocator.current_for(client_ip, internal_port, proto);
             let changes = current.as_ref().is_some_and(|c| {
                 (suggested_external_port != 0 && suggested_external_port != c.external_port)
                     || ops.consented(c) != rewrite
@@ -1603,11 +1601,7 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let ops = self.ops();
         async move {
             let _operation = operations.lock().await;
-            let Some(alloc) = ops.allocator.snapshot_active().into_iter().find(|alloc| {
-                alloc.internal_ip == client_ip
-                    && alloc.internal_port == internal_port
-                    && alloc.proto == proto
-            }) else {
+            let Some(alloc) = ops.allocator.current_for(client_ip, internal_port, proto) else {
                 return Ok(false);
             };
             ops.release(&alloc).await?;
