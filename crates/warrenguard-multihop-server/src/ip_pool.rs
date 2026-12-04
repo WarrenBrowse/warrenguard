@@ -778,6 +778,9 @@ impl IpAllocator {
         }
         self.released_at.remove(&addr);
         self.clean.retain(|&a| a != addr);
+        // A cleaning answer that comes after this would be about the
+        // release before this hold, not the next one.
+        self.cleaning.remove(&addr);
         self.used.hold(conn, addr, owner);
     }
 
@@ -3491,6 +3494,29 @@ mod tests {
             pool.allocate_for_pubkey(10, [10; 32]),
             Some(held[0]),
             "with nothing else free the session is still served"
+        );
+    }
+
+    #[test]
+    fn a_cleaning_answer_that_comes_after_the_address_was_held_again_cleans_nothing() {
+        // The only free host is being cleaned; a session gets it anyway (the
+        // pool never refuses), leaves, and only then the cleaning answers.
+        // That release's flows were never cleaned: the next draw is counted.
+        let (mut pool, held) = churned(29, 5, Duration::ZERO, 30);
+        for c in 1..=5u64 {
+            pool.allocate_for_pubkey(c, [c as u8; 32]).expect("back");
+        }
+        pool.release(1);
+        assert_eq!(pool.clean_requests(Instant::now()), [held[0]]);
+        assert_eq!(pool.allocate_for_pubkey(10, [10; 32]), Some(held[0]));
+        pool.release(10);
+        pool.clean_done(held[0], true);
+        let young = pool.young_draws();
+        assert_eq!(pool.allocate_for_pubkey(11, [11; 32]), Some(held[0]));
+        assert_eq!(
+            pool.young_draws(),
+            young + 1,
+            "an uncleaned release, counted"
         );
     }
 

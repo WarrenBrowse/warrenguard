@@ -2870,45 +2870,48 @@ async fn a_cleaning_whose_deletion_keeps_failing_answers_no() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_cleaning_waits_for_every_other_deletion() {
+async fn a_cleaning_completes_while_client_changes_keep_the_worker_busy() {
+    // Twenty clients withdraw their consent while each call takes a second,
+    // and keep the change lane full; a cleaning queued behind them still
+    // completes within its share of the calls, not after the twenty.
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
-    let departed = consenting(&b, BOB, 61_000).await;
+    for i in 0..20u8 {
+        consenting(&b, Ipv4Addr::new(10, 66, 3, i), 60_200 + u16::from(i)).await;
+    }
     settled(&b, &kernel).await;
     *kernel.end_delay.lock() = Duration::from_secs(1);
+    for i in 0..20u8 {
+        b.allocate_from(
+            from(Ipv4Addr::new(10, 66, 3, i), 5_351),
+            Proto::Udp,
+            40_001,
+            60_200 + u16::from(i),
+            LIFETIME,
+        )
+        .await
+        .expect("consent withdrawn");
+    }
+    let queued_at = kernel.events().len();
     let answer = b
         .flow_ends()
         .clean_address(ALICE)
         .expect("the tool answered");
-    b.allocate_from(from(BOB, 5_351), Proto::Udp, 40_001, 61_000, LIFETIME)
-        .await
-        .expect("consent withdrawn");
-    b.release(&departed).await.expect("reaped");
     assert!(
         tokio::time::timeout(Duration::from_secs(600), answer)
             .await
             .expect("answered in time")
             .expect("answered")
     );
-    // The worker may have taken the first cleaning filter before the others
-    // were queued; the cleaning ends only after all of them.
-    let clean = asked_at(&kernel, &FlowFilter::OrigHost(ALICE))
-        .max(asked_at(&kernel, &FlowFilter::ReplyHost(ALICE)));
-    let others = kernel
-        .events()
+    let done = asked_at(&kernel, &FlowFilter::ReplyHost(ALICE));
+    let calls = kernel.events()[queued_at..=done]
         .iter()
-        .filter(|e| matches!(e, Event::End(f) if f.addr() == Some(BOB)))
+        .filter(|e| matches!(e, Event::End(_)))
         .count();
-    let others_before = kernel.events()[..clean]
-        .iter()
-        .filter(|e| matches!(e, Event::End(f) if f.addr() == Some(BOB)))
-        .count();
-    assert!(others >= 2, "a withdrawal and a reap");
-    assert_eq!(
-        others_before,
-        others,
-        "the cleaning ended ahead of {} deletions",
-        others - others_before
+    let share = warrenguard_natpmp_server::flows::CLEAN_SHARE as usize;
+    assert!(
+        calls <= 2 * (share + 1) + 1,
+        "the cleaning took {calls} calls behind the changes"
     );
 }
 
@@ -3022,4 +3025,38 @@ async fn a_start_up_deletion_the_tool_refuses_ends_at_once() {
     );
     assert_eq!(nft.asked.lock().len(), 1, "asked once");
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_that_starts_failing_is_held_unavailable_then_tried_again() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    *kernel.end_fail_all.lock() = true;
+    let ends = b.flow_ends();
+    let first = ends
+        .clean_address(ALICE)
+        .expect("the tool answered at start");
+    let second = ends.clean_address(BOB).expect("the tool answered at start");
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(600), first)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    );
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(600), second)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    );
+    assert!(!ends.stats().tool_available, "held unavailable");
+    assert!(
+        ends.clean_address(ALICE).is_none(),
+        "nothing more is queued"
+    );
+    *kernel.end_fail_all.lock() = false;
+    tokio::time::sleep(warrenguard_natpmp_server::flows::REPROBE_INTERVAL + Duration::from_secs(1))
+        .await;
+    assert!(ends.stats().tool_available, "tried again and back");
 }

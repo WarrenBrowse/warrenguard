@@ -848,6 +848,22 @@ impl FlowShared {
         }
     }
 
+    /// The tool stopped working: no deletion is queued from now on, what
+    /// waits is dropped (a cleaning answers no), and the worker tries the
+    /// tool again every [`crate::flows::REPROBE_INTERVAL`].
+    fn tool_unavailable(&self) {
+        self.tool_available.store(false, Ordering::Relaxed);
+        drop(self.queue.lock().abandon_all());
+        for (_, cleaning) in self.cleans.lock().drain() {
+            if let Some(done) = cleaning.done {
+                let _ = done.send(false);
+            }
+        }
+        tracing::warn!(
+            "conntrack keeps failing as this process: deletions stop, no released tunnel address counts as cleaned, and the tool is tried again every minute"
+        );
+    }
+
     /// Records how a cleaning filter of `addr` ended; once both ended, or as
     /// soon as one was abandoned, tells whoever waits.
     fn cleaning_finished(&self, addr: Ipv4Addr, outcome: crate::flows::Finished) {
@@ -1181,6 +1197,7 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
     let mut seen_abandoned = shared.queue.lock().abandoned_total();
     let mut warned_failure = false;
     let mut warned_abandon = false;
+    let mut failures_in_a_row = 0u32;
     loop {
         if shared.closed.load(Ordering::Relaxed) {
             return;
@@ -1217,15 +1234,22 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
                 Ok(_) => {
                     warned_failure = false;
                     warned_abandon = false;
+                    failures_in_a_row = 0;
                 }
-                Err(reason) if !warned_failure => {
-                    tracing::warn!(
-                        error = %reason,
-                        "ending a changed mapping's kernel flows failed; retried, and the forward guard keeps them from delivering meanwhile"
-                    );
-                    warned_failure = true;
+                Err(reason) => {
+                    if !warned_failure {
+                        tracing::warn!(
+                            error = %reason,
+                            "ending a changed mapping's kernel flows failed; retried, and the forward guard keeps them from delivering meanwhile"
+                        );
+                        warned_failure = true;
+                    }
+                    failures_in_a_row += 1;
+                    if failures_in_a_row >= crate::flows::FAILURES_BEFORE_UNAVAILABLE {
+                        shared.tool_unavailable();
+                        failures_in_a_row = 0;
+                    }
                 }
-                Err(_) => {}
             }
             tokio::time::sleep(crate::flows::FLOW_END_SPACING).await;
         } else {

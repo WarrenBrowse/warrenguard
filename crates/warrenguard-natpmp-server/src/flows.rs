@@ -284,6 +284,18 @@ pub const CONNTRACK_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// The reason a `conntrack` call cut short by its bound reports: the one
 /// failure the start-up deletion runs again.
 pub const CONNTRACK_TIMED_OUT: &str = "conntrack timed out";
+/// How many calls of a higher lane may run while a cleaning waits before the
+/// worker gives it one, unless a reap is ready. A walk of a full table takes
+/// about 1.25 s and the worker pauses 0.25 s after it, so under a lane kept
+/// full a cleaning still gets one call in three: one address cleaned every
+/// 9 s (two calls each), and a client's change waits at most half as long
+/// again. A reap waits at most for the one cleaning call already running.
+pub const CLEAN_SHARE: u32 = 2;
+/// How many calls in a row may fail before the worker holds the tool
+/// unavailable, drops what waits, and tries it again every
+/// [`REPROBE_INTERVAL`]: two filters' worth of attempts, so one filter the
+/// kernel refuses does not take the tool out.
+pub const FAILURES_BEFORE_UNAVAILABLE: u32 = 2 * MAX_ATTEMPTS;
 /// While the tool cannot run, how often the worker tries it again.
 pub const REPROBE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -335,6 +347,9 @@ pub struct FlowEndQueue {
     last_served: Option<Option<Ipv4Addr>>,
     ended: u64,
     abandoned: u64,
+    /// Calls of higher lanes run while a cleaning was ready, since the last
+    /// cleaning call ([`CLEAN_SHARE`]).
+    passed_clean: u32,
 }
 
 impl FlowEndQueue {
@@ -397,14 +412,32 @@ impl FlowEndQueue {
 
     /// The next filter to run at `now`, marked in flight: in the highest lane
     /// with a ready filter, the oldest ready one of the next address in turn
-    /// after the one served last.
+    /// after the one served last; except that a ready cleaning gets its turn
+    /// once [`CLEAN_SHARE`] calls of higher lanes ran past it, if no reap is
+    /// ready.
     pub fn take(&mut self, now: Instant) -> Option<(u64, FlowFilter, Lane)> {
-        let lane = self
+        let ready_lane = |lane: Lane| {
+            self.entries
+                .iter()
+                .any(|e| !e.in_flight && e.not_before <= now && e.lane == lane)
+        };
+        let clean_waits = ready_lane(Lane::Clean);
+        let highest = self
             .entries
             .iter()
             .filter(|e| !e.in_flight && e.not_before <= now)
             .map(|e| e.lane)
             .min()?;
+        let lane = if clean_waits && self.passed_clean >= CLEAN_SHARE && !ready_lane(Lane::Reap) {
+            Lane::Clean
+        } else {
+            highest
+        };
+        if lane == Lane::Clean {
+            self.passed_clean = 0;
+        } else if clean_waits {
+            self.passed_clean += 1;
+        }
         let ready = |e: &&Entry| !e.in_flight && e.not_before <= now && e.lane == lane;
         let mut keys: Vec<Option<Ipv4Addr>> = self
             .entries
@@ -470,6 +503,14 @@ impl FlowEndQueue {
         self.entries = kept;
         self.abandoned += gone.len() as u64;
         gone.len()
+    }
+
+    /// Abandons every filter, in flight included, and returns them: the tool
+    /// stopped working, and nothing waits for a deletion that cannot run.
+    pub fn abandon_all(&mut self) -> Vec<FlowFilter> {
+        let gone: Vec<FlowFilter> = self.entries.drain(..).map(|e| e.filter).collect();
+        self.abandoned += gone.len() as u64;
+        gone
     }
 
     /// Drops the waiting filters equal to `filter`: the change they follow
@@ -877,29 +918,50 @@ mod tests {
     }
 
     #[test]
-    fn the_lanes_run_reap_release_change_clean_whatever_waits_ahead() {
+    fn the_lanes_run_reap_then_release_then_change_and_a_cleaning_gets_its_share() {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
-        for i in 0..20u8 {
+        for i in 0..30u8 {
             let attacker = Ipv4Addr::new(10, 66, 1, i);
             q.push(to(attacker, 60_000), Lane::Change, now);
         }
         q.push(FlowFilter::OrigHost(B), Lane::Clean, now);
+        q.push(FlowFilter::ReplyHost(B), Lane::Clean, now);
         q.push(to(A, 61_000), Lane::Release, now);
-        q.push(to(B, 62_000), Lane::Reap, now);
-        let (id, f, lane) = q.take(now).expect("ready");
-        assert_eq!((f, lane), (to(B, 62_000), Lane::Reap));
-        q.finish(id, true, now);
-        let (id, f, lane) = q.take(now).expect("ready");
-        assert_eq!((f, lane), (to(A, 61_000), Lane::Release));
-        q.finish(id, true, now);
-        for _ in 0..20 {
-            let (id, _, lane) = q.take(now).expect("ready");
-            assert_eq!(lane, Lane::Change);
+        let mut order = Vec::new();
+        for call in 0..12 {
+            // Pushed when the cleaning's share is due: the reap still runs
+            // first.
+            if call == 5 {
+                q.push(to(B, 62_000), Lane::Reap, now);
+            }
+            let (id, f, lane) = q.take(now).expect("ready");
+            order.push((f, lane));
             q.finish(id, true, now);
         }
-        let (_, f, lane) = q.take(now).expect("ready");
-        assert_eq!((f, lane), (FlowFilter::OrigHost(B), Lane::Clean));
+        assert_eq!(
+            order[0],
+            (to(A, 61_000), Lane::Release),
+            "the release first"
+        );
+        assert_eq!(
+            order[5],
+            (to(B, 62_000), Lane::Reap),
+            "a reap runs at the call after it arrives: {order:?}"
+        );
+        let cleans: Vec<usize> = order
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, lane))| *lane == Lane::Clean)
+            .map(|(i, _)| i)
+            .collect();
+        let share = CLEAN_SHARE as usize;
+        assert_eq!(cleans.len(), 2, "the cleaning completed: {order:?}");
+        assert!(
+            cleans[1] <= 2 * (share + 1) + 1,
+            "the cleaning took {} calls under a full change lane",
+            cleans[1] + 1
+        );
     }
 
     #[test]
