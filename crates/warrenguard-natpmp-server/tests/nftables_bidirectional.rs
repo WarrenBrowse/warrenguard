@@ -2915,6 +2915,45 @@ async fn a_cleaning_completes_while_client_changes_keep_the_worker_busy() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cleaning_completes_while_reaps_keep_the_worker_busy() {
+    // Twenty forwards left behind are reaped while each call takes a second:
+    // their filters keep the highest lane ready, and a cleaning queued behind
+    // them still completes within its share of the calls.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let mut left = Vec::new();
+    for i in 0..20u8 {
+        left.push(consenting(&b, Ipv4Addr::new(10, 66, 5, i), 60_300 + u16::from(i)).await);
+    }
+    settled(&b, &kernel).await;
+    *kernel.end_delay.lock() = Duration::from_secs(1);
+    for alloc in &left {
+        b.release(alloc).await.expect("reaped");
+    }
+    let queued_at = kernel.events().len();
+    let answer = b
+        .flow_ends()
+        .clean_address(ALICE)
+        .expect("the tool answered");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(600), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    );
+    let done = asked_at(&kernel, &FlowFilter::ReplyHost(ALICE));
+    let calls = kernel.events()[queued_at..=done]
+        .iter()
+        .filter(|e| matches!(e, Event::End(_)))
+        .count();
+    let share = warrenguard_natpmp_server::flows::CLEAN_SHARE as usize;
+    assert!(
+        calls <= 2 * (share + 1) + 1,
+        "the cleaning took {calls} calls behind the reaps"
+    );
+}
+
 /// An executor whose deletions report scripted counts, then 0, each after
 /// `pause` of real time.
 struct Counts {
