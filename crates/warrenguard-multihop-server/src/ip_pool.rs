@@ -386,11 +386,11 @@ pub struct IpAllocator {
     /// O(1).
     free_pos: HashMap<Ipv4Addr, usize>,
     /// When each free address was last released. An address never held
-    /// since this process started has no entry and counts as fully rested:
-    /// the image's launcher deleted every flow of the pool before the
-    /// process started (`alpine-custom-script.sh`), so nothing routes to it.
-    /// A deployer without that launcher must delete them itself, or treat a
-    /// start as a release of every address. Bounded by the subnet.
+    /// since this process started has no entry: the deployer deleted every
+    /// flow of the pool before the pool served
+    /// ([`Self::hold_until_start_deletion`]), so nothing routes to it, or
+    /// said it could not ([`Self::start_deletion_done`]) and every address got
+    /// an entry. Bounded by the subnet.
     released_at: HashMap<Ipv4Addr, Instant>,
     /// The releases in the order they happened (monotone in time): the
     /// front is the address free longest. An entry whose address was taken
@@ -405,8 +405,9 @@ pub struct IpAllocator {
     /// rested the reuse age (`former_order`), whichever comes first. Held in
     /// memory only.
     former: HashMap<[u8; 32], Vec<Ipv4Addr>>,
-    /// The entries of `former` in the order they were made, with the
-    /// release instant, to drop each once it rested the reuse age.
+    /// Every release in the order it was made, with its instant: once an
+    /// address rested the reuse age, its entry in `former` and its last
+    /// holder are dropped.
     former_order: VecDeque<(Ipv4Addr, Instant)>,
     /// The free addresses never held since the start, drawn at random
     /// without a walk of the free list. Taken lazily: an address another
@@ -416,14 +417,26 @@ pub struct IpAllocator {
     reuse_age: Duration,
     /// How long the released address last drawn for a new key had rested.
     last_draw_age: Option<Duration>,
-    /// Released addresses handed to a new key before they had rested the
-    /// reuse age.
+    /// Released addresses handed to a new key before their flows were ended
+    /// ([`Self::clean_requests`]).
     young_draws: u64,
     /// The key of the last connection that held each address, `None` for a
-    /// keyless one, recorded once claims are wired. A claimed address goes
-    /// back to that key only: whatever still routes to it was left by that
-    /// key's sessions. Bounded by the subnet.
+    /// keyless one. A claimed address goes back to that key only: whatever
+    /// still routes to it was left by that key's sessions. An entry goes
+    /// once its address rested the reuse age; bounded by the subnet.
     last_holder: HashMap<Ipv4Addr, Option<[u8; 32]>>,
+    /// Free addresses that rested the reuse age and whose flows the deployer
+    /// ended since their release: what a new key gets once no never-held
+    /// address is left. Bounded by [`CLEAN_RESERVE`]; an entry goes when the
+    /// address is held again.
+    clean: Vec<Ipv4Addr>,
+    /// Free addresses whose flows the deployer is ending: they go to no one
+    /// until it reports, unless the pool has nothing else.
+    cleaning: HashSet<Ipv4Addr>,
+    /// Set until the deployer reports its start-up deletion of the pool's
+    /// flows ([`Self::hold_until_start_deletion`]): no address goes out
+    /// before.
+    awaiting_start: bool,
     /// The v4 prefixes of service addresses the exit answers on besides the
     /// gateway (resolvers bound on the tunnel interface), empty until the
     /// deployer declares one. The destination gate admits them, and the
@@ -431,8 +444,23 @@ pub struct IpAllocator {
     service_prefixes: Vec<(Ipv4Addr, u8)>,
 }
 
-/// How many random probes a draw makes before it takes the oldest release.
+/// How many random probes a draw makes in one list before it moves on.
 const DRAW_TRIES: usize = 32;
+
+/// How many rested addresses the pool keeps cleaned ahead of need, cleaned
+/// or being cleaned. A clean costs the deployer two walks of the conntrack
+/// table (1.25 s each on a full 524 288-entry table, bench 2026-12-02), so
+/// the reserve is what absorbs a burst of new keys while the worker catches
+/// up, and small enough that the walks it costs are spent only near need.
+pub const CLEAN_RESERVE: usize = 64;
+
+/// The never-held addresses left below which the pool starts cleaning its
+/// reserve. At 8 new keys a second, the rate above which the rest of a
+/// released address falls under the reuse age on a /16 (doc 99), 4096
+/// never-held addresses last about 8.5 minutes, in which the worker cleans
+/// about 170 addresses at 3 s each on a full table: the reserve is full
+/// before the never-held ones run out.
+pub const CLEAN_LOW_WATER: usize = 4096;
 
 /// Whether `addr` lies inside `network / prefix_len`.
 fn in_prefix_v4(network: Ipv4Addr, prefix_len: u8, addr: Ipv4Addr) -> bool {
@@ -557,6 +585,9 @@ impl IpAllocator {
             last_draw_age: None,
             young_draws: 0,
             last_holder: HashMap::new(),
+            clean: Vec::new(),
+            cleaning: HashSet::new(),
+            awaiting_start: false,
             service_prefixes: Vec::new(),
         };
         pool.free_pos = free_pos;
@@ -571,17 +602,106 @@ impl IpAllocator {
         self.claims = Some(Claims(claims));
     }
 
-    /// Draw a new session's address among those free for at least `age`,
-    /// at random, and when none is, take the one released longest ago. The
-    /// kernel may still hold flows of a departed session (a remote that keeps
-    /// sending to it, a translation nobody deleted), and their packets follow
-    /// the address, not the session: the longer an address rests before it
-    /// serves another key, the less of them is left. A session is never
-    /// refused while an address is free, and a key reconnecting still gets
-    /// its sticky address back. Call it once, on a freshly built pool,
-    /// before serving.
+    /// How long a released address stays its last key's before the pool may
+    /// clean it for another key ([`Self::clean_requests`]): a key that comes
+    /// back within it gets its own address back with its flows intact. A new
+    /// key draws a never-held address first, then a rested address whose
+    /// flows were ended, and only when neither is left the address released
+    /// longest ago, counted ([`Self::young_draws`]). The kernel may still hold
+    /// flows of a departed session (a remote that keeps sending to it
+    /// refreshes them for as long as it sends), and their packets follow the
+    /// address, not the session. A session is never refused while an
+    /// address is free. Call it once, on a freshly built pool, before
+    /// serving.
     pub fn set_reuse_age(&mut self, age: Duration) {
         self.reuse_age = age;
+    }
+
+    /// Hand out no address until [`Self::start_deletion_done`]: the deployer
+    /// deletes the previous process's flows of the pool first. Call it once,
+    /// on a freshly built pool.
+    pub fn hold_until_start_deletion(&mut self) {
+        self.awaiting_start = true;
+    }
+
+    /// The deployer's start-up deletion of the pool's flows ended: the pool
+    /// serves from now on. When it did not delete everything (`cleared`
+    /// false), no address counts as clean or never held
+    /// ([`Self::assume_start_flows_remain`]).
+    pub fn start_deletion_done(&mut self, cleared: bool) {
+        if !cleared {
+            self.assume_start_flows_remain();
+        }
+        self.awaiting_start = false;
+    }
+
+    /// The addresses whose flows the deployer should end now, each marked as
+    /// being cleaned until [`Self::clean_done`] reports it: once fewer than
+    /// [`CLEAN_LOW_WATER`] never-held addresses are left, the free addresses
+    /// released longest ago that rested the reuse age, unclaimed, up to
+    /// [`CLEAN_RESERVE`] cleaned or being cleaned. Never an address within
+    /// the reuse age: its key may come back to it and its flows. Also drops
+    /// what the pool keeps about addresses that rested ([`Self::prune`]).
+    pub fn clean_requests(&mut self, now: Instant) -> Vec<Ipv4Addr> {
+        self.prune(now);
+        self.never_held
+            .retain(|a| self.free_pos.contains_key(a) && !self.released_at.contains_key(a));
+        if self.never_held.len() >= CLEAN_LOW_WATER {
+            return Vec::new();
+        }
+        let want = CLEAN_RESERVE.saturating_sub(self.clean.len() + self.cleaning.len());
+        let mut out = Vec::new();
+        for &(addr, at) in &self.released {
+            if out.len() >= want {
+                break;
+            }
+            if now.saturating_duration_since(at) < self.reuse_age {
+                break;
+            }
+            if self.released_at.get(&addr) != Some(&at)
+                || self.cleaning.contains(&addr)
+                || self.clean.contains(&addr)
+                || self.claimed(addr)
+            {
+                continue;
+            }
+            out.push(addr);
+        }
+        self.cleaning.extend(out.iter().copied());
+        out
+    }
+
+    /// The deployer ended the flows of `addr` (`ok`), or could not. A cleaned
+    /// address still free joins the reserve; one that failed waits for the
+    /// next [`Self::clean_requests`].
+    pub fn clean_done(&mut self, addr: Ipv4Addr, ok: bool) {
+        if self.cleaning.remove(&addr)
+            && ok
+            && self.free_pos.contains_key(&addr)
+            && self.released_at.contains_key(&addr)
+        {
+            self.clean.push(addr);
+        }
+    }
+
+    /// How many addresses are cleaned, and how many being cleaned.
+    #[must_use]
+    pub fn clean_reserve(&self) -> (usize, usize) {
+        (self.clean.len(), self.cleaning.len())
+    }
+
+    /// Drops what the pool keeps about the addresses that rested the reuse
+    /// age since their release: which key released them, and which key held
+    /// them last. A deployer calls it periodically; [`Self::clean_requests`]
+    /// does.
+    pub fn prune(&mut self, now: Instant) {
+        self.prune_former(now);
+    }
+
+    /// How many addresses the pool remembers a last holder for.
+    #[must_use]
+    pub fn last_holders(&self) -> usize {
+        self.last_holder.len()
     }
 
     /// How long the released address last drawn for a new key had rested
@@ -592,19 +712,12 @@ impl IpAllocator {
         self.last_draw_age
     }
 
-    /// How many released addresses were handed to a new key before they had
-    /// rested the reuse age, since the start.
+    /// How many addresses released by this process were handed to a new key
+    /// before their flows were ended, since the start: the fallback draw,
+    /// which a remote that keeps sending to the previous holder reaches.
     #[must_use]
     pub fn young_draws(&self) -> u64 {
         self.young_draws
-    }
-
-    /// Whether `addr` has rested the reuse age at `now`; an address never
-    /// held since the start always has.
-    fn rested(&self, addr: Ipv4Addr, now: Instant) -> bool {
-        self.released_at
-            .get(&addr)
-            .is_none_or(|at| now.saturating_duration_since(*at) >= self.reuse_age)
     }
 
     /// Puts `addr` in the free set.
@@ -664,6 +777,7 @@ impl IpAllocator {
             }
         }
         self.released_at.remove(&addr);
+        self.clean.retain(|&a| a != addr);
         self.used.hold(conn, addr, owner);
     }
 
@@ -686,7 +800,7 @@ impl IpAllocator {
     /// traffic to it and `pubkey` was not its last holder (see
     /// [`AddressClaims`]).
     fn take_free(&mut self, addr: Ipv4Addr, pubkey: &[u8; 32]) -> bool {
-        if !self.free_pos.contains_key(&addr) {
+        if !self.free_pos.contains_key(&addr) || self.cleaning.contains(&addr) {
             return false;
         }
         if self.claimed(addr) && !self.last_held_by(addr, pubkey) {
@@ -733,14 +847,19 @@ impl IpAllocator {
                     self.former.remove(&key);
                 }
             }
+            // A claimed address keeps it: only that key may take it back.
+            if !self.claimed(addr) {
+                self.last_holder.remove(&addr);
+            }
         }
     }
 
     /// A start whose deletion of the pool's flows did not run: the previous
-    /// process's flows may still follow any address, so none is rested. Every
-    /// free address counts as released now, in a random order, so the draw
-    /// stays random and every draw within the reuse age counts as young: the
-    /// gauge and the counter tell the truth.
+    /// process's flows may still follow any address, so none counts as never
+    /// held or cleaned. Every free address counts as released now, in a
+    /// random order, so the fallback draw stays random, and every draw is
+    /// counted young until the addresses rested and were cleaned: the gauge
+    /// and the counter tell the truth.
     pub fn assume_start_flows_remain(&mut self) {
         let now = Instant::now();
         let mut order = self.free.clone();
@@ -753,6 +872,7 @@ impl IpAllocator {
             self.released.push_back((addr, now));
         }
         self.never_held.clear();
+        self.clean.clear();
     }
 
     /// Whether the last connection that held `addr` was authenticated by
@@ -770,31 +890,23 @@ impl IpAllocator {
     }
 
     /// Remove and return a free unclaimed host for a new key, or `None` when
-    /// there is none: drawn at random among the hosts that rested the reuse
-    /// age (every host never held since the start has), else the one
-    /// released longest ago. The draw is random so that an address says
+    /// there is none, in this order: a host never held since the start, at
+    /// random; a host that rested the reuse age and whose flows were ended
+    /// ([`Self::clean_requests`]), at random; the host released longest ago,
+    /// counted as a young draw; and, when every released host is claimed or
+    /// being cleaned, any free host, the price of never refusing a session
+    /// while a host is free. The draws are random so that an address says
     /// nothing about the order of arrivals and a client cannot aim at the
-    /// address another just left; the fallback is ordered, the price of never
-    /// refusing a session while a host is free.
+    /// address another just left.
     ///
-    /// Cost, every draw: at most [`DRAW_TRIES`] random probes, each reading
-    /// the age before the claim (the claim scans the NAT-PMP table), then
-    /// the front of the release deque, O(1) amortised, skipping a stale entry
-    /// or a claimed address. Only when that fails too (every released host
-    /// claimed) does it walk the free hosts for an unclaimed one. No sort.
+    /// Cost, every draw: at most [`DRAW_TRIES`] random probes in each of the
+    /// two lists, each reading the claim (which scans the NAT-PMP table),
+    /// then the front of the release deque, O(1) amortised, skipping a stale
+    /// entry, a claimed address or one being cleaned. No sort.
     fn pop_random(&mut self) -> Option<Ipv4Addr> {
         let now = Instant::now();
-        for _ in 0..DRAW_TRIES {
-            if self.free.is_empty() {
-                return None;
-            }
-            let addr = self.free[self.rng.bounded(self.free.len())];
-            if self.rested(addr, now) && !self.claimed(addr) {
-                return Some(self.take_for_new_key(addr, now));
-            }
-        }
-        // A host never held since the start, if the probes missed one: from
-        // its own list, dropping the ones another path took meanwhile.
+        // Never held since the start: the start-up deletion ended every flow
+        // of the pool, and no session of this process followed it since.
         let mut tries = self.never_held.len().min(DRAW_TRIES);
         while tries > 0 && !self.never_held.is_empty() {
             let idx = self.rng.bounded(self.never_held.len());
@@ -809,6 +921,19 @@ impl IpAllocator {
                 return Some(self.take_for_new_key(addr, now));
             }
         }
+        let mut tries = self.clean.len().min(DRAW_TRIES);
+        while tries > 0 && !self.clean.is_empty() {
+            let idx = self.rng.bounded(self.clean.len());
+            let addr = self.clean[idx];
+            if !self.free_pos.contains_key(&addr) {
+                self.clean.swap_remove(idx);
+                continue;
+            }
+            tries -= 1;
+            if !self.claimed(addr) {
+                return Some(self.take_for_new_key(addr, now));
+            }
+        }
         let mut idx = 0;
         while idx < self.released.len() {
             let (addr, at) = self.released[idx];
@@ -820,23 +945,29 @@ impl IpAllocator {
                 }
                 continue;
             }
-            if self.claimed(addr) {
+            if self.claimed(addr) || self.cleaning.contains(&addr) {
                 idx += 1;
                 continue;
             }
             return Some(self.take_for_new_key(addr, now));
         }
-        let addr = self.free.iter().copied().find(|&a| !self.claimed(a))?;
+        let addr = self
+            .free
+            .iter()
+            .copied()
+            .find(|&a| !self.claimed(a) && !self.cleaning.contains(&a))
+            .or_else(|| self.free.iter().copied().find(|&a| !self.claimed(a)))?;
         Some(self.take_for_new_key(addr, now))
     }
 
-    /// Takes `addr` out for a new key, counting a young draw.
+    /// Takes `addr` out for a new key, counting a young draw when this
+    /// process released it and its flows were not ended since.
     fn take_for_new_key(&mut self, addr: Ipv4Addr, now: Instant) -> Ipv4Addr {
         self.free_take(addr);
+        let cleaned = self.clean.contains(&addr);
         if let Some(at) = self.released_at.get(&addr) {
-            let age = now.saturating_duration_since(*at);
-            self.last_draw_age = Some(age);
-            if age < self.reuse_age {
+            self.last_draw_age = Some(now.saturating_duration_since(*at));
+            if !cleaned {
                 self.young_draws += 1;
             }
         }
@@ -849,6 +980,9 @@ impl IpAllocator {
     pub fn allocate(&mut self, conn: ConnId) -> Option<Ipv4Addr> {
         if let Some(addr) = self.used.address_of(conn) {
             return Some(addr);
+        }
+        if self.awaiting_start {
+            return None;
         }
         let addr = self.pop_random()?;
         self.hold(conn, addr, None);
@@ -941,6 +1075,9 @@ impl IpAllocator {
     ) -> Option<Ipv4Addr> {
         if let Some(addr) = self.used.address_of(conn) {
             return Some(addr);
+        }
+        if self.awaiting_start {
+            return None;
         }
         if let SessionIntent::Join(target) = intent {
             // Owner-gated join: the hint names an address, only the
@@ -1106,8 +1243,10 @@ impl IpAllocator {
             self.released.push_back((addr, now));
             if let Some(key) = owner {
                 self.former.entry(key).or_default().push(addr);
-                self.former_order.push_back((addr, now));
             }
+            // Every release, keyed or not, so its last holder is forgotten
+            // once it rested.
+            self.former_order.push_back((addr, now));
             self.prune_former(now);
             self.free_push(addr);
             // Stale entries (addresses taken since) are dropped from the
@@ -3109,7 +3248,7 @@ mod tests {
     }
 
     #[test]
-    fn among_rested_releases_the_draw_is_random_not_the_oldest() {
+    fn among_cleaned_hosts_the_draw_is_random_not_the_oldest() {
         let net = Ipv4Addr::new(10, 66, 0, 0);
         let gw = Ipv4Addr::new(10, 66, 0, 1);
         let mut firsts = HashSet::new();
@@ -3124,6 +3263,9 @@ mod tests {
                 pool.release(conn);
             }
             std::thread::sleep(Duration::from_millis(30));
+            for addr in pool.clean_requests(Instant::now()) {
+                pool.clean_done(addr, true);
+            }
             firsts.insert(pool.allocate_for_pubkey(10, [10; 32]).expect("host"));
             assert_eq!(pool.young_draws(), 0);
         }
@@ -3228,6 +3370,174 @@ mod tests {
             1,
             "the cycling key kept its own former address"
         );
+    }
+
+    /// A pool of `prefix_len` on 10.66.0.0 whose `n` first draws were held
+    /// and released in turn by keys 1..=n, returned with their addresses.
+    fn churned(prefix_len: u8, n: u64, age: Duration, seed: u64) -> (IpAllocator, Vec<Ipv4Addr>) {
+        let mut pool = IpAllocator::with_seed(NET, prefix_len, GW, seed).expect("pool");
+        pool.set_reuse_age(age);
+        let held: Vec<Ipv4Addr> = (1..=n)
+            .map(|c| pool.allocate_for_pubkey(c, [c as u8; 32]).expect("host"))
+            .collect();
+        for c in 1..=n {
+            pool.release(c);
+        }
+        (pool, held)
+    }
+
+    #[test]
+    fn a_new_key_draws_every_never_held_host_before_a_cleaned_one() {
+        // A /28 has 13 hosts. Three were held and released, then cleaned;
+        // the ten never held go first, the cleaned three after, none young.
+        let (mut pool, released) = churned(28, 3, Duration::ZERO, 21);
+        let asked = pool.clean_requests(Instant::now());
+        assert_eq!(asked.len(), 3, "the three rested releases");
+        for addr in asked {
+            pool.clean_done(addr, true);
+        }
+        for i in 0..10u64 {
+            let got = pool
+                .allocate_for_pubkey(100 + i, [100 + i as u8; 32])
+                .expect("host");
+            assert!(
+                !released.contains(&got),
+                "draw {i} took a released host first"
+            );
+        }
+        for i in 10..13u64 {
+            let got = pool
+                .allocate_for_pubkey(100 + i, [100 + i as u8; 32])
+                .expect("host");
+            assert!(
+                released.contains(&got),
+                "draw {i} after the never-held ones"
+            );
+        }
+        assert_eq!(pool.young_draws(), 0);
+    }
+
+    #[test]
+    fn a_cleaned_host_is_drawn_before_the_release_made_longest_ago_and_the_fallback_is_counted() {
+        // A /29 has five hosts, all held once. The oldest release's cleaning
+        // failed (the tool could not run), the other's succeeded: a new key
+        // gets the cleaned one; the next falls back to the oldest, counted.
+        let (mut pool, held) = churned(29, 5, Duration::from_millis(20), 22);
+        for c in 1..=5u64 {
+            pool.allocate_for_pubkey(c, [c as u8; 32]).expect("back");
+        }
+        pool.release(1);
+        pool.release(2);
+        std::thread::sleep(Duration::from_millis(30));
+        let asked = pool.clean_requests(Instant::now());
+        assert_eq!(asked, [held[0], held[1]], "oldest first");
+        pool.clean_done(held[0], false);
+        pool.clean_done(held[1], true);
+        assert_eq!(pool.allocate_for_pubkey(10, [10; 32]), Some(held[1]));
+        assert_eq!(pool.young_draws(), 0, "a cleaned host is no young draw");
+        assert_eq!(pool.allocate_for_pubkey(11, [11; 32]), Some(held[0]));
+        assert_eq!(pool.young_draws(), 1, "the unclean fallback is counted");
+    }
+
+    #[test]
+    fn nothing_is_cleaned_while_enough_never_held_hosts_remain() {
+        let mut pool = IpAllocator::with_seed(NET, 16, GW, 23).expect("/16 pool");
+        let addr = pool.allocate_for_pubkey(1, [1; 32]).expect("host");
+        pool.release(1);
+        assert!(
+            pool.clean_requests(Instant::now()).is_empty(),
+            "{addr} asked"
+        );
+    }
+
+    #[test]
+    fn the_pool_asks_to_clean_only_rested_releases_and_at_most_its_reserve() {
+        let hour = Duration::from_secs(3600);
+        let (mut pool, held) = churned(24, 100, hour, 24);
+        let now = Instant::now();
+        assert!(pool.clean_requests(now).is_empty(), "within the reuse age");
+        let later = now + 2 * hour;
+        let asked = pool.clean_requests(later);
+        assert_eq!(asked, held[..CLEAN_RESERVE], "the oldest releases first");
+        assert!(pool.clean_requests(later).is_empty(), "the reserve is full");
+        for &addr in &asked[..10] {
+            pool.clean_done(addr, false);
+        }
+        assert_eq!(
+            pool.clean_requests(later).len(),
+            10,
+            "failed cleanings are asked again"
+        );
+        assert_eq!(pool.clean_reserve(), (0, CLEAN_RESERVE));
+    }
+
+    #[test]
+    fn a_host_being_cleaned_goes_to_no_one_while_another_is_free() {
+        let (mut pool, held) = churned(29, 5, Duration::ZERO, 25);
+        for c in 1..=5u64 {
+            pool.allocate_for_pubkey(c, [c as u8; 32]).expect("back");
+        }
+        pool.release(1);
+        pool.release(2);
+        let asked = pool.clean_requests(Instant::now());
+        assert_eq!(asked, [held[0], held[1]]);
+        pool.clean_done(held[1], false);
+        assert_eq!(
+            pool.allocate_for_pubkey(1, [1; 32]),
+            Some(held[1]),
+            "not even its last key gets the host being cleaned"
+        );
+        assert_eq!(
+            pool.allocate_for_pubkey(10, [10; 32]),
+            Some(held[0]),
+            "with nothing else free the session is still served"
+        );
+    }
+
+    #[test]
+    fn a_returning_key_gets_its_own_address_and_nothing_asks_to_clean_it_within_the_reuse_age() {
+        let hour = Duration::from_secs(3600);
+        let (mut pool, held) = churned(24, 1, hour, 26);
+        let almost = Instant::now() + hour - Duration::from_secs(60);
+        assert!(pool.clean_requests(almost).is_empty());
+        assert_eq!(pool.allocate_for_pubkey(2, [1; 32]), Some(held[0]));
+    }
+
+    #[test]
+    fn a_pool_awaiting_its_start_deletion_hands_out_no_address() {
+        let mut pool = IpAllocator::with_seed(NET, 24, GW, 27).expect("pool");
+        pool.hold_until_start_deletion();
+        assert_eq!(pool.allocate(1), None);
+        assert_eq!(pool.allocate_for_pubkey(2, [2; 32]), None);
+        pool.start_deletion_done(true);
+        assert!(pool.allocate_for_pubkey(2, [2; 32]).is_some());
+        assert_eq!(pool.young_draws(), 0);
+    }
+
+    #[test]
+    fn after_a_failed_start_deletion_every_draw_is_counted() {
+        let mut pool = IpAllocator::with_seed(NET, 24, GW, 28).expect("pool");
+        pool.set_reuse_age(Duration::from_secs(8_100));
+        pool.hold_until_start_deletion();
+        pool.start_deletion_done(false);
+        for c in 1..=5u64 {
+            pool.allocate_for_pubkey(c, [c as u8; 32])
+                .expect("never refused");
+        }
+        assert_eq!(pool.young_draws(), 5);
+    }
+
+    #[test]
+    fn the_last_holder_of_an_address_is_forgotten_once_it_rested() {
+        let age = Duration::from_millis(20);
+        let (mut pool, _) = churned(24, 3, age, 29);
+        let keyless = pool.allocate(50).expect("a keyless session");
+        pool.release(50);
+        assert_eq!(pool.last_holders(), 4, "{keyless}");
+        std::thread::sleep(Duration::from_millis(30));
+        pool.prune(Instant::now());
+        assert_eq!(pool.last_holders(), 0);
+        assert_eq!(pool.former_keys(), 0);
     }
 
     #[test]

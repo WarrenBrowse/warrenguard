@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::allocator::Allocator;
-use crate::flows::{FlowEndQueue, FlowFilter};
+use crate::flows::{FlowEndQueue, FlowFilter, Lane};
 use crate::{Allocation, NatPmpError, PortForwardingBackend, Proto};
 
 /// Default Warren table name - shared across the module.
@@ -721,12 +721,31 @@ pub trait NftExecutor: Send + Sync {
         async { Ok(0) }
     }
 
-    /// Whether [`Self::end_flows`] can work here, asked once at start.
+    /// [`Self::end_flows`] bounded by `timeout` instead of
+    /// [`crate::flows::CONNTRACK_COMMAND_TIMEOUT`]: the start-up deletion
+    /// walks a table the previous process may have filled. The default
+    /// ignores the bound.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::end_flows`].
+    fn end_flows_within(
+        &self,
+        filter: &FlowFilter,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<usize, NatPmpError>> + Send {
+        let _ = timeout;
+        self.end_flows(filter)
+    }
+
+    /// Whether [`Self::end_flows`] can work here, asked at start and then
+    /// every [`crate::flows::REPROBE_INTERVAL`] while it cannot.
     /// [`ShellNftExecutor`] runs a deletion that matches nothing
     /// ([`crate::flows::PROBE`]), as this process. Without it nothing is
     /// queued and no address is claimed for a deletion: the forward guard
-    /// keeps every stale flow from delivering, and only the kernel state
-    /// waits for the flows' own timeouts.
+    /// keeps every stale forwarded flow from delivering, no released tunnel
+    /// address counts as cleaned, and the kernel state waits for the flows'
+    /// own timeouts.
     fn flow_tool_available(&self) -> impl Future<Output = bool> + Send {
         async { true }
     }
@@ -767,8 +786,8 @@ pub struct NftablesBackend<E> {
     consent: ConsentLedger,
     /// Flow deletions waiting for the worker, or retried after a failure.
     flows: FlowQueue,
-    /// Stops the worker with the backend.
-    _flow_worker: FlowWorkerGuard,
+    /// The worker's handle; the worker stops when the last clone goes.
+    flow_ends: FlowEnds,
     /// See [`Ops::recently_deleted`].
     deleted: RecentDeletes,
     /// Sweeps run since the start, for the periodic full resync.
@@ -802,6 +821,15 @@ struct FlowShared {
     resync_failures: AtomicU64,
     /// Whether the current run of resync failures was already logged.
     resync_warned: AtomicBool,
+    /// The addresses being cleaned ([`FlowEnds::clean_address`]): how many
+    /// of their two filters are left, and who waits for the outcome.
+    cleans: parking_lot::Mutex<std::collections::HashMap<Ipv4Addr, Cleaning>>,
+}
+
+/// One address being cleaned.
+struct Cleaning {
+    left: u8,
+    done: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
 impl FlowShared {
@@ -816,6 +844,33 @@ impl FlowShared {
             worker_restarts: AtomicU64::new(0),
             resync_failures: AtomicU64::new(0),
             resync_warned: AtomicBool::new(false),
+            cleans: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Records how a cleaning filter of `addr` ended; once both ended, or as
+    /// soon as one was abandoned, tells whoever waits.
+    fn cleaning_finished(&self, addr: Ipv4Addr, outcome: crate::flows::Finished) {
+        use crate::flows::Finished;
+        let mut cleans = self.cleans.lock();
+        let Some(cleaning) = cleans.get_mut(&addr) else {
+            return;
+        };
+        let verdict = match outcome {
+            Finished::Retry => return,
+            Finished::Abandoned => false,
+            Finished::Ended => {
+                cleaning.left = cleaning.left.saturating_sub(1);
+                if cleaning.left > 0 {
+                    return;
+                }
+                true
+            }
+        };
+        if let Some(cleaning) = cleans.remove(&addr)
+            && let Some(done) = cleaning.done
+        {
+            let _ = done.send(verdict);
         }
     }
 
@@ -845,10 +900,10 @@ impl FlowShared {
         }
     }
 
-    /// Queues `filters` and wakes the worker. Called only once the `nft`
-    /// change they come from has applied. Without the tool nothing is queued,
-    /// so nothing claims an address for a deletion that cannot run.
-    fn enqueue(&self, filters: Vec<FlowFilter>) {
+    /// Queues `filters` in `lane` and wakes the worker. Called only once the
+    /// `nft` change they come from has applied. Without the tool nothing is
+    /// queued, so nothing claims an address for a deletion that cannot run.
+    fn enqueue(&self, filters: Vec<FlowFilter>, lane: Lane) {
         if filters.is_empty() {
             return;
         }
@@ -861,7 +916,7 @@ impl FlowShared {
         {
             let mut queue = self.queue.lock();
             for filter in filters {
-                queue.push(filter, now);
+                queue.push(filter, lane, now);
             }
         }
         self.wake.notify_one();
@@ -885,32 +940,146 @@ impl FlowShared {
     }
 }
 
+/// How long the start-up deletion of the pool's flows may take in all
+/// ([`end_pool_flows`]). The pool serves no session meanwhile, and the
+/// deployer's rollout waits 120 s for a restarted exit to admit one again
+/// (warren-core `warren-rollout`, `ADMISSION_BUDGET`), so the deletion stops
+/// at 90 s and the exit serves with the fallback: a client then waits at
+/// most this plus its own redial backoff (15 s at most).
+pub const START_DELETION_BUDGET: Duration = Duration::from_secs(90);
+
 /// Ends every flow of the tunnel address `prefixes`, both directions (what
 /// they originated, and every flow a forward delivered to them), as this
-/// process, and returns whether every deletion ran. A deployer calls it
-/// once at start, before its address pool hands out a first address, beside
-/// the backend's own deletion of the marked flows: the previous process's
-/// flows follow the addresses, and only then is an address never held by
-/// this process clean for any session. Awaited, not queued: the pool must
-/// not serve before it ran.
+/// process, and returns whether nothing of them is left. Each filter is
+/// repeated until the tool reports that it deleted nothing, all within
+/// [`START_DELETION_BUDGET`]: a call cut short by its bound, on a table the
+/// previous process filled, is run again. A deployer calls it once at
+/// start, before its address pool hands out a first address, beside the
+/// backend's own deletion of the marked flows: the previous process's flows
+/// follow the addresses, and only then is an address never held by this
+/// process clean for any session. Awaited, not queued: the pool must not
+/// serve before it ran.
 pub async fn end_pool_flows<E: NftExecutor>(
     runner: &E,
     prefixes: &[(std::net::IpAddr, u8)],
 ) -> bool {
-    let mut all = true;
+    end_pool_flows_within(runner, prefixes, START_DELETION_BUDGET).await
+}
+
+/// [`end_pool_flows`] within `budget`.
+pub async fn end_pool_flows_within<E: NftExecutor>(
+    runner: &E,
+    prefixes: &[(std::net::IpAddr, u8)],
+    budget: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + budget;
     for &(addr, len) in prefixes {
         // The same two commands the image's launcher runs as root.
         for filter in [
             FlowFilter::Prefix { addr, len },
             FlowFilter::DnatIn { v6: addr.is_ipv6() },
         ] {
-            if let Err(reason) = runner.end_flows(&filter).await {
-                tracing::warn!(error = %reason, "deleting the tunnel pool's flows at start failed");
-                all = false;
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    tracing::warn!(
+                        budget_secs = budget.as_secs(),
+                        "deleting the tunnel pool's flows at start did not finish within its budget"
+                    );
+                    return false;
+                }
+                match runner.end_flows_within(&filter, left).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(reason) => {
+                        tracing::warn!(error = %reason, "deleting the tunnel pool's flows at start failed");
+                        if tokio::time::Instant::now() >= deadline {
+                            return false;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
             }
         }
     }
-    all
+    true
+}
+
+/// The backend's flow worker, shared: the one caller of the `conntrack`
+/// tool for a process. [`NftablesBackend`] starts one; a deployer without
+/// that backend starts its own to clean released tunnel addresses. The
+/// worker stops when the last clone goes.
+#[derive(Clone)]
+pub struct FlowEnds {
+    shared: FlowQueue,
+    _guard: Arc<FlowWorkerGuard>,
+}
+
+impl std::fmt::Debug for FlowEnds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlowEnds").finish_non_exhaustive()
+    }
+}
+
+impl FlowEnds {
+    /// Probes the tool as this process and starts the worker under its
+    /// supervisor.
+    pub async fn start<E: NftExecutor + 'static>(runner: Arc<E>) -> Self {
+        let shared: FlowQueue = Arc::new(FlowShared::new());
+        if !runner.flow_tool_available().await {
+            shared.tool_available.store(false, Ordering::Relaxed);
+            tracing::warn!(
+                "conntrack cannot delete flows as this process (missing, or not permitted): stale flows are left to the forward guard and their own timeouts, no released tunnel address counts as cleaned, and the tool is tried again every minute"
+            );
+        }
+        tokio::spawn(supervise_flow_worker(runner, Arc::clone(&shared)));
+        Self {
+            _guard: Arc::new(FlowWorkerGuard(Arc::clone(&shared))),
+            shared,
+        }
+    }
+
+    /// Ends every flow of the released tunnel address `addr`, both
+    /// directions, in the lowest lane ([`Lane::Clean`]), and answers through
+    /// the receiver whether both deletions succeeded. `None` while the tool
+    /// cannot run. The caller keeps `addr` from every session until the
+    /// answer: a deletion running while a session holds the address would
+    /// end that session's flows.
+    #[must_use]
+    pub fn clean_address(&self, addr: Ipv4Addr) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        if !self.shared.tool_available.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (done, answer) = tokio::sync::oneshot::channel();
+        self.shared.cleans.lock().insert(
+            addr,
+            Cleaning {
+                left: 2,
+                done: Some(done),
+            },
+        );
+        self.shared.enqueue(
+            vec![FlowFilter::OrigHost(addr), FlowFilter::ReplyHost(addr)],
+            Lane::Clean,
+        );
+        Some(answer)
+    }
+
+    /// The state of the deletions, counts only.
+    #[must_use]
+    pub fn stats(&self) -> FlowEndStats {
+        let queue = self.shared.queue.lock();
+        FlowEndStats {
+            tool_available: self.shared.tool_available.load(Ordering::Relaxed),
+            worker_alive: self.shared.worker_alive.load(Ordering::Relaxed),
+            worker_restarts: self.shared.worker_restarts.load(Ordering::Relaxed),
+            waiting: queue.len(),
+            ended_total: queue.ended_total(),
+            abandoned_total: queue.abandoned_total(),
+            skipped_total: self.shared.skipped.load(Ordering::Relaxed),
+            resync_failures_total: self.shared.resync_failures.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Stops the backend's flow worker when the backend goes.
@@ -936,7 +1105,7 @@ impl Drop for WorkerAlive {
 /// only, never an address or a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlowEndStats {
-    /// Whether the `conntrack` tool answered at start.
+    /// Whether the `conntrack` tool answered its last probe.
     pub tool_available: bool,
     /// Whether the worker task runs.
     pub worker_alive: bool,
@@ -1010,15 +1179,34 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
         if shared.closed.load(Ordering::Relaxed) {
             return;
         }
+        if !shared.tool_available.load(Ordering::Relaxed) {
+            tokio::select! {
+                () = shared.wake.notified() => {}
+                () = tokio::time::sleep(crate::flows::REPROBE_INTERVAL) => {}
+            }
+            if shared.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            if runner.flow_tool_available().await {
+                shared.tool_available.store(true, Ordering::Relaxed);
+                tracing::info!("conntrack deletes flows as this process again");
+            }
+            continue;
+        }
         let job = {
             let now = clock();
             let mut queue = shared.queue.lock();
             queue.expire(now);
             queue.take(now)
         };
-        if let Some((id, filter)) = job {
+        if let Some((id, filter, lane)) = job {
             let outcome = runner.end_flows(&filter).await;
-            shared.queue.lock().finish(id, outcome.is_ok(), clock());
+            let finished = shared.queue.lock().finish(id, outcome.is_ok(), clock());
+            if lane == Lane::Clean
+                && let Some(addr) = filter.addr()
+            {
+                shared.cleaning_finished(addr, finished);
+            }
             match outcome {
                 Ok(_) => {
                     warned_failure = false;
@@ -1399,22 +1587,16 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         // every marked flow ends at start (doc 99, "Start-up"). The guard
         // already stops them from delivering, since this setup's sets are
         // empty; the deletion frees the kernel state.
-        let flows: FlowQueue = Arc::new(FlowShared::new());
-        if !runner.flow_tool_available().await {
-            flows.tool_available.store(false, Ordering::Relaxed);
-            tracing::warn!(
-                "conntrack cannot delete flows as this process (missing, or not permitted): stale flows are left to the forward guard, the address quarantine and their own timeouts"
-            );
-        }
-        tokio::spawn(supervise_flow_worker(
-            Arc::clone(&runner),
-            Arc::clone(&flows),
-        ));
-        flows.enqueue(vec![
-            FlowFilter::Marked(CT_MARK_MAPPED_SNAT),
-            FlowFilter::Marked(CT_MARK_MAPPED_DNAT),
-            FlowFilter::Marked(CT_MARK_HAIRPIN),
-        ]);
+        let flow_ends = FlowEnds::start(Arc::clone(&runner)).await;
+        let flows = Arc::clone(&flow_ends.shared);
+        flows.enqueue(
+            vec![
+                FlowFilter::Marked(CT_MARK_MAPPED_SNAT),
+                FlowFilter::Marked(CT_MARK_MAPPED_DNAT),
+                FlowFilter::Marked(CT_MARK_HAIRPIN),
+            ],
+            Lane::Reap,
+        );
         Ok(Self {
             allocator: Arc::new(Allocator::new()),
             runner,
@@ -1427,7 +1609,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             setup: setup.into(),
             guard_ips: Arc::new(parking_lot::Mutex::new(Vec::new())),
             consent: Arc::default(),
-            _flow_worker: FlowWorkerGuard(Arc::clone(&flows)),
+            flow_ends,
             flows,
             deleted: Arc::default(),
             sweeps: Arc::new(AtomicU64::new(0)),
@@ -1476,17 +1658,14 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
     /// The state of the kernel-flow deletions, counts only.
     #[must_use]
     pub fn flow_end_stats(&self) -> FlowEndStats {
-        let queue = self.flows.queue.lock();
-        FlowEndStats {
-            tool_available: self.flows.tool_available.load(Ordering::Relaxed),
-            worker_alive: self.flows.worker_alive.load(Ordering::Relaxed),
-            worker_restarts: self.flows.worker_restarts.load(Ordering::Relaxed),
-            waiting: queue.len(),
-            ended_total: queue.ended_total(),
-            abandoned_total: queue.abandoned_total(),
-            skipped_total: self.flows.skipped.load(Ordering::Relaxed),
-            resync_failures_total: self.flows.resync_failures.load(Ordering::Relaxed),
-        }
+        self.flow_ends.stats()
+    }
+
+    /// The backend's flow worker, for a deployer that cleans released tunnel
+    /// addresses ([`FlowEnds::clean_address`]) on the same worker.
+    #[must_use]
+    pub fn flow_ends(&self) -> FlowEnds {
+        self.flow_ends.clone()
     }
 
     /// Waits until no flow deletion waits nor runs, at most `within`.
@@ -1744,7 +1923,7 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
             let Some(alloc) = ops.allocator.current_for(client_ip, internal_port, proto) else {
                 return Ok(false);
             };
-            ops.release(&alloc).await?;
+            ops.release(&alloc, Lane::Release).await?;
             ops.note_deleted(client_ip, internal_port, proto, now);
             Ok(true)
         }
@@ -1794,7 +1973,7 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
         let alloc = alloc.clone();
         async move {
             let _operation = operations.lock().await;
-            ops.release(&alloc).await
+            ops.release(&alloc, Lane::Reap).await
         }
     }
 
@@ -1824,7 +2003,7 @@ impl<E: NftExecutor + 'static> PortForwardingBackend for NftablesBackend<E> {
                 // renewal from the mapped socket.
                 ops.note_consent(&alloc, false);
                 if let Err(reason) = ops
-                    .install(&[], Some(KernelMapping::of(&alloc, false)))
+                    .install(&[], Some(KernelMapping::of(&alloc, false)), Lane::Reap)
                     .await
                 {
                     ops.forget_consent(&alloc);
@@ -1920,12 +2099,12 @@ impl<E: NftExecutor> Ops<E> {
 
     /// Queues the deletions of the flows a committed change removed or
     /// rewrote: `removed` left the kernel, `added` entered it.
-    fn end(&self, removed: &[KernelMapping], added: &[KernelMapping]) {
+    fn end(&self, removed: &[KernelMapping], added: &[KernelMapping], lane: Lane) {
         for mapping in added {
             self.flows.revive(mapping, self.public_ip);
         }
         self.flows
-            .enqueue(transition_ends(removed, added, self.public_ip));
+            .enqueue(transition_ends(removed, added, self.public_ip), lane);
     }
 
     /// Whether `alloc`, the allocator's current grant, carries the rewrite.
@@ -1999,7 +2178,7 @@ impl<E: NftExecutor> Ops<E> {
                 match self.runner.run_script(&script).await {
                     Ok(()) => {
                         *self.kernel.lock() = desired.clone();
-                        self.end(&before, &desired);
+                        self.end(&before, &desired, Lane::Reap);
                         self.flows.resync_outcome(None);
                         return Ok(());
                     }
@@ -2020,7 +2199,7 @@ impl<E: NftExecutor> Ops<E> {
             if self.runner.run_script(&script).await.is_ok() {
                 let gone: HashSet<KernelMapping> = unconfirmed.iter().copied().collect();
                 self.kernel.lock().retain(|m| !gone.contains(m));
-                self.end(&unconfirmed, &[]);
+                self.end(&unconfirmed, &[], Lane::Reap);
                 return Ok(());
             }
             unconfirmed
@@ -2108,7 +2287,7 @@ impl<E: NftExecutor> Ops<E> {
             // install: a rebuild on the way must not find it in the
             // allocator. The evicted mappings still leave the kernel.
             self.release_grant(alloc);
-            let _ = self.install(&outcome.evicted, None).await;
+            let _ = self.install(&outcome.evicted, None, Lane::Change).await;
             return Err(NatPmpError::Backend(
                 "too many removals have not applied; refusing new mappings until a sweep clears them"
                     .into(),
@@ -2118,7 +2297,7 @@ impl<E: NftExecutor> Ops<E> {
             self.note_consent(alloc, rewrite);
             KernelMapping::of(alloc, rewrite)
         });
-        match self.install(&outcome.evicted, granted).await {
+        match self.install(&outcome.evicted, granted, Lane::Change).await {
             Ok(()) => outcome.result,
             Err(reason) => {
                 let alloc = outcome.result?;
@@ -2149,6 +2328,7 @@ impl<E: NftExecutor> Ops<E> {
         &self,
         evicted: &[Allocation],
         granted: Option<KernelMapping>,
+        lane: Lane,
     ) -> Result<(), String> {
         let (replaced, script) = {
             let mut held = self.kernel.lock();
@@ -2187,7 +2367,7 @@ impl<E: NftExecutor> Ops<E> {
                     held.push(g);
                 }
             }
-            self.end(&replaced, granted.as_slice());
+            self.end(&replaced, granted.as_slice(), lane);
             return Ok(());
         };
         if self.table_missing().await && self.rebuild().await.is_ok() {
@@ -2212,7 +2392,7 @@ impl<E: NftExecutor> Ops<E> {
     /// elements that back no current allocation, and never releases the
     /// slot's current holder. Once the removal applied, its flows are queued
     /// for deletion.
-    async fn release(&self, alloc: &Allocation) -> Result<(), NatPmpError> {
+    async fn release(&self, alloc: &Allocation, lane: Lane) -> Result<(), NatPmpError> {
         let current = self
             .allocator
             .snapshot_active()
@@ -2242,7 +2422,7 @@ impl<E: NftExecutor> Ops<E> {
                 // through BEFORE the rebuild, which must not reinstall a
                 // mapping its client deleted or never received.
                 self.kernel.lock().retain(|m| !targets.contains(m));
-                self.end(&targets, &[]);
+                self.end(&targets, &[], lane);
                 if is_current {
                     self.release_grant(alloc);
                 }
@@ -2250,7 +2430,7 @@ impl<E: NftExecutor> Ops<E> {
                 return Ok(());
             }
             self.kernel.lock().retain(|m| !targets.contains(m));
-            self.end(&targets, &[]);
+            self.end(&targets, &[], lane);
         }
         if is_current {
             self.release_grant(alloc);
@@ -2268,7 +2448,7 @@ impl<E: NftExecutor> Ops<E> {
         {
             Ok(()) => {
                 self.kernel.lock().retain(|k| k != m);
-                self.end(std::slice::from_ref(m), &[]);
+                self.end(std::slice::from_ref(m), &[], Lane::Reap);
                 true
             }
             Err(stderr) => {
@@ -2319,7 +2499,7 @@ impl<E: NftExecutor> Ops<E> {
         match self.runner.run_script(&script).await {
             Ok(()) => {
                 let before = std::mem::replace(&mut *self.kernel.lock(), mappings.clone());
-                self.end(&before, &mappings);
+                self.end(&before, &mappings, Lane::Reap);
                 tracing::warn!("the NAT-PMP table was missing; rebuilt from the recorded mappings");
                 Ok(())
             }
@@ -2532,6 +2712,21 @@ impl NftExecutor for ShellNftExecutor {
                 .map_err(|e| NatPmpError::Backend(format!("failed to spawn conntrack: {e}")))?;
             command.args(&args);
             run_conntrack_command(command, crate::flows::CONNTRACK_COMMAND_TIMEOUT).await
+        }
+    }
+
+    fn end_flows_within(
+        &self,
+        filter: &FlowFilter,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<usize, NatPmpError>> + Send {
+        let args = crate::flows::conntrack_args(filter);
+        async move {
+            let mut command = warrenguard_systool::SystemTool::Conntrack
+                .tokio_command()
+                .map_err(|e| NatPmpError::Backend(format!("failed to spawn conntrack: {e}")))?;
+            command.args(&args);
+            run_conntrack_command(command, timeout).await
         }
     }
 

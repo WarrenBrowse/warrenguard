@@ -2142,7 +2142,11 @@ fn changed_element(filter: &FlowFilter) -> Option<(String, String, bool)> {
             format!("{addr} . {port}"),
             via.is_none(),
         )),
-        FlowFilter::Marked(_) | FlowFilter::Prefix { .. } | FlowFilter::DnatIn { .. } => None,
+        FlowFilter::Marked(_)
+        | FlowFilter::Prefix { .. }
+        | FlowFilter::DnatIn { .. }
+        | FlowFilter::OrigHost(_)
+        | FlowFilter::ReplyHost(_) => None,
     }
 }
 
@@ -2730,4 +2734,258 @@ async fn at_ten_thousand_mappings_a_sweep_writes_nothing_and_a_resync_is_one_tra
         waited < call * 3,
         "the request waited {waited:?} behind a resync of 10 000 forwards"
     );
+}
+
+/// The mapping of `ip`'s socket 40 001 to public port `ext`, consenting.
+async fn consenting(b: &NftablesBackend<KernelModel>, ip: Ipv4Addr, ext: u16) -> Allocation {
+    b.allocate_from(from(ip, 40_001), Proto::Udp, 40_001, ext, LIFETIME)
+        .await
+        .expect("a consenting mapping")
+}
+
+/// Where `filter` was asked in the kernel's log, the first time.
+fn asked_at(kernel: &KernelModel, filter: &FlowFilter) -> usize {
+    kernel
+        .events()
+        .iter()
+        .position(|e| matches!(e, Event::End(f) if f == filter))
+        .unwrap_or_else(|| panic!("{filter:?} never ran"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reap_runs_before_every_consent_change_waiting_ahead_of_it() {
+    // Twenty clients withdraw their consent while the worker is busy (each
+    // call takes a second); then the reaper releases a departed client's
+    // forward. Its deletion runs next, not after the twenty.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let departed = consenting(&b, BOB, 61_000).await;
+    for i in 0..20u8 {
+        consenting(&b, Ipv4Addr::new(10, 66, 1, i), 60_000 + u16::from(i)).await;
+    }
+    settled(&b, &kernel).await;
+    *kernel.end_delay.lock() = Duration::from_secs(1);
+    for i in 0..20u8 {
+        b.allocate_from(
+            from(Ipv4Addr::new(10, 66, 1, i), 5_351),
+            Proto::Udp,
+            40_001,
+            60_000 + u16::from(i),
+            LIFETIME,
+        )
+        .await
+        .expect("consent withdrawn");
+    }
+    b.release(&departed).await.expect("reaped");
+    settled(&b, &kernel).await;
+    let reap = asked_at(&kernel, &forwarded(BOB, 40_001, 61_000));
+    let changes_before = kernel.events()[..reap]
+        .iter()
+        .rev()
+        .take_while(|e| matches!(e, Event::End(_)))
+        .count();
+    assert!(
+        changes_before <= 1,
+        "{changes_before} consent changes ran ahead of the reap"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reap_waiting_past_the_max_age_still_runs_while_the_tool_works() {
+    // Twenty reaps of ten seconds each: the last waits about 200 s, past the
+    // 120 s that abandon a client's change, and still runs.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let mut held = Vec::new();
+    for i in 0..20u8 {
+        held.push(consenting(&b, Ipv4Addr::new(10, 66, 2, i), 60_100 + u16::from(i)).await);
+    }
+    settled(&b, &kernel).await;
+    kernel.clear_ends();
+    *kernel.end_delay.lock() = Duration::from_secs(10);
+    let t0 = tokio::time::Instant::now();
+    for alloc in &held {
+        b.release(alloc).await.expect("reaped");
+    }
+    settled(&b, &kernel).await;
+    assert!(
+        t0.elapsed() > warrenguard_natpmp_server::flows::MAX_AGE,
+        "{:?}",
+        t0.elapsed()
+    );
+    let last = held.last().expect("twenty");
+    assert!(
+        kernel
+            .ends()
+            .contains(&forwarded(last.internal_ip, 40_001, last.external_port)),
+        "the last reap ran"
+    );
+    assert_eq!(b.flow_end_stats().abandoned_total, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_missing_at_start_is_tried_again_and_cleaning_resumes() {
+    let kernel = KernelModel::new();
+    *kernel.tool_missing.lock() = true;
+    let b = backend(&kernel).await;
+    let ends = b.flow_ends();
+    assert!(!ends.stats().tool_available);
+    assert!(
+        ends.clean_address(ALICE).is_none(),
+        "no cleaning while the tool cannot run"
+    );
+    *kernel.tool_missing.lock() = false;
+    tokio::time::sleep(warrenguard_natpmp_server::flows::REPROBE_INTERVAL + Duration::from_secs(1))
+        .await;
+    assert!(ends.stats().tool_available, "tried again");
+    let answer = ends.clean_address(ALICE).expect("cleaning resumes");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(600), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered"),
+        "both deletions ran"
+    );
+    let ran = kernel.ends();
+    assert!(ran.contains(&FlowFilter::OrigHost(ALICE)), "{ran:?}");
+    assert!(ran.contains(&FlowFilter::ReplyHost(ALICE)), "{ran:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleaning_whose_deletion_keeps_failing_answers_no() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    *kernel.end_fail_all.lock() = true;
+    let answer = b
+        .flow_ends()
+        .clean_address(ALICE)
+        .expect("the tool answered");
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(600), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleaning_waits_for_every_other_deletion() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    let departed = consenting(&b, BOB, 61_000).await;
+    settled(&b, &kernel).await;
+    *kernel.end_delay.lock() = Duration::from_secs(1);
+    let answer = b
+        .flow_ends()
+        .clean_address(ALICE)
+        .expect("the tool answered");
+    b.allocate_from(from(BOB, 5_351), Proto::Udp, 40_001, 61_000, LIFETIME)
+        .await
+        .expect("consent withdrawn");
+    b.release(&departed).await.expect("reaped");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(600), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    );
+    // The worker may have taken the first cleaning filter before the others
+    // were queued; the cleaning ends only after all of them.
+    let clean = asked_at(&kernel, &FlowFilter::OrigHost(ALICE))
+        .max(asked_at(&kernel, &FlowFilter::ReplyHost(ALICE)));
+    let others = kernel
+        .events()
+        .iter()
+        .filter(|e| matches!(e, Event::End(f) if f.addr() == Some(BOB)))
+        .count();
+    let others_before = kernel.events()[..clean]
+        .iter()
+        .filter(|e| matches!(e, Event::End(f) if f.addr() == Some(BOB)))
+        .count();
+    assert!(others >= 2, "a withdrawal and a reap");
+    assert_eq!(
+        others_before,
+        others,
+        "the cleaning ended ahead of {} deletions",
+        others - others_before
+    );
+}
+
+/// An executor whose deletions report scripted counts, then 0, each after
+/// `pause` of real time.
+struct Counts {
+    left: Mutex<std::collections::VecDeque<Result<usize, ()>>>,
+    asked: Mutex<Vec<FlowFilter>>,
+    pause: Duration,
+}
+
+impl Counts {
+    fn new(counts: impl IntoIterator<Item = Result<usize, ()>>, pause: Duration) -> Self {
+        Self {
+            left: Mutex::new(counts.into_iter().collect()),
+            asked: Mutex::new(Vec::new()),
+            pause,
+        }
+    }
+}
+
+impl NftExecutor for Counts {
+    async fn run_script(&self, _script: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn end_flows(
+        &self,
+        filter: &FlowFilter,
+    ) -> impl std::future::Future<Output = Result<usize, NatPmpError>> + Send {
+        self.asked.lock().push(*filter);
+        let next = self.left.lock().pop_front().unwrap_or(Ok(0));
+        let pause = self.pause;
+        async move {
+            tokio::time::sleep(pause).await;
+            next.map_err(|()| NatPmpError::Backend("conntrack timed out".into()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_start_up_deletion_repeats_each_filter_until_the_tool_reports_nothing_left() {
+    let pool = [(std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)), 16)];
+    let nft = Counts::new([Ok(500), Err(()), Ok(7), Ok(0), Ok(3)], Duration::ZERO);
+    assert!(
+        warrenguard_natpmp_server::nftables::end_pool_flows_within(
+            &nft,
+            &pool,
+            Duration::from_secs(10)
+        )
+        .await
+    );
+    let prefix = FlowFilter::Prefix {
+        addr: pool[0].0,
+        len: 16,
+    };
+    let dnat = FlowFilter::DnatIn { v6: false };
+    assert_eq!(
+        *nft.asked.lock(),
+        [prefix, prefix, prefix, prefix, dnat, dnat],
+        "500, a call cut short, 7, then nothing; 3, then nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_start_up_deletion_stops_at_its_budget_and_says_so() {
+    let pool = [(std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)), 16)];
+    let nft = Counts::new(std::iter::repeat_n(Ok(1), 1_000), Duration::from_millis(20));
+    let started = std::time::Instant::now();
+    assert!(
+        !warrenguard_natpmp_server::nftables::end_pool_flows_within(
+            &nft,
+            &pool,
+            Duration::from_millis(200)
+        )
+        .await,
+        "a table that never empties within the budget is not cleared"
+    );
+    assert!(started.elapsed() < Duration::from_millis(400));
 }

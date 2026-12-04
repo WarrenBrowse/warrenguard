@@ -16,9 +16,13 @@
 //! that change removed or rewrote, and returns: no NAT-PMP request waits on a
 //! table walk. One worker per backend ([`crate::nftables::NftablesBackend`]
 //! starts it, in both modes) is the only caller of the `conntrack` tool. It
-//! serves the waiting addresses in turn, one call at a time, so a client that
-//! changes its mappings in a loop delays another client's deletion by at most
-//! one call per address waiting ahead of it.
+//! serves the waiting filters by [`Lane`], the highest first: what a reap or a
+//! sweep removed, then what a client deleted, then what a client's change
+//! rewrote, then the cleaning of a tunnel address before it serves another
+//! key. Within a lane it serves the waiting addresses in turn, one call at a
+//! time, so a client that changes its mappings in a loop delays another
+//! client's deletion in the same lane by at most one call per address waiting
+//! ahead of it, and never delays a reap.
 //!
 //! Every filter names the requester's own tunnel address, which the engine's
 //! inner-source check has already proven, and no filter is wider than the
@@ -84,6 +88,42 @@ pub enum FlowFilter {
         /// IPv6 rather than IPv4.
         v6: bool,
     },
+    /// Every flow a tunnel address originated: its masqueraded flows, and the
+    /// hairpins it opened. With [`FlowFilter::ReplyHost`], what cleans a
+    /// released address before it serves another key.
+    OrigHost(Ipv4Addr),
+    /// Every flow whose replies come from a tunnel address: what reached it
+    /// through a forward, and the hairpins into its forwards.
+    ReplyHost(Ipv4Addr),
+}
+
+/// The priority of a queued filter, the highest first. A filter waits behind
+/// every ready filter of a higher lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Lane {
+    /// What the exit removed on its own: a reaped or expired mapping, a
+    /// resync, a rebuild, the start's marked flows. Never abandoned for its
+    /// age, only after [`MAX_ATTEMPTS`] failed calls: the address it names
+    /// is a departed client's.
+    Reap,
+    /// What a client deleted.
+    Release,
+    /// What a client's change rewrote: consent given or withdrawn, a new
+    /// public port, a refresh. A client controls how many it makes, within
+    /// its request budget.
+    Change,
+    /// The cleaning of a released tunnel address before another key gets it
+    /// ([`FlowFilter::OrigHost`], [`FlowFilter::ReplyHost`]). Run only when
+    /// nothing else is ready, and, like a reap, never abandoned for its age.
+    Clean,
+}
+
+impl Lane {
+    /// Whether a filter of this lane is abandoned once it waited
+    /// [`MAX_AGE`].
+    fn ages_out(self) -> bool {
+        matches!(self, Self::Release | Self::Change)
+    }
 }
 
 impl FlowFilter {
@@ -92,7 +132,10 @@ impl FlowFilter {
     #[must_use]
     pub fn addr(&self) -> Option<Ipv4Addr> {
         match self {
-            Self::From { addr, .. } | Self::To { addr, .. } => Some(*addr),
+            Self::From { addr, .. }
+            | Self::To { addr, .. }
+            | Self::OrigHost(addr)
+            | Self::ReplyHost(addr) => Some(*addr),
             Self::Marked(_) | Self::Prefix { .. } | Self::DnatIn { .. } => None,
         }
     }
@@ -180,6 +223,12 @@ pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
         FlowFilter::Marked(mark) => {
             args.extend(["--mark".into(), format!("{mark:#010x}/{mark:#010x}")]);
         }
+        FlowFilter::OrigHost(addr) => {
+            args.extend(["--orig-src".into(), addr.to_string()]);
+        }
+        FlowFilter::ReplyHost(addr) => {
+            args.extend(["--reply-src".into(), addr.to_string()]);
+        }
     }
     args
 }
@@ -217,18 +266,23 @@ pub const PROBE: FlowFilter = FlowFilter::From {
 
 /// How many times one filter runs before it is abandoned.
 pub const MAX_ATTEMPTS: u32 = 5;
-/// How long a filter may wait, retries included, before it is abandoned.
+/// How long a filter of a [`Lane`] that ages out may wait, retries included,
+/// before it is abandoned.
 pub const MAX_AGE: Duration = Duration::from_secs(120);
-/// How many filters may wait for one address. A client changes a mapping at
-/// most at its request rate limit, and each change queues at most two
-/// filters, so a client within its limit never reaches this; a filter beyond
-/// it is abandoned at once.
+/// How many filters may wait for one address; a filter beyond it is
+/// abandoned at once. A client within its request budget (12 changes a
+/// minute) queues at most two filters per change, so up to 24 a minute, and
+/// a filter of its own waits up to [`MAX_AGE`]: a client that keeps changing
+/// its mappings while the worker is busy reaches this and loses its own
+/// excess, which the guard covers. No other client's filters count.
 pub const MAX_PENDING_PER_ADDRESS: usize = 32;
 /// The pause the worker takes after each call: at most this many table walks
 /// per second, exit-wide.
 pub const FLOW_END_SPACING: Duration = Duration::from_millis(250);
 /// Bound on one `conntrack` process.
 pub const CONNTRACK_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// While the tool cannot run, how often the worker tries it again.
+pub const REPROBE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The pause before the `attempt`-th retry: 1, 2, 4, 8 s.
 fn backoff(attempts: u32) -> Duration {
@@ -239,6 +293,7 @@ fn backoff(attempts: u32) -> Duration {
 struct Entry {
     id: u64,
     filter: FlowFilter,
+    lane: Lane,
     attempts: u32,
     queued_at: Instant,
     not_before: Instant,
@@ -286,11 +341,12 @@ impl FlowEndQueue {
         Self::default()
     }
 
-    /// Queues `filter`, unless a waiting filter already covers it; a waiting
-    /// filter it covers leaves the queue in its favour. A filter in flight is
-    /// never merged with: it may have walked past the entries this change
-    /// left.
-    pub fn push(&mut self, filter: FlowFilter, now: Instant) -> Pushed {
+    /// Queues `filter` in `lane`, unless a waiting filter already covers it;
+    /// a waiting filter it covers leaves the queue in its favour. Either way
+    /// the filter that stays takes the higher of the two lanes. A filter in
+    /// flight is never merged with: it may have walked past the entries this
+    /// change left.
+    pub fn push(&mut self, filter: FlowFilter, lane: Lane, now: Instant) -> Pushed {
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -301,6 +357,7 @@ impl FlowEndQueue {
             entry.attempts = 0;
             entry.queued_at = now;
             entry.not_before = entry.not_before.min(now);
+            entry.lane = entry.lane.min(lane);
             return Pushed::Coalesced;
         }
         if let Some(addr) = filter.addr()
@@ -314,12 +371,19 @@ impl FlowEndQueue {
             self.abandoned += 1;
             return Pushed::Abandoned;
         }
+        let lane = self
+            .entries
+            .iter()
+            .filter(|e| !e.in_flight && filter.covers(&e.filter))
+            .map(|e| e.lane)
+            .fold(lane, Lane::min);
         self.entries
             .retain(|e| e.in_flight || !filter.covers(&e.filter));
         self.next_id += 1;
         self.entries.push(Entry {
             id: self.next_id,
             filter,
+            lane,
             attempts: 0,
             queued_at: now,
             not_before: now,
@@ -328,10 +392,17 @@ impl FlowEndQueue {
         Pushed::Queued
     }
 
-    /// The next filter to run at `now`, marked in flight: the oldest ready
-    /// one of the next address in turn after the one served last.
-    pub fn take(&mut self, now: Instant) -> Option<(u64, FlowFilter)> {
-        let ready = |e: &&Entry| !e.in_flight && e.not_before <= now;
+    /// The next filter to run at `now`, marked in flight: in the highest lane
+    /// with a ready filter, the oldest ready one of the next address in turn
+    /// after the one served last.
+    pub fn take(&mut self, now: Instant) -> Option<(u64, FlowFilter, Lane)> {
+        let lane = self
+            .entries
+            .iter()
+            .filter(|e| !e.in_flight && e.not_before <= now)
+            .map(|e| e.lane)
+            .min()?;
+        let ready = |e: &&Entry| !e.in_flight && e.not_before <= now && e.lane == lane;
         let mut keys: Vec<Option<Ipv4Addr>> = self
             .entries
             .iter()
@@ -351,11 +422,13 @@ impl FlowEndQueue {
         let entry = self
             .entries
             .iter_mut()
-            .filter(|e| !e.in_flight && e.not_before <= now && e.filter.addr() == key)
+            .filter(|e| {
+                !e.in_flight && e.not_before <= now && e.lane == lane && e.filter.addr() == key
+            })
             .min_by_key(|e| e.id)?;
         entry.in_flight = true;
         self.last_served = Some(key);
-        Some((entry.id, entry.filter))
+        Some((entry.id, entry.filter, entry.lane))
     }
 
     /// Records the outcome of the run of `id` at `now`.
@@ -372,7 +445,7 @@ impl FlowEndQueue {
         entry.attempts += 1;
         entry.in_flight = false;
         if entry.attempts >= MAX_ATTEMPTS
-            || now.saturating_duration_since(entry.queued_at) >= MAX_AGE
+            || (entry.lane.ages_out() && now.saturating_duration_since(entry.queued_at) >= MAX_AGE)
         {
             self.entries.remove(at);
             self.abandoned += 1;
@@ -382,13 +455,15 @@ impl FlowEndQueue {
         Finished::Retry
     }
 
-    /// Abandons every waiting filter older than [`MAX_AGE`] at `now`, and
-    /// returns how many: a filter that never gets a turn still ends.
+    /// Abandons every waiting filter of a lane that ages out older than
+    /// [`MAX_AGE`] at `now`, and returns how many: a filter that never gets a
+    /// turn still ends. A reap or a cleaning waits for its turn.
     pub fn expire(&mut self, now: Instant) -> usize {
-        let (kept, gone): (Vec<Entry>, Vec<Entry>) = self
-            .entries
-            .drain(..)
-            .partition(|e| e.in_flight || now.saturating_duration_since(e.queued_at) < MAX_AGE);
+        let (kept, gone): (Vec<Entry>, Vec<Entry>) = self.entries.drain(..).partition(|e| {
+            e.in_flight
+                || !e.lane.ages_out()
+                || now.saturating_duration_since(e.queued_at) < MAX_AGE
+        });
         self.entries = kept;
         self.abandoned += gone.len() as u64;
         gone.len()
@@ -422,7 +497,13 @@ impl FlowEndQueue {
         self.entries
             .iter()
             .filter(|e| !e.in_flight)
-            .map(|e| e.not_before.min(e.queued_at + MAX_AGE))
+            .map(|e| {
+                if e.lane.ages_out() {
+                    e.not_before.min(e.queued_at + MAX_AGE)
+                } else {
+                    e.not_before
+                }
+            })
             .min()
     }
 
@@ -586,11 +667,11 @@ mod tests {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
         for ext in 60_000..60_000 + 20 {
-            assert_eq!(q.push(to(A, ext), now), Pushed::Queued);
-            assert_eq!(q.push(to(A, ext), now), Pushed::Coalesced);
+            assert_eq!(q.push(to(A, ext), Lane::Change, now), Pushed::Queued);
+            assert_eq!(q.push(to(A, ext), Lane::Change, now), Pushed::Coalesced);
         }
         let mut seen = Vec::new();
-        while let Some((id, f)) = q.take(now) {
+        while let Some((id, f, _)) = q.take(now) {
             seen.push(f);
             q.finish(id, true, now);
         }
@@ -623,10 +704,10 @@ mod tests {
             port: 40_002,
             via: Some(SocketAddrV4::new(PUBLIC, 60_002)),
         };
-        q.push(scoped, now);
-        q.push(other_socket, now);
-        q.push(wide, now);
-        assert_eq!(q.push(scoped, now), Pushed::Coalesced);
+        q.push(scoped, Lane::Change, now);
+        q.push(other_socket, Lane::Change, now);
+        q.push(wide, Lane::Change, now);
+        assert_eq!(q.push(scoped, Lane::Change, now), Pushed::Coalesced);
         assert_eq!(q.len(), 2, "{q:?}");
     }
 
@@ -634,8 +715,8 @@ mod tests {
     fn a_filter_in_flight_keeps_its_address_named_until_it_succeeds() {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), now);
-        let (id, _) = q.take(now).expect("ready");
+        q.push(to(A, 60_001), Lane::Change, now);
+        let (id, _, _) = q.take(now).expect("ready");
         assert!(
             q.names_address(A),
             "while the deletion runs the stale flow may still exist: the address stays claimed"
@@ -649,16 +730,16 @@ mod tests {
     fn a_failing_filter_backs_off_then_is_abandoned_and_frees_its_address() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), t0);
+        q.push(to(A, 60_001), Lane::Change, t0);
         let mut now = t0;
         for attempt in 1..MAX_ATTEMPTS {
-            let (id, _) = q.take(now).expect("ready");
+            let (id, _, _) = q.take(now).expect("ready");
             assert_eq!(q.finish(id, false, now), Finished::Retry);
             assert!(q.take(now).is_none(), "attempt {attempt} backs off");
             assert!(q.names_address(A));
             now = q.next_ready_at().expect("waits");
         }
-        let (id, _) = q.take(now).expect("last attempt");
+        let (id, _, _) = q.take(now).expect("last attempt");
         assert_eq!(q.finish(id, false, now), Finished::Abandoned);
         assert!(!q.names_address(A));
         assert_eq!(q.abandoned_total(), 1);
@@ -668,7 +749,7 @@ mod tests {
     fn a_filter_older_than_the_bound_is_abandoned_even_without_a_turn() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), t0);
+        q.push(to(A, 60_001), Lane::Change, t0);
         assert_eq!(q.expire(t0 + MAX_AGE - Duration::from_secs(1)), 0);
         assert_eq!(q.expire(t0 + MAX_AGE), 1);
         assert!(!q.names_address(A));
@@ -680,12 +761,15 @@ mod tests {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
         for i in 0..MAX_PENDING_PER_ADDRESS {
-            assert_eq!(q.push(to(A, 60_000 + i as u16), now), Pushed::Queued);
+            assert_eq!(
+                q.push(to(A, 60_000 + i as u16), Lane::Change, now),
+                Pushed::Queued
+            );
         }
-        assert_eq!(q.push(to(A, 61_000), now), Pushed::Abandoned);
+        assert_eq!(q.push(to(A, 61_000), Lane::Change, now), Pushed::Abandoned);
         assert_eq!(q.abandoned_total(), 1);
         assert_eq!(
-            q.push(to(B, 61_000), now),
+            q.push(to(B, 61_000), Lane::Change, now),
             Pushed::Queued,
             "another address is not affected"
         );
@@ -696,12 +780,12 @@ mod tests {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
         for i in 0..20 {
-            q.push(to(A, 60_000 + i), now);
+            q.push(to(A, 60_000 + i), Lane::Change, now);
         }
-        q.push(to(B, 61_000), now);
+        q.push(to(B, 61_000), Lane::Change, now);
         let mut order = Vec::new();
         for _ in 0..3 {
-            let (id, f) = q.take(now).expect("ready");
+            let (id, f, _) = q.take(now).expect("ready");
             order.push(f.addr());
             q.finish(id, true, now);
         }
@@ -715,14 +799,17 @@ mod tests {
     fn a_change_merged_into_a_failing_entry_restarts_its_budget() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), t0);
+        q.push(to(A, 60_001), Lane::Change, t0);
         for _ in 1..MAX_ATTEMPTS {
-            let (id, _) = q.take(q.next_ready_at().expect("waits")).expect("ready");
+            let (id, _, _) = q.take(q.next_ready_at().expect("waits")).expect("ready");
             q.finish(id, false, t0);
         }
         let later = t0 + Duration::from_secs(100);
-        assert_eq!(q.push(to(A, 60_001), later), Pushed::Coalesced);
-        let (id, _) = q.take(later).expect("ready at once");
+        assert_eq!(
+            q.push(to(A, 60_001), Lane::Change, later),
+            Pushed::Coalesced
+        );
+        let (id, _, _) = q.take(later).expect("ready at once");
         assert_eq!(
             q.finish(id, false, later),
             Finished::Retry,
@@ -739,7 +826,7 @@ mod tests {
     fn a_filter_whose_worker_died_waits_again() {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), now);
+        q.push(to(A, 60_001), Lane::Change, now);
         q.take(now).expect("in flight");
         q.requeue_in_flight(now);
         assert!(q.names_address(A));
@@ -767,5 +854,106 @@ mod tests {
             ["-D", "-f", "ipv6", "--dst-nat"]
         );
         assert_eq!(v4.addr(), None, "it claims no address");
+    }
+
+    #[test]
+    fn a_released_address_is_cleaned_by_its_source_and_by_its_replies() {
+        assert_eq!(
+            conntrack_args(&FlowFilter::OrigHost(A)),
+            ["-D", "--orig-src", "10.66.0.42"]
+        );
+        assert_eq!(
+            conntrack_args(&FlowFilter::ReplyHost(A)),
+            ["-D", "--reply-src", "10.66.0.42"]
+        );
+        assert_eq!(
+            FlowFilter::OrigHost(A).addr(),
+            Some(A),
+            "it claims the address"
+        );
+    }
+
+    #[test]
+    fn the_lanes_run_reap_release_change_clean_whatever_waits_ahead() {
+        let now = Instant::now();
+        let mut q = FlowEndQueue::new();
+        for i in 0..20u8 {
+            let attacker = Ipv4Addr::new(10, 66, 1, i);
+            q.push(to(attacker, 60_000), Lane::Change, now);
+        }
+        q.push(FlowFilter::OrigHost(B), Lane::Clean, now);
+        q.push(to(A, 61_000), Lane::Release, now);
+        q.push(to(B, 62_000), Lane::Reap, now);
+        let (id, f, lane) = q.take(now).expect("ready");
+        assert_eq!((f, lane), (to(B, 62_000), Lane::Reap));
+        q.finish(id, true, now);
+        let (id, f, lane) = q.take(now).expect("ready");
+        assert_eq!((f, lane), (to(A, 61_000), Lane::Release));
+        q.finish(id, true, now);
+        for _ in 0..20 {
+            let (id, _, lane) = q.take(now).expect("ready");
+            assert_eq!(lane, Lane::Change);
+            q.finish(id, true, now);
+        }
+        let (_, f, lane) = q.take(now).expect("ready");
+        assert_eq!((f, lane), (FlowFilter::OrigHost(B), Lane::Clean));
+    }
+
+    #[test]
+    fn a_reap_and_a_cleaning_wait_for_their_turn_however_long_while_changes_age_out() {
+        let t0 = Instant::now();
+        let mut q = FlowEndQueue::new();
+        q.push(to(A, 60_001), Lane::Reap, t0);
+        q.push(FlowFilter::OrigHost(B), Lane::Clean, t0);
+        q.push(to(B, 60_002), Lane::Change, t0);
+        q.push(to(B, 60_003), Lane::Release, t0);
+        let late = t0 + MAX_AGE * 10;
+        assert_eq!(q.expire(late), 2, "the change and the release aged out");
+        let (id, f, _) = q.take(late).expect("the reap still waits");
+        assert_eq!(f, to(A, 60_001));
+        q.finish(id, true, late);
+        let (_, f, _) = q.take(late).expect("the cleaning still waits");
+        assert_eq!(f, FlowFilter::OrigHost(B));
+    }
+
+    #[test]
+    fn a_reap_that_keeps_failing_is_abandoned_after_its_attempts() {
+        let t0 = Instant::now();
+        let mut q = FlowEndQueue::new();
+        q.push(to(A, 60_001), Lane::Reap, t0);
+        let mut now = t0 + MAX_AGE * 2;
+        for attempt in 1..MAX_ATTEMPTS {
+            let (id, _, _) = q.take(now).expect("ready");
+            assert_eq!(
+                q.finish(id, false, now),
+                Finished::Retry,
+                "attempt {attempt}"
+            );
+            now = q.next_ready_at().expect("waits");
+        }
+        let (id, _, _) = q.take(now).expect("last attempt");
+        assert_eq!(q.finish(id, false, now), Finished::Abandoned);
+    }
+
+    #[test]
+    fn a_change_covered_by_a_reap_takes_the_reap_s_lane() {
+        let now = Instant::now();
+        let mut q = FlowEndQueue::new();
+        let wide = FlowFilter::From {
+            proto: Proto::Udp,
+            addr: A,
+            port: 40_001,
+            via: None,
+        };
+        let scoped = FlowFilter::From {
+            proto: Proto::Udp,
+            addr: A,
+            port: 40_001,
+            via: Some(SocketAddrV4::new(PUBLIC, 60_001)),
+        };
+        q.push(scoped, Lane::Reap, now);
+        q.push(wide, Lane::Change, now);
+        let (_, f, lane) = q.take(now).expect("ready");
+        assert_eq!((f, lane), (wide, Lane::Reap));
     }
 }
