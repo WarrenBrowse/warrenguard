@@ -953,7 +953,8 @@ pub const START_DELETION_BUDGET: Duration = Duration::from_secs(90);
 /// process, and returns whether nothing of them is left. Each filter is
 /// repeated until the tool reports that it deleted nothing, all within
 /// [`START_DELETION_BUDGET`]: a call cut short by its bound, on a table the
-/// previous process filled, is run again. A deployer calls it once at
+/// previous process filled, is run again. A tool that is missing or refused
+/// ends it at once: the pool then serves without waiting. A deployer calls it once at
 /// start, before its address pool hands out a first address, beside the
 /// backend's own deletion of the marked flows: the previous process's flows
 /// follow the addresses, and only then is an address never held by this
@@ -966,7 +967,9 @@ pub async fn end_pool_flows<E: NftExecutor>(
     end_pool_flows_within(runner, prefixes, START_DELETION_BUDGET).await
 }
 
-/// [`end_pool_flows`] within `budget`.
+/// [`end_pool_flows`] within `budget`. Only a call cut short by its bound
+/// ([`crate::flows::CONNTRACK_TIMED_OUT`]) is run again; any other failure
+/// ends the deletion at once.
 pub async fn end_pool_flows_within<E: NftExecutor>(
     runner: &E,
     prefixes: &[(std::net::IpAddr, u8)],
@@ -991,12 +994,15 @@ pub async fn end_pool_flows_within<E: NftExecutor>(
                 match runner.end_flows_within(&filter, left).await {
                     Ok(0) => break,
                     Ok(_) => {}
+                    // A walk cut short by its bound deleted part of the
+                    // table: run it again with what is left of the budget.
+                    Err(NatPmpError::Backend(reason))
+                        if reason == crate::flows::CONNTRACK_TIMED_OUT => {}
+                    // A tool missing or refused will not do better: the pool
+                    // serves at once with the fallback.
                     Err(reason) => {
                         tracing::warn!(error = %reason, "deleting the tunnel pool's flows at start failed");
-                        if tokio::time::Instant::now() >= deadline {
-                            return false;
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        return false;
                     }
                 }
             }
@@ -2758,7 +2764,7 @@ async fn run_conntrack_command(
         .map_err(|e| NatPmpError::Backend(format!("failed to spawn conntrack: {e}")))?;
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
-        .map_err(|_| NatPmpError::Backend("conntrack timed out".to_string()))?
+        .map_err(|_| NatPmpError::Backend(crate::flows::CONNTRACK_TIMED_OUT.to_string()))?
         .map_err(|e| NatPmpError::Backend(format!("failed to wait for conntrack: {e}")))?;
     crate::flows::conntrack_outcome(&String::from_utf8_lossy(&output.stderr))
 }

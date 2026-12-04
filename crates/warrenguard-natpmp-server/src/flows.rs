@@ -281,6 +281,9 @@ pub const MAX_PENDING_PER_ADDRESS: usize = 32;
 pub const FLOW_END_SPACING: Duration = Duration::from_millis(250);
 /// Bound on one `conntrack` process.
 pub const CONNTRACK_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The reason a `conntrack` call cut short by its bound reports: the one
+/// failure the start-up deletion runs again.
+pub const CONNTRACK_TIMED_OUT: &str = "conntrack timed out";
 /// While the tool cannot run, how often the worker tries it again.
 pub const REPROBE_INTERVAL: Duration = Duration::from_secs(60);
 

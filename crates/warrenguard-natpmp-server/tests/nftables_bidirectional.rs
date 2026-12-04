@@ -2915,13 +2915,13 @@ async fn a_cleaning_waits_for_every_other_deletion() {
 /// An executor whose deletions report scripted counts, then 0, each after
 /// `pause` of real time.
 struct Counts {
-    left: Mutex<std::collections::VecDeque<Result<usize, ()>>>,
+    left: Mutex<std::collections::VecDeque<Result<usize, &'static str>>>,
     asked: Mutex<Vec<FlowFilter>>,
     pause: Duration,
 }
 
 impl Counts {
-    fn new(counts: impl IntoIterator<Item = Result<usize, ()>>, pause: Duration) -> Self {
+    fn new(counts: impl IntoIterator<Item = Result<usize, &'static str>>, pause: Duration) -> Self {
         Self {
             left: Mutex::new(counts.into_iter().collect()),
             asked: Mutex::new(Vec::new()),
@@ -2944,7 +2944,7 @@ impl NftExecutor for Counts {
         let pause = self.pause;
         async move {
             tokio::time::sleep(pause).await;
-            next.map_err(|()| NatPmpError::Backend("conntrack timed out".into()))
+            next.map_err(|reason| NatPmpError::Backend(reason.into()))
         }
     }
 }
@@ -2952,7 +2952,16 @@ impl NftExecutor for Counts {
 #[tokio::test]
 async fn the_start_up_deletion_repeats_each_filter_until_the_tool_reports_nothing_left() {
     let pool = [(std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)), 16)];
-    let nft = Counts::new([Ok(500), Err(()), Ok(7), Ok(0), Ok(3)], Duration::ZERO);
+    let nft = Counts::new(
+        [
+            Ok(500),
+            Err(warrenguard_natpmp_server::flows::CONNTRACK_TIMED_OUT),
+            Ok(7),
+            Ok(0),
+            Ok(3),
+        ],
+        Duration::ZERO,
+    );
     assert!(
         warrenguard_natpmp_server::nftables::end_pool_flows_within(
             &nft,
@@ -2988,4 +2997,29 @@ async fn the_start_up_deletion_stops_at_its_budget_and_says_so() {
         "a table that never empties within the budget is not cleared"
     );
     assert!(started.elapsed() < Duration::from_millis(400));
+}
+
+#[tokio::test]
+async fn a_start_up_deletion_the_tool_refuses_ends_at_once() {
+    // A host without the tool: the pool must serve at once, not after the
+    // budget.
+    let pool = [(std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)), 16)];
+    let nft = Counts::new(
+        std::iter::repeat_n(
+            Err("failed to spawn conntrack: system tool `conntrack` is not installed"),
+            100,
+        ),
+        Duration::ZERO,
+    );
+    let started = std::time::Instant::now();
+    assert!(
+        !warrenguard_natpmp_server::nftables::end_pool_flows_within(
+            &nft,
+            &pool,
+            Duration::from_secs(60)
+        )
+        .await
+    );
+    assert_eq!(nft.asked.lock().len(), 1, "asked once");
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
