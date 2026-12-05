@@ -2532,11 +2532,22 @@ struct Downlink {
     /// taking a share of the downlink hash, because its channel is open
     /// and would swallow every flow that landed on it.
     stale: Arc<AtomicBool>,
+    /// Set by a sticky-IP takeover re-check while this sender has carried
+    /// nothing at any level (no application datagram, no QUIC packet) since
+    /// a newcomer took its address, cleared as soon as it is heard again.
+    /// A replaced sender takes no new flow, and a flow it learned goes to
+    /// the first serving sender that carries it on its uplink; a flow no
+    /// one else carries stays with it.
+    replaced: Arc<AtomicBool>,
 }
 
 impl Downlink {
     fn is_stale(&self) -> bool {
         self.stale.load(Ordering::Relaxed)
+    }
+
+    fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Relaxed)
     }
 }
 
@@ -2564,6 +2575,7 @@ impl<A> RouteSlot<A> {
                 activity: None,
                 peer: None,
                 stale: Arc::new(AtomicBool::new(false)),
+                replaced: Arc::new(AtomicBool::new(false)),
             }],
             rr: std::sync::atomic::AtomicUsize::new(0),
             flows: HashMap::new(),
@@ -2581,7 +2593,23 @@ impl<A> RouteSlot<A> {
     /// existing entry is evicted (that flow then falls back to the hash
     /// until re-learned).
     fn note_flow(&mut self, key: u64, tx: &tokio::sync::mpsc::Sender<Vec<u8>>) {
-        if self.flows.contains_key(&key) {
+        if let Some(owner) = self.flows.get(&key) {
+            // A sender a newcomer replaced keeps a flow only until a serving
+            // sender carries it: the restarted client reusing its old
+            // 5-tuple (its forwarded port towards the same peer) gets its
+            // replies, not the connection it left behind.
+            let owner_replaced = self
+                .senders
+                .iter()
+                .any(|d| d.tx.same_channel(owner) && d.is_replaced());
+            let carrier_serves = self
+                .senders
+                .iter()
+                .any(|d| d.tx.same_channel(tx) && !d.is_replaced() && !d.is_stale());
+            if !(owner_replaced && carrier_serves) {
+                return;
+            }
+            self.flows.insert(key, tx.clone());
             return;
         }
         if self.flows.len() >= FLOW_TABLE_CAP_PER_IP
@@ -2603,6 +2631,8 @@ struct PredecessorSnapshot {
     activity_seen: u64,
     peer: Option<Arc<dyn PeerLiveness>>,
     peer_packets_seen: u64,
+    /// The predecessor's [`Downlink::replaced`], which each look publishes.
+    replaced: Arc<AtomicBool>,
 }
 
 /// The handles of one judgeable downlink sender, cloned out of the route
@@ -2773,6 +2803,7 @@ impl<A: std::hash::Hash + Eq + Copy> RouteTable<A> {
                 activity: None,
                 peer: None,
                 stale: Arc::new(AtomicBool::new(false)),
+                replaced: Arc::new(AtomicBool::new(false)),
             });
             tracing::debug!(
                 senders = slot.senders.len(),
@@ -2832,6 +2863,7 @@ impl<A: std::hash::Hash + Eq + Copy> RouteTable<A> {
                     activity_seen: a.load(Ordering::Relaxed),
                     peer: d.peer.clone(),
                     peer_packets_seen: d.peer.as_ref().map_or(0, |p| p.packets_from_peer()),
+                    replaced: d.replaced.clone(),
                 })
             })
             .collect()
@@ -2875,6 +2907,13 @@ impl<A: std::hash::Hash + Eq + Copy> RouteTable<A> {
             if let Some(reason) = reason {
                 self.unregister_if_owner(ip, &p.tx);
                 evicted.note(reason);
+            } else {
+                // Silent since the newcomer came, at both levels: out of the
+                // share of new flows until it is heard again. A live old
+                // session in a make-before-break swap still ACKs what it
+                // reads until its close, so it is never replaced before it.
+                p.replaced
+                    .store(app_silent && peer_silent, Ordering::Relaxed);
             }
             reason.is_none()
         });
@@ -3036,7 +3075,23 @@ impl<A: std::hash::Hash + Eq + Copy> RouteTable<A> {
                 // turning it into `no_route` drops.
                 let serving = slot.senders.iter().filter(|d| !d.is_stale()).count();
                 let use_all = serving == 0;
-                let pool = if use_all { n } else { serving };
+                // A new flow goes to a sender no newcomer replaced, while
+                // there is one: a replaced sender has been silent since its
+                // successor took the address, so its client is gone or no
+                // longer reads it.
+                let fresh = slot
+                    .senders
+                    .iter()
+                    .filter(|d| !d.is_stale() && !d.is_replaced())
+                    .count();
+                let skip_replaced = !use_all && fresh > 0;
+                let pool = if use_all {
+                    n
+                } else if skip_replaced {
+                    fresh
+                } else {
+                    serving
+                };
                 // Prefer the flow's learned owner, but only while it is
                 // still a serving sender under this IP; otherwise fall back
                 // to the hash so a departed or stale owner never
@@ -3061,7 +3116,9 @@ impl<A: std::hash::Hash + Eq + Copy> RouteTable<A> {
                         match slot
                             .senders
                             .iter()
-                            .filter(|d| use_all || !d.is_stale())
+                            .filter(|d| {
+                                use_all || !(d.is_stale() || (skip_replaced && d.is_replaced()))
+                            })
                             .nth(idx)
                         {
                             Some(d) => d.tx.clone(),
@@ -7934,6 +7991,176 @@ mod tests {
         assert!(
             rx_new.try_recv().is_err(),
             "the newcomer must not steal the live owner's reply"
+        );
+    }
+
+    /// Two senders on one address, the second a newcomer: the takeover the
+    /// re-check judges, and both senders' liveness handles.
+    struct Takeover {
+        router: MultihopTunRouter,
+        ip: Ipv4Addr,
+        old_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        old_activity: Arc<AtomicU64>,
+        old_quic: Arc<FakePeer>,
+        new_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        new_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        snapshot: Vec<PredecessorSnapshot>,
+    }
+
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+
+    impl Takeover {
+        /// The old sender carried the flow `REMOTE:443 <-> ip:40000` on its
+        /// uplink before the newcomer came.
+        fn new() -> Self {
+            let router = MultihopTunRouter::default();
+            let ip = Ipv4Addr::new(10, 66, 0, 177);
+            let (old_tx, old_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            let (new_tx, new_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            let old_activity = Arc::new(AtomicU64::new(7));
+            let old_quic = FakePeer::new();
+            router.register(ip, old_tx.clone());
+            router.attach_liveness(ip, &old_tx, old_activity.clone(), Some(old_quic.clone()));
+            router.note_uplink(&ipv4_tcp_full(ip, REMOTE, 40000, 443), &old_tx);
+            router.register(ip, new_tx.clone());
+            router.attach_liveness(
+                ip,
+                &new_tx,
+                Arc::new(AtomicU64::new(0)),
+                Some(FakePeer::new()),
+            );
+            let snapshot = router.snapshot_predecessors(ip, &new_tx);
+            assert_eq!(
+                snapshot.len(),
+                1,
+                "the old sender is the takeover's predecessor"
+            );
+            Self {
+                router,
+                ip,
+                old_rx,
+                old_activity,
+                old_quic,
+                new_tx,
+                new_rx,
+                snapshot,
+            }
+        }
+
+        /// One look of the re-check, before the window is over.
+        fn look(&mut self) {
+            let evicted = self
+                .router
+                .evict_stale_predecessors(self.ip, &mut self.snapshot, false);
+            assert_eq!(
+                evicted.total(),
+                0,
+                "nothing is evicted before the window ends"
+            );
+        }
+
+        /// `count` downlink packets of flows no uplink taught the exit.
+        fn new_flows(&self, count: u16) {
+            for port in 0..count {
+                self.router
+                    .dispatch(&ipv4_tcp_full(REMOTE, self.ip, 443, 50000 + port));
+            }
+        }
+
+        fn received(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> usize {
+            let mut n = 0;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        }
+    }
+
+    #[tokio::test]
+    async fn a_predecessor_silent_since_a_takeover_takes_no_new_flow_after_the_first_look() {
+        // A client killed without a close, or whose close was dropped, leaves
+        // its connections open at the exit. A successor of the same key placed
+        // on its address (a restart that names it, an overlap swap) shared
+        // every new flow and every ICMP reply with connections nobody read,
+        // until their 25 s idle timeout: about half the downlink lost
+        // (`round5/desk-twohop`, 2026-12-05). A predecessor that has sent
+        // nothing at any level since the newcomer came is out of the share at
+        // the re-check's first look.
+        let mut t = Takeover::new();
+
+        t.look();
+        t.new_flows(32);
+
+        assert_eq!(
+            Takeover::received(&mut t.old_rx),
+            0,
+            "no new flow may go to a sender silent since its successor came"
+        );
+        assert_eq!(Takeover::received(&mut t.new_rx), 32);
+    }
+
+    #[tokio::test]
+    async fn a_silent_predecessor_s_flow_goes_to_the_successor_that_carries_it() {
+        // The restarted client reuses its old 5-tuple (the same forwarded
+        // port towards the same peer): first-writer-wins kept the reply on
+        // the dead sender until the window ended.
+        let mut t = Takeover::new();
+        t.look();
+
+        t.router
+            .note_uplink(&ipv4_tcp_full(t.ip, REMOTE, 40000, 443), &t.new_tx);
+        t.router.dispatch(&ipv4_tcp_full(REMOTE, t.ip, 443, 40000));
+
+        assert_eq!(
+            Takeover::received(&mut t.new_rx),
+            1,
+            "the flow follows its carrier"
+        );
+        assert_eq!(Takeover::received(&mut t.old_rx), 0);
+    }
+
+    #[tokio::test]
+    async fn a_predecessor_still_acking_keeps_its_share_and_its_flow() {
+        // A make-before-break swap: the old session sends nothing of its own
+        // after the swap, but it still reads what the exit sends it (the
+        // client hands it to the new one until it closes the old one, about
+        // a second later) and ACKs it. It must lose nothing before its close.
+        let mut t = Takeover::new();
+        t.old_quic.packets.fetch_add(3, Ordering::Relaxed);
+
+        t.look();
+        t.new_flows(64);
+        t.router.dispatch(&ipv4_tcp_full(REMOTE, t.ip, 443, 40000));
+
+        assert!(
+            Takeover::received(&mut t.old_rx) > 1,
+            "a sender whose QUIC peer still speaks keeps its share of new flows and its own flow"
+        );
+        assert!(Takeover::received(&mut t.new_rx) > 0);
+    }
+
+    #[tokio::test]
+    async fn a_predecessor_silent_at_the_first_look_and_heard_again_takes_its_share_back() {
+        // Under idle cover a live bonded leg can be silent for many seconds
+        // after a sibling's setup: out of the share while it is, it must be
+        // back in it as soon as it speaks, and keep its learned flow
+        // throughout.
+        let mut t = Takeover::new();
+        t.look();
+        t.router.dispatch(&ipv4_tcp_full(REMOTE, t.ip, 443, 40000));
+        assert_eq!(
+            Takeover::received(&mut t.old_rx),
+            1,
+            "a learned flow no other sender carried stays with its owner"
+        );
+
+        t.old_activity.fetch_add(1, Ordering::Relaxed);
+        t.look();
+        t.new_flows(64);
+
+        assert!(
+            Takeover::received(&mut t.old_rx) > 0,
+            "a predecessor heard again takes new flows again"
         );
     }
 
