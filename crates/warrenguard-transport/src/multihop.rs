@@ -45,8 +45,8 @@ use warrenguard_multihop::{
 };
 #[cfg(feature = "pq-hpke")]
 use warrenguard_multihop::{
-    MULTIHOP_FRAME_V2_DATA_MAX_OVERHEAD, PqClientSession, XWingRecipientPublicKey, decode_frame_v2,
-    encode_frame_v2,
+    KemSuite, MULTIHOP_FRAME_V2_DATA_MAX_OVERHEAD, PqClientSession, XWingRecipientPublicKey,
+    decode_frame_v2, encode_frame_v2,
 };
 use warrenguard_socket_bypass::SocketBypass;
 use warrenguard_tcp_fallback::tls::connect_cover_tls;
@@ -1028,10 +1028,11 @@ impl MultiHopClient {
     /// Builds the identical obfuscated client transport config
     /// ([`warren_transport_config_client_with_gso`]) so the QUIC/TLS
     /// fingerprint is unchanged, then dials the PQ hybrid HPKE session.
-    /// `mlkem768_ek` and `require_pq` carry the same meaning as in
-    /// [`Self::connect_with_transport_config_pq`]: `require_pq` fails closed
-    /// on a bad ML-KEM key, otherwise falls back to the classical `/v1`
-    /// session over the same `exit_x25519_multihop_pubkey`.
+    /// `mlkem768_ek` and `min_suite` carry the same meaning as in
+    /// [`Self::connect_with_transport_config_pq`]: a bad ML-KEM key fails
+    /// closed under a [`KemSuite::XWing768`] floor, and falls back to the
+    /// classical `/v1` session over the same `exit_x25519_multihop_pubkey`
+    /// under a [`KemSuite::Dhkem`] one.
     ///
     /// # Errors
     ///
@@ -1043,7 +1044,7 @@ impl MultiHopClient {
         exit_id: ExitId,
         exit_x25519_multihop_pubkey: &[u8; 32],
         mlkem768_ek: &[u8],
-        require_pq: bool,
+        min_suite: KemSuite,
         operational_pubkey: &VerifyingKey,
         client_signing_key: &SigningKey,
         bind_addr: SocketAddr,
@@ -1055,7 +1056,7 @@ impl MultiHopClient {
             exit_id,
             exit_x25519_multihop_pubkey,
             mlkem768_ek,
-            require_pq,
+            min_suite,
             operational_pubkey,
             client_signing_key,
             bind_addr,
@@ -1126,17 +1127,18 @@ impl MultiHopClient {
     /// `mlkem768_ek` is the exit's raw ML-KEM-768 encapsulation key material
     /// (`warrenguard_multihop::MLKEM768_ENCAPS_KEY_LEN` bytes) read from its
     /// PQ-signed descriptor, typically via
-    /// [`warrenguard_multihop::negotiate_pq`]. `require_pq` decides the
-    /// failure mode when `mlkem768_ek` does not parse: `true` fails closed
-    /// (anti-downgrade); `false` falls back to the classical `/v1` session
-    /// over the same `exit_x25519_multihop_pubkey`. See
+    /// [`warrenguard_multihop::negotiate_seal_suite`]. `min_suite` decides
+    /// the failure mode when `mlkem768_ek` does not parse: above
+    /// [`KemSuite::Dhkem`] it fails closed (anti-downgrade); at
+    /// [`KemSuite::Dhkem`] it falls back to the classical `/v1` session over
+    /// the same `exit_x25519_multihop_pubkey`. See
     /// [`Self::from_established_connection_pq`] for the exact rule.
     ///
     /// # Errors
     ///
     /// Same as [`Self::connect_with_transport_config`], plus
     /// [`MultiHopError::Session`] wrapping the ML-KEM key-length failure
-    /// when `require_pq` is set.
+    /// when `min_suite` is above [`KemSuite::Dhkem`].
     #[cfg(feature = "pq-hpke")]
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_with_transport_config_pq(
@@ -1144,7 +1146,7 @@ impl MultiHopClient {
         exit_id: ExitId,
         exit_x25519_multihop_pubkey: &[u8; 32],
         mlkem768_ek: &[u8],
-        require_pq: bool,
+        min_suite: KemSuite,
         operational_pubkey: &VerifyingKey,
         _client_signing_key: &SigningKey,
         bind_addr: SocketAddr,
@@ -1167,7 +1169,7 @@ impl MultiHopClient {
             exit_id,
             exit_x25519_multihop_pubkey,
             mlkem768_ek,
-            require_pq,
+            min_suite,
             relay_auth_pubkey,
         )?;
         client.over_carrier = over_carrier;
@@ -1650,17 +1652,18 @@ impl MultiHopClient {
     /// half (the same key `/v1` uses as its HPKE recipient). Building the
     /// X-Wing recipient from `mlkem768_ek` can fail (wrong length, or an
     /// empty slice for an exit with no PQ key at all):
-    /// - `require_pq == true` propagates that failure (anti-downgrade:
-    ///   falling back silently would let a middlebox strip PQ from a client
-    ///   that demanded it).
-    /// - `require_pq == false` falls back to the classical `/v1` session
-    ///   over `exit_x25519_multihop_pubkey`, exactly as
+    /// - a `min_suite` above [`KemSuite::Dhkem`] propagates that failure
+    ///   (anti-downgrade: falling back silently would let a middlebox strip
+    ///   PQ from a client whose floor is post-quantum).
+    /// - a [`KemSuite::Dhkem`] floor falls back to the classical `/v1`
+    ///   session over `exit_x25519_multihop_pubkey`, exactly as
     ///   [`Self::from_established_connection`] would have built it.
     ///
     /// # Errors
     ///
-    /// [`MultiHopError::Session`] if `require_pq` and `mlkem768_ek` fails to
-    /// parse, or if building the selected HPKE session fails.
+    /// [`MultiHopError::Session`] if `min_suite` is above
+    /// [`KemSuite::Dhkem`] and `mlkem768_ek` fails to parse, or if building
+    /// the selected HPKE session fails.
     #[cfg(feature = "pq-hpke")]
     pub fn from_established_connection_pq(
         endpoint: Endpoint,
@@ -1668,7 +1671,7 @@ impl MultiHopClient {
         exit_id: ExitId,
         exit_x25519_multihop_pubkey: &[u8; 32],
         mlkem768_ek: &[u8],
-        require_pq: bool,
+        min_suite: KemSuite,
         relay_auth_pubkey: Option<WarrenPubkey>,
     ) -> Result<Self, MultiHopError> {
         match XWingRecipientPublicKey::from_descriptor_bytes(
@@ -1682,7 +1685,7 @@ impl MultiHopClient {
                 recipient,
                 relay_auth_pubkey,
             ),
-            Err(e) if require_pq => Err(MultiHopError::Session(e)),
+            Err(e) if min_suite > KemSuite::Dhkem => Err(MultiHopError::Session(e)),
             Err(_) => Self::from_established_connection(
                 endpoint,
                 conn,

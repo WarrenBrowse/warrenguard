@@ -32,6 +32,7 @@ use std::net::SocketAddr;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
+use warrenguard_suite::KemSuite;
 
 use crate::session::ExitId;
 use crate::{
@@ -162,11 +163,11 @@ pub enum ExitPkiError {
         got: usize,
     },
 
-    /// Anti-downgrade rejection: the client REQUIRED the post-quantum hybrid
-    /// seal, but the exit's signed descriptor advertises no valid ML-KEM key.
-    /// Falling back to classical here would let a middlebox strip PQ, so the
-    /// dial is refused instead.
-    #[error("pq required but the signed descriptor advertises no ML-KEM key (downgrade refused)")]
+    /// Anti-downgrade rejection: the client's seal floor is above every suite
+    /// the exit's signed descriptor offers (today: a post-quantum floor and no
+    /// valid signed ML-KEM key). Falling back to classical here would let a
+    /// middlebox strip PQ, so the dial is refused instead.
+    #[error("no suite the signed descriptor offers reaches the seal floor (downgrade refused)")]
     PqDowngrade,
 }
 
@@ -372,50 +373,39 @@ pub fn verify_exit_descriptor_pq(
         .map_err(|_| ExitPkiError::BadSignature)
 }
 
-/// Outcome of [`negotiate_pq`]: whether the post-quantum hybrid seal is used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PqAvailability {
-    /// The exit published a validly SIGNED ML-KEM-768 key; the client uses the
-    /// X-Wing hybrid seal and sets the `PQ_HPKE` wire feature bit.
-    Available,
-    /// The exit published no signed ML-KEM key and the client did not REQUIRE
-    /// PQ, so it uses the classical X25519 seal (exactly as production ships
-    /// today). The `PQ_HPKE` bit stays clear.
-    ClassicalFallback,
-}
-
-/// Decide whether to use the post-quantum hybrid seal against an exit, with
+/// The suite to seal a session to an exit with, at or above `min_suite`, with
 /// anti-downgrade protection.
 ///
-/// The decision is driven ONLY by the operational signature over the exit's
-/// ML-KEM key, never by an unauthenticated wire bit. If the descriptor carries a
-/// valid signed ML-KEM key, PQ is [`PqAvailability::Available`]. Otherwise:
-/// a client that set `require_pq` is being downgraded and the dial is REFUSED
-/// ([`ExitPkiError::PqDowngrade`]); a client that did not require PQ falls back
-/// to the classical seal ([`PqAvailability::ClassicalFallback`]).
+/// The exit offers [`KemSuite::Dhkem`] through its signed X25519 key, and
+/// [`KemSuite::XWing768`] too when its descriptor carries an ML-KEM key the
+/// operational signature covers. The decision reads ONLY that signature,
+/// never an unauthenticated wire bit, and returns the strongest offered suite
+/// at or above `min_suite`.
 ///
 /// A middlebox that clears the client's `PQ_HPKE` bit cannot force a downgrade:
-/// a `require_pq` client independently sees the signed ML-KEM key here and would
-/// detect the mismatch (it expects a PQ-sealed reply and refuses a classical
-/// one). A middlebox that strips the ML-KEM key from the descriptor invalidates
-/// the signature, so `verify_exit_descriptor_pq` fails and the `require_pq`
-/// client refuses.
+/// the client independently sees the signed ML-KEM key here, expects a
+/// PQ-sealed reply and refuses a classical one. A middlebox that strips the
+/// ML-KEM key from the descriptor invalidates the signature, so
+/// `verify_exit_descriptor_pq` fails and a client whose floor is
+/// [`KemSuite::XWing768`] refuses.
+///
+/// This decides what the descriptor offers; whether this build can seal the
+/// returned suite (the `pq-hpke` feature) is the dialler's concern.
 ///
 /// # Errors
-/// - [`ExitPkiError::PqDowngrade`] if `require_pq` is set but no valid signed
-///   ML-KEM key is present.
-pub fn negotiate_pq(
+/// - [`ExitPkiError::PqDowngrade`] if no offered suite reaches `min_suite`.
+pub fn negotiate_seal_suite(
     operational_pubkey: &VerifyingKey,
     descriptor: &ExitDescriptorSigned,
-    require_pq: bool,
-) -> Result<PqAvailability, ExitPkiError> {
-    if verify_exit_descriptor_pq(operational_pubkey, descriptor).is_ok() {
-        Ok(PqAvailability::Available)
-    } else if require_pq {
-        Err(ExitPkiError::PqDowngrade)
-    } else {
-        Ok(PqAvailability::ClassicalFallback)
-    }
+    min_suite: KemSuite,
+) -> Result<KemSuite, ExitPkiError> {
+    let pq_offered = verify_exit_descriptor_pq(operational_pubkey, descriptor).is_ok();
+    let offered = [
+        Some(KemSuite::Dhkem),
+        pq_offered.then_some(KemSuite::XWing768),
+    ];
+    KemSuite::strongest_offered_at_or_above(min_suite, offered.into_iter().flatten())
+        .ok_or(ExitPkiError::PqDowngrade)
 }
 
 mod hex_vec_opt {
@@ -817,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn pq_descriptor_verifies_and_negotiates_available() {
+    fn a_pq_descriptor_negotiates_xwing_at_either_floor() {
         let op = det_signing_key(0x42);
         let d = signed_pq(
             &op,
@@ -828,36 +818,39 @@ mod tests {
         );
         verify_exit_descriptor_pq(&op.verifying_key(), &d).expect("pq verify");
         assert_eq!(
-            negotiate_pq(&op.verifying_key(), &d, true).expect("negotiate required"),
-            PqAvailability::Available
+            negotiate_seal_suite(&op.verifying_key(), &d, KemSuite::XWing768)
+                .expect("negotiate at the xwing floor"),
+            KemSuite::XWing768
         );
         assert_eq!(
-            negotiate_pq(&op.verifying_key(), &d, false).expect("negotiate preferred"),
-            PqAvailability::Available
+            negotiate_seal_suite(&op.verifying_key(), &d, KemSuite::Dhkem)
+                .expect("negotiate at the dhkem floor"),
+            KemSuite::XWing768
         );
     }
 
-    /// Anti-downgrade: a client that REQUIRES PQ against an exit with no signed
-    /// ML-KEM key must refuse the dial, never silently fall back to classical.
+    /// Anti-downgrade: a client whose floor is X-Wing against an exit with no
+    /// signed ML-KEM key must refuse the dial, never fall back to classical.
     #[test]
-    fn negotiate_required_pq_without_mlkem_key_refuses_downgrade() {
+    fn an_xwing_floor_refuses_a_descriptor_without_an_mlkem_key() {
         let op = det_signing_key(0x42);
         let classical = signed_v2(&op, ExitId::from_bytes([0x11; 16]), [0x22; 32], true);
         assert!(classical.exit_mlkem768_pubkey.is_none());
-        let err = negotiate_pq(&op.verifying_key(), &classical, true)
-            .expect_err("required-pq client must refuse a non-PQ exit");
+        let err = negotiate_seal_suite(&op.verifying_key(), &classical, KemSuite::XWing768)
+            .expect_err("an xwing floor must refuse a non-PQ exit");
         assert!(matches!(err, ExitPkiError::PqDowngrade));
     }
 
-    /// A client that only PREFERS PQ falls back to classical when the exit has
-    /// no signed ML-KEM key.
+    /// A client whose floor is the classical suite seals classically when the
+    /// exit has no signed ML-KEM key.
     #[test]
-    fn negotiate_preferred_pq_without_mlkem_key_falls_back() {
+    fn a_dhkem_floor_falls_back_to_dhkem_without_an_mlkem_key() {
         let op = det_signing_key(0x42);
         let classical = signed_v2(&op, ExitId::from_bytes([0x11; 16]), [0x22; 32], false);
         assert_eq!(
-            negotiate_pq(&op.verifying_key(), &classical, false).expect("fallback"),
-            PqAvailability::ClassicalFallback
+            negotiate_seal_suite(&op.verifying_key(), &classical, KemSuite::Dhkem)
+                .expect("fallback"),
+            KemSuite::Dhkem
         );
     }
 
@@ -881,7 +874,7 @@ mod tests {
             Err(ExitPkiError::BadSignature)
         ));
         assert!(matches!(
-            negotiate_pq(&op.verifying_key(), &d, true),
+            negotiate_seal_suite(&op.verifying_key(), &d, KemSuite::XWing768),
             Err(ExitPkiError::PqDowngrade)
         ));
     }

@@ -333,7 +333,7 @@ impl LoopbackMultiHopPq {
 
 /// PQ (`/v2` X-Wing) twin of [`spawn_loopback_multihop`]: same bare RPK QUIC
 /// bootstrap, but the client is built via
-/// [`MultiHopClient::from_established_connection_pq`] (`require_pq = true`,
+/// [`MultiHopClient::from_established_connection_pq`] (an X-Wing floor,
 /// so a broken test fixture fails loudly instead of silently falling back to
 /// `/v1`) and the exit side is a [`PqExitSession`] derived from a
 /// deterministic X-Wing recipient keypair.
@@ -364,7 +364,7 @@ pub(crate) async fn spawn_loopback_multihop_pq(exit_id: ExitId) -> LoopbackMulti
             exit_id,
             &exit_x25519_pubkey,
             &mlkem_ek,
-            true,
+            warrenguard_multihop::KemSuite::XWing768,
             None,
         )
         .expect("client-side PQ HPKE session setup"),

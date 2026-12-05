@@ -12,7 +12,9 @@ real-exit validated on 2026-07-17 (warren-core
 `docs/90-PQ-HPKE-ROLLOUT-STATUS.md`).
 
 A client seals `/v2` whenever the exit publishes that key. What it does when
-the key is missing depends on the client's `require_pq`:
+the key is missing depends on the client's seal floor, a `KemSuite`
+(`SupervisorConfig::min_suite`, which replaced the boolean `require_pq`; the
+lines below name each client's setting under either spelling):
 
 - desktop app: refuses the exit by default (`QuantumResistantState` defaults to
   `On`, warren-app `mullvad-types/src/wireguard.rs`, read in
@@ -87,18 +89,26 @@ need, and the X-Wing security argument holds for independent component keys.
 
 ## Negotiation and anti-downgrade
 
-`negotiate_pq(op_pubkey, descriptor, require_pq)`:
+The suites are the `KemSuite` registry of `warrenguard-suite` (`0x0001`
+DHKEM(X25519, HKDF-SHA256), the `/v1` seal; `0x0002` X-Wing, the `/v2` seal;
+`0x0003` reserved), frozen by `vectors/kem_suite_v1.json`. A client seals with
+the strongest suite the exit offers at or above its floor `min_suite`
+(`KemSuite::default()` is X-Wing).
+`negotiate_seal_suite(op_pubkey, descriptor, min_suite)`:
 
 - Decision is driven ONLY by the operational signature over the ML-KEM key
   (`verify_exit_descriptor_pq`), never by an unauthenticated wire bit. A
   middlebox that strips the ML-KEM key from the descriptor invalidates the
   signature.
-- Descriptor carries a valid signed ML-KEM key -> `Available` (use the hybrid
-  seal, set the `PQ_HPKE` wire feature bit, `warrenguard_wire::features::PQ_HPKE`
-  = `1 << 4`).
-- No valid signed ML-KEM key and `require_pq` -> `Err(PqDowngrade)`: the dial is
-  REFUSED (a required-PQ client is never silently downgraded to classical).
-- No valid signed ML-KEM key and not `require_pq` -> `ClassicalFallback`.
+- Descriptor carries a valid signed ML-KEM key -> `XWing768` at either floor
+  (use the hybrid seal, set the `PQ_HPKE` wire feature bit,
+  `warrenguard_wire::features::PQ_HPKE` = `1 << 4`).
+- No valid signed ML-KEM key and an `XWing768` floor -> `Err(PqDowngrade)`: the
+  dial is REFUSED (a post-quantum floor is never silently downgraded to
+  classical). The supervisor's twin of this refusal is
+  `MultiHopError::PostQuantumUnavailable`, which a build without `pq-hpke`
+  also returns under an `XWing768` floor.
+- No valid signed ML-KEM key and a `Dhkem` floor -> `Dhkem`.
 
 ## No new steady-state tell
 
@@ -193,11 +203,11 @@ Prerequisite: a test exit that publishes a `/v2` PQ descriptor (a signed
 `exit_mlkem768_pubkey`) and runs a `pq-hpke`-enabled build.
 
 1. Build a `pq-hpke` client and exit. Point the client at the test exit with
-   `require_pq` set.
+   an `XWing768` floor.
 2. Confirm negotiation: the client verifies the signed ML-KEM key
-   (`negotiate_pq` -> `Available`), sets `PQ_HPKE`, and the setup exchange
-   completes over the `/v2` hybrid seal. Confirm a `require_pq` client REFUSES a
-   classical-only descriptor (`PqDowngrade`).
+   (`negotiate_seal_suite` -> `XWing768`), sets `PQ_HPKE`, and the setup
+   exchange completes over the `/v2` hybrid seal. Confirm an `XWing768` floor
+   REFUSES a classical-only descriptor (`PqDowngrade`).
 3. Datapath: push real traffic; confirm no plaintext regression and that
    steady-state data frames carry an empty `pq_ct` (no per-packet ML-KEM bloat).
 4. No new tell: re-pin the QUIC/TLS JA4 of the PQ session and diff against the

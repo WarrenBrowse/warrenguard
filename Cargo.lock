@@ -3602,6 +3602,7 @@ dependencies = [
  "sha3",
  "thiserror",
  "toml",
+ "warrenguard-suite",
  "warrenguard-token",
  "warrenguard-wire",
  "x25519-dalek",

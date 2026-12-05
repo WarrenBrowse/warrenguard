@@ -28,6 +28,10 @@ test-helpers = []
 pq-hpke = ["dep:ml-kem", "dep:kem", "dep:sha3"]
 
 [dependencies]
+# The suite registry: the seal floor a client negotiates against is a
+# `KemSuite`, re-exported so a consumer needs no direct dependency.
+warrenguard-suite = { path = "../warrenguard-suite" }
+
 # HPKE RFC 9180 for client-to-exit end-to-end payload encryption (multi-message
 # session). Pin exact: pre-1.0, breaking changes possible.
 #

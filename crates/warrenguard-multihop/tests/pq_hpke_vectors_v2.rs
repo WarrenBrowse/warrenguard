@@ -15,9 +15,9 @@
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use warrenguard_multihop::{
-    ExitDescriptorSigned, ExitId, PqAvailability, PqClientSession, PqExitSession,
-    XWingRecipientSecretKey, encode_frame_v2, exit_descriptor_signing_payload_pq, negotiate_pq,
-    verify_exit_descriptor_pq,
+    ExitDescriptorSigned, ExitId, KemSuite, PqClientSession, PqExitSession,
+    XWingRecipientSecretKey, encode_frame_v2, exit_descriptor_signing_payload_pq,
+    negotiate_seal_suite, verify_exit_descriptor_pq,
 };
 
 #[derive(Deserialize)]
@@ -216,7 +216,7 @@ fn pq_descriptor_signing_payload_and_signature_are_frozen() {
         .expect("op pubkey");
     verify_exit_descriptor_pq(&op_pub, &descriptor).expect("pq descriptor verifies");
     assert_eq!(
-        negotiate_pq(&op_pub, &descriptor, true).expect("negotiate"),
-        PqAvailability::Available
+        negotiate_seal_suite(&op_pub, &descriptor, KemSuite::XWing768).expect("negotiate"),
+        KemSuite::XWing768
     );
 }

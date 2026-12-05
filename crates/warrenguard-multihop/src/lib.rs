@@ -78,8 +78,8 @@ pub use control::{
 pub use errors::MultihopError;
 pub use exit_descriptor::{
     ExitDescAttestation, ExitDescriptorSigned, ExitPkiError, MLKEM768_ENCAPS_KEY_LEN,
-    PqAvailability, exit_descriptor_signing_payload, exit_descriptor_signing_payload_pq,
-    exit_descriptor_signing_payload_v2, negotiate_pq, verify_exit_descriptor,
+    exit_descriptor_signing_payload, exit_descriptor_signing_payload_pq,
+    exit_descriptor_signing_payload_v2, negotiate_seal_suite, verify_exit_descriptor,
     verify_exit_descriptor_pq, verify_exit_descriptor_v2,
     verify_exit_descriptor_with_dns_attestation,
 };
@@ -117,6 +117,7 @@ pub use session::{
 };
 pub use setup::{IpAssignment, SetupError, ip_assignment_from_setup_plaintext};
 pub use token_refusal::TokenRejectCode;
+pub use warrenguard_suite::{KemSuite, KemSuiteError};
 pub use wire_format::{
     EncapsulatedKeyBytes, MULTIHOP_FRAME_MAX_OVERHEAD, WARREN_HPKE_VERSION, WarrenMultihopFrame,
     decode_frame, encode_frame,
