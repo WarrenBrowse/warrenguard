@@ -62,9 +62,18 @@ jobs:
             runner: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v4
+      # Never dtolnay/rust-toolchain on the Mac: it runs `rustup default`, and
+      # the runners of that Mac share one ~/.rustup, so it would move every
+      # other job's toolchain. The script installs the rust-toolchain.toml
+      # toolchain and exports it to every later step instead
+      # (scripts/ci/rust_toolchain.sh).
       - uses: dtolnay/rust-toolchain@1.89.0
+        if: runner.os != 'macOS'
         with:
           components: clippy
+      - name: Rust toolchain (rust-toolchain.toml, never the shared default)
+        if: runner.os == 'macOS'
+        run: bash scripts/ci/rust_toolchain.sh . --components clippy
       - uses: Swatinem/rust-cache@v2
         # The persistent self-hosted macOS runner already keeps target/ across
         # jobs, and rust-cache's target prune drops .d dep-info and corrupts the
@@ -100,10 +109,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
-        with:
-          components: clippy
-          targets: x86_64-pc-windows-msvc
+      # The macOS runners share one ~/.rustup: no `rustup default` here
+      # (scripts/ci/rust_toolchain.sh says why).
+      - name: Rust toolchain (rust-toolchain.toml, never the shared default)
+        run: bash scripts/ci/rust_toolchain.sh . --components clippy --targets x86_64-pc-windows-msvc
       - run: >-
           cargo clippy --locked --target x86_64-pc-windows-msvc
           -p warrenguard-systool -p warrenguard-killswitch-os
