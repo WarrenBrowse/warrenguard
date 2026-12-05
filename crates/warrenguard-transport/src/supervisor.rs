@@ -139,15 +139,20 @@ pub type SetupClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 #[non_exhaustive]
 pub enum SessionAdmission {
     /// Present v7 anonymous tokens when the [`SessionTokenProvider`] yields
-    /// any, and the v6 wallet-signed `IpRequest` otherwise.
-    #[default]
+    /// any, and the v6 wallet-signed `IpRequest` otherwise. That request
+    /// names the wallet to the exit, which on one hop also sees the client's
+    /// address, and the exits refuse it since 2026-10-14 except for accounts
+    /// the API admits in the wallet shape (an admin device limit). Explicit
+    /// opt-in only.
     TokensOrWallet,
     /// Present v7 anonymous tokens only. A session with no token, or whose
     /// every token the exit refuses, is never set up:
     /// [`MultiHopSupervisor::run`] returns
     /// [`MultiHopError::NoSessionToken`], and no request naming the wallet is
     /// ever built, for the primary or any bonded secondary. For a session that
-    /// must not be linkable to the account at the exit it lands on.
+    /// must not be linkable to the account at the exit it lands on. The
+    /// default.
+    #[default]
     TokensOnly,
     /// A route session admitted against the main session's anchor: every
     /// setup presents `IpRequestRoute` with a fresh locator for its exit, and
@@ -953,7 +958,7 @@ impl MultiHopSupervisor {
     }
 
     /// Admit this supervisor's sessions under `admission` instead of the
-    /// default [`SessionAdmission::TokensOrWallet`]. Call before
+    /// default [`SessionAdmission::TokensOnly`]. Call before
     /// [`Self::run`].
     #[must_use]
     pub fn with_session_admission(mut self, admission: SessionAdmission) -> Self {
@@ -3387,6 +3392,16 @@ mod tests {
     }
 
     #[test]
+    fn the_default_admission_never_hands_the_wallet_key_to_a_setup() {
+        // A consumer that never sets an admission must not name the wallet to
+        // an exit: the wallet-signed request is refused by the exits for
+        // every account but an admin device limit, and it tells the exit who
+        // is asking.
+        let key = SigningKey::from_bytes(&[0x07; 32]);
+        assert!(SessionAdmission::default().wallet_identity(&key).is_none());
+    }
+
+    #[test]
     fn bonded_want_keeps_the_configured_width_without_an_override() {
         assert_eq!(resolve_bonded_want(1, None), 1);
         assert_eq!(resolve_bonded_want(4, None), 4);
@@ -4174,6 +4189,18 @@ mod tests {
 /// structurally cannot: the fatal publish on a setup rejection, a forced
 /// redial actually reaching the exit again, and the watch-closed shutdown
 /// path.
+/// A supervisor admitted in the wallet shape, which the loopback exits of
+/// the run tests answer. The default admits on tokens only, so a test that is
+/// not about admission opts into the wallet shape here, explicitly.
+#[cfg(test)]
+fn wallet_admitted(config: SupervisorConfig) -> (MultiHopSupervisor, ClientWatch) {
+    let (supervisor, rx) = MultiHopSupervisor::new(config);
+    (
+        supervisor.with_session_admission(SessionAdmission::TokensOrWallet),
+        rx,
+    )
+}
+
 #[cfg(test)]
 mod run_tests {
     use ed25519_dalek::SigningKey;
@@ -4219,7 +4246,7 @@ mod run_tests {
         let exit_id = ExitId::from_bytes([0x51; 16]);
         let exit = spawn_fake_multihop_exit(&operational_key, exit_id);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let metrics = supervisor.metrics();
 
         let task = tokio::spawn(supervisor.run());
@@ -4335,7 +4362,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         // What every client passes: quinn's historical v4 wildcard.
         config.bind_addr = "0.0.0.0:0".parse().expect("static addr parses");
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         let bundle = tokio::time::timeout(Duration::from_secs(5), async {
@@ -4385,7 +4412,7 @@ mod run_tests {
             endpoint_v6: None,
             ..(*exit.relay).clone()
         });
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         // The tracker is process-wide and other tests in this binary end
         // sessions too: a long healthy UDP session is the documented reset, so
         // the streak counted below starts from zero whatever ran before.
@@ -4453,7 +4480,7 @@ mod run_tests {
         let exit = spawn_fake_multihop_exit(&operational_key, exit_id);
         exit.swallow_setup.store(true, Ordering::Relaxed);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         // The tracker is process-wide and other tests in this binary feed it:
         // a long healthy UDP session is the documented reset, so what is
         // asserted below is this test's own doing.
@@ -4496,7 +4523,7 @@ mod run_tests {
         let exit_id = ExitId::from_bytes([0x52; 16]);
         let exit = spawn_fake_multihop_exit(&operational_key, exit_id);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let metrics = supervisor.metrics();
         let handle = supervisor.handle();
 
@@ -4572,7 +4599,7 @@ mod run_tests {
         let mut assigns = channel.subscribe();
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.ip_assign_channel = Some(channel);
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         let placement = supervisor.placement_rx();
         let task = tokio::spawn(supervisor.run());
 
@@ -4658,7 +4685,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.backoff = TEST_BACKOFF;
         config.on_dial_refused = Some(record_refusals(&reports));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         let published = tokio::time::timeout(Duration::from_millis(1500), rx.changed()).await;
@@ -4783,7 +4810,7 @@ mod run_tests {
         };
         config.backoff = TEST_BACKOFF;
         config.on_dial_refused = Some(record_refusals(&reports));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let migrate = supervisor.migrate_handle();
         refusing.on_next_dial(move || migrate.migrate_to(moved_to));
@@ -4907,7 +4934,7 @@ mod run_tests {
         config.on_dial_refused = Some(record_and_retarget(&reports, &migrate, move |_| {
             Some(reachable.clone())
         }));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let _ = migrate.set(supervisor.migrate_handle());
         let task = tokio::spawn(supervisor.run());
 
@@ -4953,7 +4980,7 @@ mod run_tests {
                 a.clone()
             })
         }));
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let _ = migrate.set(supervisor.migrate_handle());
 
         let ended = tokio::time::timeout(Duration::from_secs(5), supervisor.run())
@@ -4984,7 +5011,7 @@ mod run_tests {
             ..config_with_fake_exit(&exit, &operational_key)
         };
         config.backoff = TEST_BACKOFF;
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
 
         let ended = tokio::time::timeout(Duration::from_secs(5), supervisor.run())
             .await
@@ -5024,7 +5051,7 @@ mod run_tests {
         // Every overlap is refused, so the cold session stays the published
         // one while the retarget below queues an overlap behind it.
         config.pre_swap_check = Some(Arc::new(|_| Box::pin(async { false })));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let migrate = supervisor.migrate_handle();
         let moved_to = circuit_to(&elsewhere, elsewhere.relay.relay_id, &operational_key);
         dialled.on_next_dial(move || migrate.migrate_to(moved_to));
@@ -5074,7 +5101,7 @@ mod run_tests {
         *exit.hold_setup_reply.lock() = Some((want, Duration::from_secs(3)));
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.n_connections = 4;
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -5124,7 +5151,7 @@ mod run_tests {
         let operational_key = SigningKey::from_bytes(&[0x46; 32]);
         let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x55; 16]));
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let metrics = supervisor.metrics();
         let task = tokio::spawn(supervisor.run());
         let session = tokio::time::timeout(Duration::from_secs(5), async {
@@ -5228,7 +5255,7 @@ mod run_tests {
         let want = resolve_bonded_want(4, warrenguard_config::knobs::multihop_conns_override());
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.n_connections = 4;
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let mut leg_health = supervisor.leg_health_rx();
         let task = tokio::spawn(supervisor.run());
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -5274,7 +5301,7 @@ mod run_tests {
         let want = resolve_bonded_want(4, warrenguard_config::knobs::multihop_conns_override());
         let mut config = config_with_fake_exit(exit, operational_key);
         config.n_connections = 4;
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let mut leg_health = supervisor.leg_health_rx();
         let task = tokio::spawn(supervisor.run());
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -5463,7 +5490,7 @@ mod run_tests {
         let want = resolve_bonded_want(4, warrenguard_config::knobs::multihop_conns_override());
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.n_connections = 4;
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let mut leg_health = supervisor.leg_health_rx();
         let task = tokio::spawn(supervisor.run());
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -5557,7 +5584,7 @@ mod run_tests {
                 Box::pin(async { false })
             }
         }));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let migrate = supervisor.migrate_handle();
         let task = tokio::spawn(supervisor.run());
@@ -5605,7 +5632,7 @@ mod run_tests {
                 swapped.lock().expect("swapped lock").push(target.exit_id);
             }
         }));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let migrate = supervisor.migrate_handle();
         let task = tokio::spawn(supervisor.run());
@@ -5667,7 +5694,7 @@ mod run_tests {
                 let _ = tx.send(());
             }
         }));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let retired = supervisor.retired_rx();
         let task = tokio::spawn(supervisor.run());
@@ -5759,7 +5786,7 @@ mod run_tests {
         let serving = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6a; 16]));
         let hanging = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6b; 16]));
         let config = config_with_fake_exit(&serving, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -5821,7 +5848,7 @@ mod run_tests {
         let serving = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x68; 16]));
         let next = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x69; 16]));
         let config = config_with_fake_exit(&serving, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -5882,7 +5909,7 @@ mod run_tests {
         let serving = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x56; 16]));
         let next = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x57; 16]));
         let config = config_with_fake_exit(&serving, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -5936,7 +5963,7 @@ mod run_tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.backoff = TEST_BACKOFF;
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         wait_for_accepts(&exit, 4, Duration::from_secs(5)).await;
@@ -5994,7 +6021,7 @@ mod run_tests {
         let exit_id = ExitId::from_bytes([0x5C; 16]);
         let exit = spawn_fake_multihop_exit(&operational_key, exit_id);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let metrics = supervisor.metrics();
         let task = tokio::spawn(supervisor.run());
 
@@ -6064,7 +6091,7 @@ mod run_tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.backoff = SLOW_BACKOFF;
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
 
@@ -6114,7 +6141,7 @@ mod run_tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.backoff = SLOW_BACKOFF;
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
 
@@ -6156,7 +6183,7 @@ mod run_tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.backoff = TEST_BACKOFF;
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         let published = tokio::time::timeout(Duration::from_millis(1500), rx.changed()).await;
@@ -6188,7 +6215,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.bind_addr = "192.0.2.1:0".parse().expect("static addr parses");
 
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         // Let run() pass its loop-top no-receivers check and enter the
@@ -6214,7 +6241,7 @@ mod run_tests {
         exit.reject
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let mut fatal_rx = supervisor.fatal_rx();
 
         let result = tokio::time::timeout(Duration::from_secs(5), supervisor.run())
@@ -6248,7 +6275,7 @@ mod run_tests {
         exit.reject_device_limit
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let mut fatal_rx = supervisor.fatal_rx();
 
         let result = tokio::time::timeout(Duration::from_secs(5), supervisor.run())
@@ -6290,7 +6317,7 @@ mod run_tests {
         exit.ban_reason_code
             .store(1, std::sync::atomic::Ordering::Relaxed);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let mut fatal_rx = supervisor.fatal_rx();
 
         let result = tokio::time::timeout(Duration::from_secs(5), supervisor.run())
@@ -6338,7 +6365,7 @@ mod run_tests {
         let exit_id = ExitId::from_bytes([0x54; 16]);
         let exit = spawn_fake_multihop_exit(&operational_key, exit_id);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let mut datapath_dead_rx = supervisor.datapath_dead_rx();
         let metrics = supervisor.metrics();
 
@@ -6470,7 +6497,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         let (provider, calls) = provider_of(Vec::new());
         config.session_token_provider = Some(provider);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let supervisor = supervisor.with_session_admission(SessionAdmission::TokensOnly);
         let mut fatal_rx = supervisor.fatal_rx();
 
@@ -6504,7 +6531,7 @@ mod run_tests {
         let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x72; 16]));
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider = Some(provider_of(Vec::new()).0);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         let bundle = first_session(&mut rx).await;
@@ -6534,7 +6561,7 @@ mod run_tests {
             let mut config = config_with_fake_exit(&exit, &operational_key);
             let (provider, calls) = provider_of(vec![vec![v7_token(1), v7_token(2), v7_token(3)]]);
             config.session_token_provider = Some(provider);
-            let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+            let (supervisor, mut rx) = wallet_admitted(config);
             let supervisor = supervisor.with_session_admission(admission.clone());
             let task = tokio::spawn(supervisor.run());
 
@@ -6570,7 +6597,7 @@ mod run_tests {
             .push([2; warrenguard_wire::SESSION_TOKEN_LEN]);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider = Some(provider_of(vec![vec![v7_token(1), v7_token(2)]]).0);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let mut fatal_rx = supervisor.fatal_rx();
 
         let result = tokio::time::timeout(Duration::from_secs(10), supervisor.run())
@@ -6607,7 +6634,7 @@ mod run_tests {
             .push([2; warrenguard_wire::SESSION_TOKEN_LEN]);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider = Some(provider_of(vec![vec![v7_token(1), v7_token(2)]]).0);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let supervisor = supervisor.with_session_admission(SessionAdmission::TokensOnly);
         let mut fatal_rx = supervisor.fatal_rx();
 
@@ -6648,7 +6675,7 @@ mod run_tests {
         let (operational_key, exit) = exit_holding(0x91, &[1, 2]);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider = Some(provider_of(vec![vec![v7_token(1), v7_token(2)]]).0);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let mut fatal_rx = supervisor.fatal_rx();
 
         let result = tokio::time::timeout(Duration::from_secs(10), supervisor.run())
@@ -6679,7 +6706,7 @@ mod run_tests {
         let (operational_key, exit) = exit_holding(0x92, &[1, 2]);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider = Some(provider_of(vec![vec![v7_token(1), v7_token(2)]]).0);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let supervisor = supervisor.with_session_admission(SessionAdmission::TokensOnly);
 
         let result = tokio::time::timeout(Duration::from_secs(10), supervisor.run())
@@ -6700,7 +6727,7 @@ mod run_tests {
         let (operational_key, exit) = exit_holding(0x95, &[1]);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider = Some(provider_of(vec![vec![v7_token(1), v7_token(2)]]).0);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         let bundle = first_session(&mut rx).await;
@@ -6725,7 +6752,7 @@ mod run_tests {
         let (operational_key, exit) = exit_holding(0x96, &[]);
         exit.predates_dated_setup.store(true, Ordering::Relaxed);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let fatal_rx = supervisor.fatal_rx();
         let task = tokio::spawn(supervisor.run());
 
@@ -6785,7 +6812,7 @@ mod run_tests {
         let (operational_key, exit) = exit_holding(0x9C, &[]);
         exit.predates_dated_setup.store(true, Ordering::Relaxed);
         let config = config_with_fake_exit(&exit, &operational_key);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let fatal_rx = supervisor.fatal_rx();
         let task = tokio::spawn(supervisor.run());
         let bundle = first_session(&mut rx).await;
@@ -6831,7 +6858,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider =
             Some(provider_of(vec![vec![v7_token(1), v7_token(2)]; 4]).0);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let fatal_rx = supervisor.fatal_rx();
         let task = tokio::spawn(supervisor.run());
         let bundle = first_session(&mut rx).await;
@@ -6904,7 +6931,7 @@ mod run_tests {
         Option<RejectionReason>,
         Vec<bool>,
     ) {
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let mut fatal_rx = supervisor.fatal_rx();
         let result = tokio::time::timeout(Duration::from_secs(10), supervisor.run())
             .await
@@ -6986,7 +7013,7 @@ mod run_tests {
         *exit.exit_clock_unix_secs.lock() = Some(exit_now);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.setup_clock = Some(Arc::new(move || exit_now));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
         let bundle = first_session(&mut rx).await;
         assert_eq!(
@@ -7009,7 +7036,7 @@ mod run_tests {
         exit.predates_dated_setup.store(true, Ordering::Relaxed);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.n_connections = 2;
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
         let bundle = first_session(&mut rx).await;
@@ -7055,7 +7082,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         let (provider, calls) = provider_of(vec![vec![v7_token(1), v7_token(2)]]);
         config.session_token_provider = Some(provider);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let fatal_rx = supervisor.fatal_rx();
         let task = tokio::spawn(supervisor.run());
 
@@ -7091,7 +7118,7 @@ mod run_tests {
         exit.predates_token_detail.store(true, Ordering::Relaxed);
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.session_token_provider = Some(provider_of(vec![vec![v7_token(1), v7_token(2)]]).0);
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let mut fatal_rx = supervisor.fatal_rx();
 
         let result = tokio::time::timeout(Duration::from_secs(10), supervisor.run())
@@ -7144,7 +7171,7 @@ mod run_tests {
                     swaps.fetch_add(1, Ordering::Relaxed);
                 }
             }));
-            let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+            let (supervisor, mut rx) = wallet_admitted(config);
             let supervisor = supervisor.with_session_admission(admission.clone());
             let handle = supervisor.handle();
             let task = tokio::spawn(supervisor.run());
@@ -7186,7 +7213,7 @@ mod run_tests {
                 swaps.fetch_add(1, Ordering::Relaxed);
             }
         }));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
         drop(first_session(&mut rx).await);
@@ -7230,7 +7257,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         let (provider, calls) = provider_of(vec![vec![v7_token(1), v7_token(2)]]);
         config.session_token_provider = Some(provider);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let task = tokio::spawn(supervisor.run());
 
         let bundle = first_session(&mut rx).await;
@@ -7297,7 +7324,7 @@ mod run_tests {
             config.n_connections = 2;
             config.session_token_provider =
                 Some(provider_of(vec![vec![v7_token(1), v7_token(2), v7_token(3)]]).0);
-            let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+            let (supervisor, mut rx) = wallet_admitted(config);
             let supervisor = supervisor.with_session_admission(admission.clone());
             let task = tokio::spawn(supervisor.run());
             drop(first_session(&mut rx).await);
@@ -7328,7 +7355,7 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         let (provider, calls) = provider_of(vec![vec![v7_token(1)]]);
         config.session_token_provider = Some(provider);
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let supervisor = supervisor.with_session_admission(SessionAdmission::TokensOnly);
         let handle = supervisor.handle();
         let task = tokio::spawn(supervisor.run());
@@ -7495,7 +7522,7 @@ mod route_run_tests {
     ) -> (MultiHopSupervisor, ClientWatch) {
         let mut config = config(exit, operational_key);
         config.session_token_provider = tokens;
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         (
             supervisor
                 .with_route_anchor(anchor.clone())
@@ -7603,7 +7630,7 @@ mod route_run_tests {
         let (tokens, _) = provider(vec![Vec::new(), vec![token(0x1C)]]);
         let mut config = config(&exit, &operational_key);
         config.session_token_provider = Some(tokens);
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         let mut admission = supervisor.token_admission_rx();
         let migrate = supervisor.migrate_handle();
         let reader = spawn_reader(rx);
@@ -7797,7 +7824,7 @@ mod route_run_tests {
     ) -> (MultiHopSupervisor, ClientWatch) {
         let mut config = config(exit, operational_key);
         config.session_token_provider = tokens;
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         (
             supervisor.with_session_admission(SessionAdmission::Route(RouteSessionAdmission {
                 anchor: anchor.clone(),
@@ -7911,7 +7938,7 @@ mod route_run_tests {
         anchor.set_state(AnchorState::Anchored { max_routes: 32 });
         let mut config = config(&exit, &operational_key);
         config.setup_clock = Some(Arc::new(move || exit_now));
-        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let (supervisor, mut rx) = wallet_admitted(config);
         let supervisor =
             supervisor.with_session_admission(SessionAdmission::Route(RouteSessionAdmission {
                 anchor: anchor.clone(),
@@ -8182,7 +8209,7 @@ mod route_run_tests {
             base: Duration::from_millis(10),
             max: Duration::from_millis(20),
         };
-        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let (supervisor, _rx) = wallet_admitted(config);
         let supervisor =
             supervisor.with_session_admission(SessionAdmission::Route(RouteSessionAdmission {
                 anchor: anchor.clone(),
@@ -8233,7 +8260,7 @@ mod route_run_tests {
     ) -> (MultiHopSupervisor, ClientWatch) {
         let mut config = config(exit, operational_key);
         config.session_token_provider = Some(tokens);
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         (supervisor.with_lease_schedule(FAST_LEASE), rx)
     }
 
@@ -8456,7 +8483,7 @@ mod route_run_tests {
             base: Duration::from_millis(10),
             max: Duration::from_millis(20),
         };
-        let (supervisor, rx) = MultiHopSupervisor::new(config);
+        let (supervisor, rx) = wallet_admitted(config);
         let supervisor = supervisor.with_lease_schedule(FAST_LEASE);
         let fatal = supervisor.fatal_rx();
         let reader = spawn_reader(rx);
