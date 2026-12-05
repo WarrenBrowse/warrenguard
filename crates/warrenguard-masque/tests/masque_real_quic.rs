@@ -973,6 +973,40 @@ async fn an_unreachable_upstream_is_a_502() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_connect_is_never_stopped_with_h3_no_error() {
+    // Firefox 160 reads a STOP_SENDING carrying H3_NO_ERROR on a CONNECT
+    // stream as "send no more, the answer follows", and drops the 502 that
+    // did follow: the page waited until the proxy connection closed, 30 to
+    // 98 s, then failed over to the proxy's TCP dialect. Measured against a
+    // deployed ingress and a loopback one on 2026-12-05; with the stop left
+    // to the stream's drop, Firefox showed its error page within 0.1 s.
+    let config = MasqueConfig {
+        other_response: decoy_response(),
+        ..MasqueConfig::default()
+    };
+    let (addr, root) = spawn_server(ingress(
+        StubAdmitter::admitting(),
+        true,
+        Arc::new(Dialer::refusing()),
+        config,
+    ));
+    let conn = connect(addr, &root).await;
+    let _ctrl = open_control(&conn, true).await;
+
+    let x = request(&conn, &connect_head("example.com:443", Some(&credential()))).await;
+    assert_eq!(x.status, 502);
+    let stopped = tokio::time::timeout(Duration::from_secs(5), x.send.stopped())
+        .await
+        .expect("the refused stream is released");
+
+    assert_ne!(
+        stopped.ok().flatten(),
+        Some(VarInt::from_u32(0x100)),
+        "a refusal must not read as a request to stop sending a body"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_is_not_a_proxy_request_gets_the_deployer_response() {
     let (config, dialer) = tunnel_config().await;
     let (addr, root) = spawn_server(ingress(StubAdmitter::admitting(), true, dialer, config));
