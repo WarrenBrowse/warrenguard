@@ -157,6 +157,9 @@ jobs:
       # termination path in the exit datapath; without this run its tests
       # only ever pass clippy.
       - run: cargo nextest run --locked -p warrenguard-multihop-server --features pq-hpke --retries 2
+      # nextest runs no doctest, and the suite registry holds the absence of a
+      # `Default` on its types with a compile_fail doctest.
+      - run: cargo test --locked -p warrenguard-suite --doc
 
   audit:
     name: cargo audit

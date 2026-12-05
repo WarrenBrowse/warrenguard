@@ -18,6 +18,22 @@ use crate::Family;
 
 /// A key-encapsulation suite of the registry, ordered by strength (weakest
 /// first).
+///
+/// The registry has no `Default`: a suite is always chosen by name
+/// ([`KemSuite::DEFAULT_FLOOR`] for a client's floor), so a struct deriving
+/// `Default` can never fill an absent suite field silently. The first block
+/// below holds that absence; the second proves the path it names resolves,
+/// so the first fails to compile for the missing `Default` and nothing else.
+///
+/// ```compile_fail
+/// fn takes_a_default<T: Default>() {}
+/// takes_a_default::<warrenguard_suite::KemSuite>();
+/// ```
+///
+/// ```
+/// fn takes_a_copy<T: Copy>() {}
+/// takes_a_copy::<warrenguard_suite::KemSuite>();
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 #[repr(u16)]
