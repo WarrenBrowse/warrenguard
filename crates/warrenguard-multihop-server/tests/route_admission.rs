@@ -129,6 +129,16 @@ fn spawn_exit(
     anchors: &Arc<Anchors>,
     with_policy: bool,
 ) -> Exit {
+    spawn_exit_with_allowlist(seed, kem, anchors, with_policy, None)
+}
+
+fn spawn_exit_with_allowlist(
+    seed: u8,
+    kem: &Arc<RouteKemSecretKey>,
+    anchors: &Arc<Anchors>,
+    with_policy: bool,
+    allowlist: Option<warrenguard_server::AllowlistHandle>,
+) -> Exit {
     let exit_key = SigningKey::from_bytes(&[seed; 32]);
     let (privkey, exit_pub) = derive_x25519_keypair(&[seed; 32]).expect("x25519 keypair");
     let exit_id = ExitId::from_bytes([seed; 16]);
@@ -153,7 +163,7 @@ fn spawn_exit(
         None,
         pool,
         None,
-        None,
+        allowlist,
     )
     .with_session_registry(Arc::clone(&registry))
     .with_token_admitter(Some(Arc::new(FakeTokens)))
@@ -707,4 +717,29 @@ async fn a_session_whose_lease_expired_is_told_then_closed_with_the_lease_code()
         }
         other => panic!("an expired session must be closed with the lease code, got {other:?}"),
     }
+}
+
+/// The wallet arm's allowlist plays no part in a token or a route setup, so
+/// an exit whose allowlist has never synced (a reboot while the roster route
+/// is down) must not hold those setups for the wallet arm's first-sync grace:
+/// the client gives the whole setup about 6 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_setup_is_not_held_for_an_allowlist_that_never_synced() {
+    let (kem, anchors) = (kem(), Arc::new(Anchors::default()));
+    let (never_synced, _changes) = warrenguard_server::AllowlistHandle::new();
+    let exit = spawn_exit_with_allowlist(0x31, &kem, &anchors, false, Some(never_synced));
+    let mut client = Client::dial(&exit).await;
+
+    let started = std::time::Instant::now();
+    let (reply, _) = client.setup(&v7_request(0xB1)).await;
+
+    assert!(
+        matches!(reply, Some(WarrenControlMessage::IpAssign { .. })),
+        "a token setup is answered without waiting on the wallet roster: {reply:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a token setup waited {:?} on the wallet arm's first-sync grace",
+        started.elapsed()
+    );
 }

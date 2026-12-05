@@ -1034,8 +1034,10 @@ async fn process_setup_frame(
     // Instead, hold this setup briefly for the first sync, then evaluate
     // the gate normally. Bounded, so a backend that never answers still
     // fails closed after the grace. Once the exit has synced once, this
-    // returns instantly (steady state pays nothing).
-    if let Some(al) = allowlist
+    // returns instantly (steady state pays nothing). Only the wallet arm
+    // reads the allowlist: a token or a route setup is never held for it.
+    if is_wallet_request
+        && let Some(al) = allowlist
         && al.last_success_unix_secs() == 0
         && !al.wait_for_first_sync(ALLOWLIST_FIRST_SYNC_GRACE).await
     {
