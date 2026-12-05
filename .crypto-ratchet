@@ -1,0 +1,20 @@
+# Crypto ratchet of warrenguard: the identifiers that carry an algorithm name and
+# the literal key, signature and ciphertext lengths in shipped code (plan rules
+# R11 and R12, warren-privacy-plans/PLAN-crypto-agility-post-quantum.md).
+# The shared pre-commit hook counts every commit against these lines
+# (workspace scripts/crypto-inventory-check.sh --gate). A line only goes down:
+# lower it in the commit that lowers the count. An `open` line is an overrun
+# that existed when it was written, with its cause and its fix; it may only
+# shrink, and the workspace check stays red while one exists.
+ratchet warrenguard algorithm-names 59 fixed-lengths 187
+owner   warrenguard/crates/warrenguard-suite/src/family.rs  suite registry (R1)
+owner   warrenguard/crates/warrenguard-suite/src/kem.rs  suite registry (R1)
+owner   warrenguard/crates/warrenguard-suite/src/lib.rs  suite registry (R1)
+owner   warrenguard/crates/warrenguard-tls/src/auth.rs  TLS providers and key-exchange groups (R1)
+owner   warrenguard/crates/warrenguard-tls/src/certs.rs  TLS providers and key-exchange groups (R1)
+owner   warrenguard/crates/warrenguard-tls/src/kx.rs  TLS providers and key-exchange groups (R1)
+owner   warrenguard/crates/warrenguard-tls/src/lib.rs  TLS providers and key-exchange groups (R1)
+owner   warrenguard/crates/warrenguard-tls/src/name.rs  TLS providers and key-exchange groups (R1)
+owner   warrenguard/crates/warrenguard-tls/src/resolver.rs  TLS providers and key-exchange groups (R1)
+owner   warrenguard/crates/warrenguard-tls/src/verifier.rs  TLS providers and key-exchange groups (R1)
+open    warrenguard fixed-lengths 7  seven literal lengths over the 2026-12-05 baseline: four token serials declared [u8; 32] in warrenguard-connect-proxy/src/tunnels.rs and warrenguard-masque/src/connection.rs (fix: TOKEN_SERIAL_LEN, warrenguard-server/src/exit/session_token.rs), three not traced yet (--ratchet-detail)
