@@ -3787,6 +3787,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "warrenguard-suite"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "warrenguard-systool"
 version = "0.1.0"
 dependencies = [
