@@ -450,6 +450,32 @@ pub fn warren_transport_config_client_with_idle_cover(
     warren_transport_config_client_full(enable_gso, false, idle_cover)
 }
 
+/// Client transport config for a carrier socket that follows the host routing
+/// table, where every other client profile assumes one pinned to a physical
+/// link.
+///
+/// Such a socket leaves by whatever interface the host routes it through at
+/// each dial, a system VPN's tunnel included, and that interface refuses any
+/// datagram above its own MTU. Started at [`TUNNEL_INITIAL_MTU`], the dial
+/// completes its handshake (the Initials are padded to
+/// [`PADDED_INITIAL_MIN_SIZE`]) and stalls on its first full-size packet. The
+/// black-hole detection does not rescue it where segmentation offload is on:
+/// the kernel refuses the whole segmented batch, so every loss burst carries
+/// the batch's short last packet and reads as ordinary loss. This profile
+/// therefore starts at [`TUNNEL_MIN_MTU`], the payload every QUIC path
+/// carries, and DPLPMTUD raises it within a few round trips to what the path
+/// measures. The `WARREN_TUNNEL_INITIAL_MTU` knob does not apply here: it can
+/// only lower a start to this floor.
+///
+/// `idle_cover` as in [`warren_transport_config_client_with_idle_cover`].
+#[must_use]
+pub fn warren_transport_config_client_routed(
+    enable_gso: bool,
+    idle_cover: bool,
+) -> Arc<TransportConfig> {
+    warren_transport_config_client_full_with_mtu(enable_gso, false, idle_cover, TUNNEL_MIN_MTU)
+}
+
 /// Full-option client transport config with GSO, pad_to_mtu and
 /// idle-cover (keep-alive-disabled) toggles.
 #[must_use]
@@ -876,6 +902,35 @@ mod tests {
             rendered.contains("initial_datagram_min_size: 1200"),
             "the Initial pad stays 1200 on a nested path, got: {rendered}"
         );
+    }
+
+    #[test]
+    fn a_routed_client_starts_at_the_floor_and_is_the_pinned_profile_otherwise() {
+        for idle_cover in [false, true] {
+            let routed = format!(
+                "{:?}",
+                warren_transport_config_client_routed(true, idle_cover)
+            );
+            assert!(
+                routed.contains("initial_mtu: 1200"),
+                "a socket the host may route into another tunnel starts at the size \
+                 every path carries, got: {routed}"
+            );
+            let pinned = format!(
+                "{:?}",
+                warren_transport_config_client_full_with_mtu(
+                    true,
+                    false,
+                    idle_cover,
+                    TUNNEL_INITIAL_MTU
+                )
+            );
+            assert_eq!(
+                routed,
+                pinned.replace("initial_mtu: 1280", "initial_mtu: 1200"),
+                "the start MTU is the only difference from the pinned client profile"
+            );
+        }
     }
 
     #[test]

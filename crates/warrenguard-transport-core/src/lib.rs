@@ -38,7 +38,7 @@ pub use stale_source::{reject_stale_source, uplink_reject_stale_source};
 pub use transport_config::{
     CLIENT_MAX_IDLE_TIMEOUT_SECS, DATAGRAM_MAX_REORDER, warren_transport_config_client,
     warren_transport_config_client_full, warren_transport_config_client_multihop_with_gso,
-    warren_transport_config_client_multihop_with_idle_cover,
+    warren_transport_config_client_multihop_with_idle_cover, warren_transport_config_client_routed,
     warren_transport_config_client_with_gso, warren_transport_config_client_with_idle_cover,
     warren_transport_config_exit, warren_transport_config_exit_full,
     warren_transport_config_exit_multihop_with_gso, warren_transport_config_exit_with_gso,
