@@ -10,7 +10,10 @@
 //! and `parse_response` against arbitrary bytes.
 
 use proptest::prelude::*;
-use warrenguard_natpmp_protocol::{parse_request, parse_response};
+use warrenguard_natpmp_protocol::{
+    CREDENTIAL_TRAILER_MAGIC, MAP_REQUEST_LEN, MAX_CREDENTIAL_LEN, credential_trailer,
+    parse_request, parse_response,
+};
 
 proptest! {
     #![proptest_config(ProptestConfig {
@@ -59,4 +62,54 @@ fn future_version_byte_is_rejected() {
 fn unknown_opcode_is_rejected() {
     // version 0 (OK), opcode 0x42 (= not in {0, 1, 2}).
     let _ = parse_request(&[0x00, 0x42]).expect_err("unknown opcode must be Err");
+}
+
+// ---- Credential trailer ----------------------------------------------------
+
+/// A map request of any bytes followed by a trailer whose magic, declared
+/// length and body are all chosen by the peer.
+fn request_with_trailer() -> impl Strategy<Value = Vec<u8>> {
+    (
+        proptest::collection::vec(any::<u8>(), MAP_REQUEST_LEN),
+        prop_oneof![Just(CREDENTIAL_TRAILER_MAGIC), any::<u16>()],
+        any::<u16>(),
+        proptest::collection::vec(any::<u8>(), 0..=MAX_CREDENTIAL_LEN + 64),
+    )
+        .prop_map(|(head, magic, len, body)| {
+            let mut buf = head;
+            buf.extend_from_slice(&magic.to_be_bytes());
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.extend_from_slice(&body);
+            buf
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 4096,
+        ..ProptestConfig::default()
+    })]
+
+    /// The trailer is read from every map request a tunnel client sends: a
+    /// malformed one reads as no credential, never as a panic.
+    #[test]
+    fn credential_trailer_does_not_panic_on_arbitrary_input(
+        bytes in proptest::collection::vec(any::<u8>(), 0..=2048)
+    ) {
+        let _ = credential_trailer(&bytes);
+    }
+
+    /// Inputs that reach the length check: the magic is right half the time
+    /// and the declared length is the peer's, so a length past the body must
+    /// read as no credential rather than an out-of-bounds slice.
+    #[test]
+    fn credential_trailer_never_reads_past_the_buffer(bytes in request_with_trailer()) {
+        if let Some(credential) = credential_trailer(&bytes) {
+            prop_assert!(credential.len() <= MAX_CREDENTIAL_LEN, "a credential past the cap is refused");
+            prop_assert!(
+                credential.len() <= bytes.len().saturating_sub(MAP_REQUEST_LEN + 4),
+                "the credential is a slice of the trailer body"
+            );
+        }
+    }
 }

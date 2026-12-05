@@ -23,6 +23,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+proptest = "1"
 rand = { workspace = true }
 
 [lints]
