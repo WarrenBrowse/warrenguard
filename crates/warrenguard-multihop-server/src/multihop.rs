@@ -278,9 +278,13 @@ enum Admission {
 /// SECURITY NOTE: the exit's TLS peer is the relay, not the client, so
 /// without the PoP the pubkey would be self-asserted - and account pubkeys
 /// are not secret (allowlist snapshots, API headers). The PoP binds the
-/// assertion to this session: `encapsulated_key` is client-chosen per
-/// session (cross-session replay impossible) and intra-session replay of
-/// the setup frame is rejected by the session-scoped anti-replay window.
+/// assertion to its `encapsulated_key`, which the client chooses per
+/// session, so the signature cannot be lifted onto another setup.
+/// Intra-session replay of the setup frame is rejected by the
+/// session-scoped anti-replay window; a whole captured frame replayed on a
+/// new connection is refused only for a dated setup, by the session binding
+/// (see [`SessionBindingPolicy`]), and admitted for a legacy one while the
+/// policy accepts those.
 /// The signature is verified BEFORE the allowlist lookup so a forged
 /// assertion never reaches the authorization data. Do NOT relax the
 /// `pop_sig` requirement in strict mode - it is what turns this gate from

@@ -22,7 +22,9 @@ pub const ATTACH_SECRET_LEN: usize = 16;
 
 /// Upper bound on the number of tokens a primary may present in one setup
 /// (current epoch + a lookahead so a long session never re-handshakes at an
-/// epoch boundary). Bounds the decode allocation from a hostile peer.
+/// epoch boundary). The exit reads at most this many at admission; the
+/// decode allocation is bounded by the setup frame's size cap, not by this
+/// constant.
 pub const MAX_SESSION_TOKENS: usize = 8;
 
 /// One serialized Privacy Pass token, carried as [`SESSION_TOKEN_LEN`] raw
