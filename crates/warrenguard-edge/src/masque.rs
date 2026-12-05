@@ -67,7 +67,6 @@ impl core::fmt::Debug for ProxyAuthorization {
 }
 
 /// A plain HTTP/3 `CONNECT`: a TCP tunnel to `authority`.
-#[derive(Debug)]
 pub struct ProxyConnect {
     /// The `:authority` pseudo-header, the `host:port` to tunnel to.
     pub authority: String,
@@ -77,7 +76,6 @@ pub struct ProxyConnect {
 
 /// An extended `CONNECT` with `:protocol connect-udp` (RFC 9298): a UDP tunnel
 /// to the target named by the path.
-#[derive(Debug)]
 pub struct ProxyConnectUdp {
     /// The `:path` pseudo-header, to be read with [`parse_connect_udp_target`].
     pub path: String,
@@ -88,7 +86,22 @@ pub struct ProxyConnectUdp {
     pub capsule_protocol: bool,
 }
 
-/// What a request stream's HEADERS asked of a proxy ingress.
+// Never derived: the authority and the path name the destination, and the
+// path may carry the credential.
+impl core::fmt::Debug for ProxyConnect {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ProxyConnect(<redacted>)")
+    }
+}
+
+impl core::fmt::Debug for ProxyConnectUdp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ProxyConnectUdp(<redacted>)")
+    }
+}
+
+/// What a request stream's HEADERS asked of a proxy ingress. Its debug
+/// rendering names the kind of request only.
 #[derive(Debug)]
 pub enum ProxyRequest {
     /// A TCP tunnel request.
@@ -372,6 +385,26 @@ mod tests {
             !rendered.contains("super-secret"),
             "a credential must never reach a debug rendering"
         );
+    }
+
+    #[test]
+    fn never_renders_a_path_credential_or_a_destination() {
+        let udp = classify_proxy_request(&connect_udp(
+            "/.well-known/masque/udp/secret-host.example/443/?credential=path-secret",
+            None,
+            true,
+        ))
+        .expect("classifies");
+        let tcp =
+            classify_proxy_request(&connect("tcp-dest.example:443", None)).expect("classifies");
+        for rendered in [format!("{udp:?}"), format!("{tcp:?}")] {
+            for secret in ["path-secret", "secret-host", "tcp-dest"] {
+                assert!(
+                    !rendered.contains(secret),
+                    "a debug rendering must name neither a credential nor a destination: {rendered}"
+                );
+            }
+        }
     }
 
     fn target(path: &str) -> Option<(String, u16)> {
