@@ -7,7 +7,7 @@
 //! lives in the private `warren-ss58`), no `X-Warren-*` request signing (that
 //! lives in the private `warren-identity`).
 //!
-//! BIP39 (the 12-word mnemonic <-> seed path and the on-disk mnemonic helper)
+//! BIP39 (the mnemonic <-> seed path and the on-disk mnemonic helper)
 //! is gated behind the default-on `bip39` feature. A deployer that supplies a
 //! raw seed (KMS/HSM/random) can drop it with `default-features = false` and
 //! keep only `derive_node_key`. Every buffer holding a secret is zeroized.
@@ -84,9 +84,37 @@ pub fn seed_from_mnemonic(mnemonic: &str) -> Result<Zeroizing<[u8; 32]>, Mnemoni
     Ok(seed32)
 }
 
+/// Words in the phrase drawn for a new wallet. Every reader accepts a
+/// phrase of any valid BIP39 length, so a wallet keeps the phrase it was
+/// created with; only what a new wallet draws follows this value.
+#[cfg(feature = "bip39")]
+pub const NEW_WALLET_PHRASE_WORDS: usize = 12;
+
+#[cfg(feature = "bip39")]
+const _: () = assert!(matches!(NEW_WALLET_PHRASE_WORDS, 12 | 15 | 18 | 21 | 24));
+
+/// Draw the BIP39 phrase of a new wallet: [`NEW_WALLET_PHRASE_WORDS`]
+/// English words from fresh OS entropy. The one place a Warren client
+/// draws a phrase, so the length is set here and nowhere else.
+///
+/// The source [`Mnemonic`] is `ZeroizeOnDrop` and the returned string is
+/// [`Zeroizing`]. Never log it.
+///
+/// # Panics
+///
+/// Never: generation fails only for a word count outside the BIP39 set,
+/// which the constant's compile-time check excludes.
+#[cfg(feature = "bip39")]
+#[must_use]
+pub fn new_wallet_mnemonic() -> Zeroizing<String> {
+    let generated = Mnemonic::generate(NEW_WALLET_PHRASE_WORDS)
+        .expect("BIP39 generation never fails for a valid word count");
+    Zeroizing::new(generated.to_string())
+}
+
 /// Loads a BIP39 mnemonic from `path`, or - if the file does not yet
-/// exist - generates a new 12-word one, writes it with mode `0o600` on
-/// Unix, and returns it.
+/// exist - draws a new one ([`new_wallet_mnemonic`]), writes it with mode
+/// `0o600` on Unix, and returns it.
 ///
 /// Guarantees:
 /// - **Idempotence**: successive calls with the same `path` return the
@@ -102,11 +130,6 @@ pub fn seed_from_mnemonic(mnemonic: &str) -> Result<Zeroizing<[u8; 32]>, Mnemoni
 ///
 /// I/O (read/write/permissions) or non-BIP39 file content.
 ///
-/// # Panics
-///
-/// Never panics in practice: `Mnemonic::generate(12)` only fails for a word
-/// count outside `{12, 15, 18, 21, 24}` (per BIP39), and `12` is a hardcoded
-/// literal here.
 #[cfg(feature = "bip39")]
 pub fn load_or_create_mnemonic(path: &Path) -> Result<Zeroizing<String>, MnemonicLoadError> {
     // We do not use `path.exists()` then `create_new` - that TOCTOU
@@ -141,13 +164,7 @@ pub fn load_or_create_mnemonic(path: &Path) -> Result<Zeroizing<String>, Mnemoni
         Err(e) => return Err(e.into()),
     }
 
-    // `Mnemonic` itself derives `ZeroizeOnDrop` (the `zeroize` bip39
-    // feature), so `generated` is scrubbed when it goes out of scope;
-    // `.to_string()` still allocates a fresh `String` that needs its
-    // own `Zeroizing` wrapper.
-    let generated = Mnemonic::generate(12)
-        .expect("BIP39 12-word generation never fails for a valid word count");
-    let mnemonic = Zeroizing::new(generated.to_string());
+    let mnemonic = new_wallet_mnemonic();
     match write_mnemonic_file(path, &mnemonic) {
         Ok(()) => Ok(mnemonic),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -417,13 +434,20 @@ mod tests {
         // Check what was returned is *really* a valid BIP39 mnemonic
         // (parse-able), not an empty placeholder.
         seed_from_mnemonic(&m).expect("returned string must be a valid mnemonic");
-        // 12 words = Warren standard (UX/security tradeoff - 128 bits
-        // of entropy suffice for a 256-bit symmetric-key scheme).
         assert_eq!(
             m.split_whitespace().count(),
-            12,
-            "must be a 12-word mnemonic"
+            NEW_WALLET_PHRASE_WORDS,
+            "a missing file gets the phrase a new wallet draws"
         );
+    }
+
+    #[test]
+    fn a_new_wallet_draws_a_readable_phrase_of_the_named_length() {
+        let first = new_wallet_mnemonic();
+        let second = new_wallet_mnemonic();
+        assert_eq!(first.split_whitespace().count(), NEW_WALLET_PHRASE_WORDS);
+        seed_from_mnemonic(&first).expect("the drawn phrase reads back");
+        assert_ne!(*first, *second, "each draw takes fresh entropy");
     }
 
     #[test]
