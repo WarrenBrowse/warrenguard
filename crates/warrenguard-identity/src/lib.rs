@@ -90,8 +90,10 @@ pub fn seed_from_mnemonic(mnemonic: &str) -> Result<Zeroizing<[u8; 32]>, Mnemoni
 #[cfg(feature = "bip39")]
 pub const NEW_WALLET_PHRASE_WORDS: usize = 12;
 
+// The app's restore screens open at 12 and 24 words only, so a wallet drawn
+// at 15, 18 or 21 could not be typed back into them.
 #[cfg(feature = "bip39")]
-const _: () = assert!(matches!(NEW_WALLET_PHRASE_WORDS, 12 | 15 | 18 | 21 | 24));
+const _: () = assert!(matches!(NEW_WALLET_PHRASE_WORDS, 12 | 24));
 
 /// Draw the BIP39 phrase of a new wallet: [`NEW_WALLET_PHRASE_WORDS`]
 /// English words from fresh OS entropy. The one place a Warren client
@@ -103,7 +105,7 @@ const _: () = assert!(matches!(NEW_WALLET_PHRASE_WORDS, 12 | 15 | 18 | 21 | 24))
 /// # Panics
 ///
 /// Never: generation fails only for a word count outside the BIP39 set,
-/// which the constant's compile-time check excludes.
+/// and the constant's compile-time check admits 12 and 24 alone.
 #[cfg(feature = "bip39")]
 #[must_use]
 pub fn new_wallet_mnemonic() -> Zeroizing<String> {
