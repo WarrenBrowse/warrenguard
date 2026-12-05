@@ -1,8 +1,34 @@
 # X-Wing hybrid post-quantum multihop HPKE seal (`/v2`)
 
-Status: implemented behind the `pq-hpke` cargo feature, **OFF by default**,
-awaiting real-exit validation before any client enables it. Additive: the
-classical X25519 `/v1` seal is untouched and stays the production default.
+Status (checked 2026-12-05): live on the Warren beta fleet. The `pq-hpke`
+cargo feature stays off by default in this engine, so a generic deployer opts
+in; every Warren exit is built with it (warren-core
+`scripts/build-exit.sh` passes `--features pq-hpke`, and section 6 of this
+repo's `CLAUDE.md` requires it), and the 6 beta exits all publish a signed
+1184-byte ML-KEM-768 key (measured: `GET
+https://api.beta.warrenbrowse.com/v1/multihop/directory`,
+`nodes[*].exit.exit_mlkem768_pubkey`, 2368 hex characters each). The seal was
+real-exit validated on 2026-07-17 (warren-core
+`docs/90-PQ-HPKE-ROLLOUT-STATUS.md`).
+
+A client seals `/v2` whenever the exit publishes that key. What it does when
+the key is missing depends on the client's `require_pq`:
+
+- desktop app: refuses the exit by default (`QuantumResistantState` defaults to
+  `On`, warren-app `mullvad-types/src/wireguard.rs`, read in
+  `mullvad-daemon/src/tunnel.rs`);
+- iOS: refuses by default, but falls back to `/v1` when its settings store
+  cannot be read (warren-app `ios/PacketTunnelCore/Actor/WarrenQuinnActor.swift`);
+- Android, and every client built on the Rust SDK: `require_pq: false`, so
+  `/v2` is preferred and `/v1` is the fallback (warren-app
+  `warren-jni/src/tunnel.rs`, warren-sdk-rs
+  `crates/warren-transport/src/multihop.rs`).
+
+The per-client lines above are a snapshot; the authority for client
+convergence is warren-core `docs/48-MIGRATION-STATUS.md`. The classical X25519
+`/v1` seal is unchanged and every exit still accepts it.
+The TLS layer under the seal has its own post-quantum key exchange:
+`91-PQ-TLS-KEY-EXCHANGE.md`.
 
 ## What this adds
 
