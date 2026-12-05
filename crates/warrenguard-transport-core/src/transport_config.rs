@@ -298,12 +298,17 @@ pub const BLACK_HOLE_COOLDOWN: Duration = Duration::from_secs(2);
 /// verdict on a still lossy link leave the MTU at its floor for ten minutes.
 pub const MTU_SEARCH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The DPLPMTUD settings every Warren profile shares.
+/// The DPLPMTUD settings every Warren profile shares. `black_hole_recovery`
+/// keeps the MTU a verdict dropped as the search's target until a search finds
+/// it again, retrying on a doubling backoff from [`BLACK_HOLE_COOLDOWN`] to
+/// [`MTU_SEARCH_INTERVAL`] instead of waiting the interval after the first
+/// search that ends short (warren-quinn delta 11).
 #[must_use]
 fn warren_mtu_discovery() -> MtuDiscoveryConfig {
     let mut cfg = MtuDiscoveryConfig::default();
     cfg.black_hole_cooldown(BLACK_HOLE_COOLDOWN)
-        .interval(MTU_SEARCH_INTERVAL);
+        .interval(MTU_SEARCH_INTERVAL)
+        .black_hole_recovery(true);
     cfg
 }
 
@@ -834,6 +839,10 @@ mod tests {
                 "{name}: got {rendered}"
             );
             assert!(rendered.contains("interval: 60s"), "{name}: got {rendered}");
+            assert!(
+                rendered.contains("black_hole_recovery: true"),
+                "{name}: got {rendered}"
+            );
         }
     }
 
