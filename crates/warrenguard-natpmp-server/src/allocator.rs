@@ -87,7 +87,14 @@ pub trait LiveSessions: Send + Sync {
 /// Like [`QuotaPeers`], the callback runs with the allocator's lock released,
 /// at most once per request.
 pub trait PortBudget: Send + Sync {
-    /// Ports `client_ip` may hold at once, or `None` for the default.
+    /// Ports what `client_ip` presented buys, or `None` for the default.
+    ///
+    /// The quota counts the ports of the requester's whole tenant
+    /// ([`QuotaPeers`]), so the allocator measures them against the sum of
+    /// the answers of every address of that tenant; an address answering
+    /// `None` adds nothing to a peer's sum, and a requester answering `None`
+    /// gets the configured quota. Answer for `client_ip` alone: a credential
+    /// counted under two addresses would be counted twice.
     fn budget_for(&self, client_ip: Ipv4Addr) -> Option<usize>;
 }
 
@@ -821,12 +828,7 @@ impl Allocator {
                     answers.tenant = Some(tenant());
                 }
                 if answers.budget.is_none() {
-                    answers.budget = Some(
-                        self.port_budget
-                            .get()
-                            .and_then(|b| b.budget_for(client_ip))
-                            .unwrap_or(self.quota_per_client),
-                    );
+                    answers.budget = Some(self.tenant_budget(client_ip, answers.tenant.as_ref()));
                 }
             }
             Question::HolderLive(holder) => {
@@ -839,6 +841,33 @@ impl Allocator {
                 answers.holder_live = Some((holder, live));
             }
         }
+    }
+
+    /// The ports `client_ip`'s tenant may hold together: what each of its
+    /// addresses bought, since the quota counts the ports of every one of
+    /// them. Read for the requesting address alone, a tenant on two addresses
+    /// was refused a port its second address had paid for whenever the first
+    /// still held its own: a client back on a new address after a crash
+    /// waited for the orphan reaper (about a minute) for a port it had
+    /// bought. Each answer is the budget one address bought, so the sum
+    /// buys nothing the addresses did not.
+    ///
+    /// An address the deployer does not answer for keeps the configured
+    /// quota, as before, and an unanswered peer adds nothing. Runs with the
+    /// allocator lock released, like every deployer callback.
+    fn tenant_budget(&self, client_ip: Ipv4Addr, tenant: Option<&HashSet<Ipv4Addr>>) -> usize {
+        let Some(budget) = self.port_budget.get() else {
+            return self.quota_per_client;
+        };
+        let Some(own) = budget.budget_for(client_ip) else {
+            return self.quota_per_client;
+        };
+        tenant
+            .into_iter()
+            .flatten()
+            .filter(|peer| **peer != client_ip)
+            .filter_map(|peer| budget.budget_for(*peer))
+            .fold(own, usize::saturating_add)
     }
 
     /// One pass of the allocation decision under the lock. Everything it

@@ -1001,6 +1001,79 @@ fn a_client_budget_overrides_the_configured_quota() {
     );
 }
 
+/// One tenant on two addresses, each with the budget its own credentials
+/// bought: one port each.
+struct OnePortPerAliceAddress;
+
+impl warrenguard_natpmp_server::allocator::PortBudget for OnePortPerAliceAddress {
+    fn budget_for(&self, client_ip: Ipv4Addr) -> Option<usize> {
+        (client_ip == ALICE || client_ip == ALICE_SECOND_SESSION).then_some(1)
+    }
+}
+
+struct AliceOnTwoAddresses;
+
+impl warrenguard_natpmp_server::allocator::QuotaPeers for AliceOnTwoAddresses {
+    fn peer_addresses(&self, client_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+        if client_ip == ALICE || client_ip == ALICE_SECOND_SESSION {
+            vec![ALICE, ALICE_SECOND_SESSION]
+        } else {
+            vec![client_ip]
+        }
+    }
+}
+
+/// The ports a tenant holds are counted over all of its addresses, so its
+/// budget must be too. Counting the ports of the group against the budget of
+/// the requesting address alone refused a restarted client on its new address
+/// for as long as its departed predecessor still held the port its own
+/// credential bought: the reaper's whole grace, about a minute (bench,
+/// 2026-12-05).
+#[test]
+fn a_tenant_s_budget_is_what_every_one_of_its_addresses_bought() {
+    use std::sync::Arc;
+
+    let alloc = Allocator::new();
+    assert!(alloc.set_quota_peers(Arc::new(AliceOnTwoAddresses)));
+    assert!(alloc.set_port_budget(Arc::new(OnePortPerAliceAddress)));
+    let now = Instant::now();
+    alloc
+        .allocate_at(ALICE, Proto::Udp, 41_641, 0, 600, now)
+        .expect("the first address maps the port its credential bought");
+
+    let second = alloc.allocate_at(ALICE_SECOND_SESSION, Proto::Udp, 41_641, 0, 600, now);
+
+    assert!(
+        second.is_ok(),
+        "the second address bought a port of its own; the first one's port must not use it up, got {second:?}"
+    );
+}
+
+/// Summing the budgets of a tenant's addresses never buys more ports than
+/// the credentials behind them: two addresses with one each hold two.
+#[test]
+fn a_tenant_holds_no_more_ports_than_its_addresses_bought_together() {
+    use std::sync::Arc;
+
+    let alloc = Allocator::new();
+    alloc.set_quota_peers(Arc::new(AliceOnTwoAddresses));
+    alloc.set_port_budget(Arc::new(OnePortPerAliceAddress));
+    let now = Instant::now();
+    alloc
+        .allocate_at(ALICE, Proto::Udp, 41_641, 0, 600, now)
+        .expect("first");
+    alloc
+        .allocate_at(ALICE_SECOND_SESSION, Proto::Udp, 41_641, 0, 600, now)
+        .expect("second");
+
+    let third = alloc.allocate_at(ALICE_SECOND_SESSION, Proto::Udp, 41_642, 0, 600, now);
+
+    assert!(
+        matches!(third, Err(NatPmpError::QuotaExceeded(ip)) if ip == ALICE_SECOND_SESSION),
+        "two credentials buy two ports for the tenant, got {third:?}"
+    );
+}
+
 /// Wiring the grouping twice would let a later caller widen every budget by
 /// answering with a narrower group, so only the first one counts.
 #[test]
