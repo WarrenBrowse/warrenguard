@@ -763,6 +763,9 @@ pub struct MultiHopSupervisor {
     /// disclosed to, or reproduced by, another. A watch so a deployer can
     /// follow it ([`Self::placement_rx`]).
     placement: watch::Sender<Option<(ExitId, std::net::Ipv4Addr)>>,
+    /// The circuit of the last session an overlap swap replaced, published
+    /// once that session's close has been sent ([`Self::retired_rx`]).
+    retired: watch::Sender<Option<CircuitTarget>>,
     /// Shared state of the goodput prober ([`crate::path_health`]):
     /// tracker episode memory, reply stream and probe tap. The tap is
     /// installed on every published bundle; one prober task runs per
@@ -917,6 +920,7 @@ impl MultiHopSupervisor {
             overlap: Arc::new(Notify::new()),
             target,
             placement: watch::channel(None).0,
+            retired: watch::channel(None).0,
             prober: crate::path_health::ProberShared::new(rand::random()),
             admission: SessionAdmission::default(),
             route_anchor: None,
@@ -1032,6 +1036,19 @@ impl MultiHopSupervisor {
     #[must_use]
     pub fn placement_rx(&self) -> watch::Receiver<Option<(ExitId, std::net::Ipv4Addr)>> {
         self.placement.subscribe()
+    }
+
+    /// Subscribe to the sessions overlap swaps replace: after each swap, once
+    /// the replaced session is closed and its close has been sent (or a
+    /// bound passed), the circuit it was on. Until then the replaced session
+    /// still needs its relay: a deployer that fences what the tunnel may
+    /// reach keeps that relay reachable until this names it, or the close is
+    /// dropped and the exit spreads part of the downlink over a session
+    /// nobody reads until its idle timeout. Holding the receiver does not
+    /// keep the supervisor alive.
+    #[must_use]
+    pub fn retired_rx(&self) -> watch::Receiver<Option<CircuitTarget>> {
+        self.retired.subscribe()
     }
 
     /// Session-placement hint for the next setup request to `exit_id`: the
@@ -1528,6 +1545,7 @@ impl MultiHopSupervisor {
                                 if self.tx.send(Some(new_bundle.clone())).is_err() {
                                     return Ok(());
                                 }
+                                let handover = new_bundle.take_over_downlink(bundle.clone());
                                 if let Some(observer) = self.config.on_overlap_swapped.as_ref() {
                                     observer(&new_target);
                                 }
@@ -1550,7 +1568,13 @@ impl MultiHopSupervisor {
                                     session_target.relay.relay_ed25519_pubkey,
                                     bundle.quinn_stats().path.rtt,
                                 );
-                                Self::spawn_deferred_close(bundle.clone(), primary.clone());
+                                Self::spawn_deferred_close(
+                                    bundle.clone(),
+                                    primary.clone(),
+                                    handover,
+                                    session_target.clone(),
+                                    self.retired.clone(),
+                                );
                                 tracing::info!(
                                     "multi-hop overlap migration: swapped to a fresh session, old draining"
                                 );
@@ -2507,11 +2531,27 @@ impl MultiHopSupervisor {
     /// Close an OLD bundle after a grace once a make-before-break overlap has
     /// swapped to a new one, so in-flight downlink packets on the old session
     /// finish draining before its connections go away.
-    fn spawn_deferred_close(old: Arc<MultiHopBundle>, old_primary: Arc<MultiHopClient>) {
+    /// Retires the session an overlap swap replaced: it keeps delivering its
+    /// downlink through `handover` for the grace, is closed, and is reported
+    /// on `retired` once its close has been sent.
+    fn spawn_deferred_close(
+        old: Arc<MultiHopBundle>,
+        old_primary: Arc<MultiHopClient>,
+        handover: crate::bundle::DownlinkHandover,
+        old_target: CircuitTarget,
+        retired: watch::Sender<Option<CircuitTarget>>,
+    ) {
         tokio::spawn(async move {
             tokio::time::sleep(OVERLAP_DEFERRED_CLOSE_GRACE).await;
             old.force_close_for_reconnect();
+            old.close_sent(OVERLAP_CLOSE_SENT_BOUND).await;
+            let delivered = handover.finish(OVERLAP_HANDOVER_DRAIN_BOUND).await;
             drop(old_primary);
+            tracing::info!(
+                delivered_after_swap = delivered,
+                "multi-hop overlap migration: old session closed"
+            );
+            retired.send_replace(Some(old_target));
         });
     }
 
@@ -3025,13 +3065,23 @@ fn pq_dial_key(target: &CircuitTarget) -> Option<&[u8]> {
 
 /// Sampling cadence of the dead-path watch.
 /// Grace before a make-before-break overlap closes the OLD bundle after
-/// the published session is swapped to the new one. This is a SHORT settle
-/// delay so the old connection's teardown does not race the new session's first
-/// scheduler tick; it does NOT deliver in-flight downlink to the application
-/// (the supervised pump reads only the PUBLISHED bundle, which is already the
-/// new one after the swap). Kept brief on purpose: a longer grace would hold the
+/// the published session is swapped to the new one. During it the old bundle's
+/// downlink is still delivered through the new one
+/// ([`MultiHopBundle::take_over_downlink`]): an exit that keeps the session's
+/// address for both spreads its downlink over the old connections too, until
+/// their close reaches it. Kept brief on purpose: a longer grace would hold the
 /// old exit slot during exactly the drain scenario this targets.
 const OVERLAP_DEFERRED_CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// Longest wait for the replaced session's close to be sent before it is
+/// reported retired anyway ([`MultiHopSupervisor::retired_rx`]). A close is
+/// sent at once; the wait covers the closing period, three probe timeouts of
+/// the path, so only a path with seconds of RTT reaches the bound.
+const OVERLAP_CLOSE_SENT_BOUND: Duration = Duration::from_secs(3);
+
+/// Longest wait, once the replaced session is closed, for the packets it
+/// received before its close to be handed to the consumer.
+const OVERLAP_HANDOVER_DRAIN_BOUND: Duration = Duration::from_millis(200);
 
 const DEAD_PATH_POLL: Duration = Duration::from_secs(3);
 
@@ -5451,6 +5501,119 @@ mod run_tests {
             swapped.lock().expect("swapped lock")[0],
             next.exit_id,
             "the first swap landed on the exit its overlap dialled"
+        );
+
+        drop(rx);
+        drop(handle);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    /// An IPv4 UDP packet to the tunnel address, marked by `tag`.
+    fn downlink_packet(tag: u8) -> Vec<u8> {
+        vec![
+            0x45, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 9, 9, 9, 9, 10,
+            66, 1, 2, 0x00, 0x35, 0xc0, 0x00, 0x00, 0x09, 0x00, 0x00, tag,
+        ]
+    }
+
+    /// What [`swapped_from_to`] hands back: the supervisor's handle, its
+    /// session watch, its retired watch and its task.
+    type Swapped = (
+        SupervisorHandle,
+        watch::Receiver<Option<Arc<MultiHopBundle>>>,
+        watch::Receiver<Option<CircuitTarget>>,
+        tokio::task::JoinHandle<Result<(), MultiHopError>>,
+    );
+
+    /// Dials a session on `serving` and moves it onto `next` with an overlap
+    /// swap; returns once the swap is committed.
+    async fn swapped_from_to(
+        serving: &FakeMultihopExit,
+        next: &FakeMultihopExit,
+        operational_key: &SigningKey,
+    ) -> Swapped {
+        let (swapped_tx, swapped) = tokio::sync::oneshot::channel();
+        let swapped_tx = Mutex::new(Some(swapped_tx));
+        let mut config = config_with_fake_exit(serving, operational_key);
+        config.on_overlap_swapped = Some(Arc::new(move |_target: &CircuitTarget| {
+            if let Some(tx) = swapped_tx.lock().expect("swapped lock").take() {
+                let _ = tx.send(());
+            }
+        }));
+        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let handle = supervisor.handle();
+        let retired = supervisor.retired_rx();
+        let task = tokio::spawn(supervisor.run());
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("the cold dial publishes a session")
+            .expect("watch sender alive");
+        handle.migrate_to(circuit_to(next, next.relay.relay_id, operational_key));
+        tokio::time::timeout(Duration::from_secs(5), swapped)
+            .await
+            .expect("the overlap swaps the session")
+            .expect("swap observer alive");
+        (handle, rx, retired, task)
+    }
+
+    /// The exit keeps the session's address for the overlap and spreads its
+    /// downlink over the old connections and the new ones until it learns the
+    /// old ones closed. What it puts on an old one after the swap must still
+    /// reach the consumer, which reads only the published session: on the
+    /// bench every packet routed so was lost, half the pings for 25 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_the_old_session_receives_after_a_swap_reaches_the_consumer() {
+        let operational_key = SigningKey::from_bytes(&[0x53; 32]);
+        let serving = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6c; 16]));
+        let next = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6d; 16]));
+        let (handle, rx, _retired, task) = swapped_from_to(&serving, &next, &operational_key).await;
+        let published = rx.borrow().clone().expect("the swap publishes a session");
+
+        let packet = downlink_packet(0x5a);
+        serving
+            .to_leg
+            .send((0, packet.clone()))
+            .expect("the old leg is still served");
+
+        let received = tokio::time::timeout(Duration::from_millis(800), published.recv())
+            .await
+            .expect("the packet the old session received reaches the consumer")
+            .expect("the published session is alive");
+        assert_eq!(received, packet);
+
+        drop(rx);
+        drop(handle);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    /// The replaced session is reported retired only once its close has been
+    /// sent: a deployer narrows its firewall on that report, and a close the
+    /// firewall drops leaves the exit holding the old connections until its
+    /// idle timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replaced_session_is_reported_retired_once_its_exit_saw_it_close() {
+        let operational_key = SigningKey::from_bytes(&[0x54; 32]);
+        let serving = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6e; 16]));
+        let next = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6f; 16]));
+        let (handle, rx, mut retired, task) =
+            swapped_from_to(&serving, &next, &operational_key).await;
+
+        tokio::time::timeout(Duration::from_secs(5), retired.changed())
+            .await
+            .expect("the replaced session is reported retired")
+            .expect("supervisor alive");
+        let reported = retired
+            .borrow()
+            .clone()
+            .expect("the report names the replaced circuit");
+        assert_eq!(reported.exit_id, serving.exit_id);
+        assert!(
+            serving.closed_at()[0].is_some(),
+            "the replaced session's close must have reached its exit before the report"
+        );
+        assert!(
+            next.closed_at()[0].is_none(),
+            "the session swapped in stays open"
         );
 
         drop(rx);

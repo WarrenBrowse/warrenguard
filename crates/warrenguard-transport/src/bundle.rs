@@ -43,6 +43,25 @@ pub const MAX_BONDED_CONNECTIONS: usize = 8;
 /// into Quinn's own receive queue; nothing is dropped here.
 const MERGED_DOWNLINK_BOUND: usize = 2048;
 
+/// A predecessor's downlink delivered through its successor, from
+/// [`MultiHopBundle::take_over_downlink`].
+#[derive(Debug)]
+pub struct DownlinkHandover {
+    delivered: Arc<AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DownlinkHandover {
+    /// Lets the hand-over deliver what the predecessor received before its
+    /// sessions ended, for at most `bound`, stops it, and returns how many
+    /// packets it delivered.
+    pub async fn finish(mut self, bound: std::time::Duration) -> u64 {
+        let _ = tokio::time::timeout(bound, &mut self.task).await;
+        self.task.abort();
+        self.delivered.load(Ordering::Relaxed)
+    }
+}
+
 /// Uplink packets between two refreshes of the cached [`RoutingPlan`].
 ///
 /// The plan reads every leg's `max_datagram_size`, which locks each Quinn
@@ -186,6 +205,10 @@ pub struct MultiHopBundle {
     /// attached before it, and so the drained-bundle signal stays
     /// correct.
     merged_tx: PlMutex<Option<mpsc::Sender<Vec<u8>>>>,
+    /// The merged channel's way in for a predecessor's downlink during a
+    /// swap ([`Self::take_over_downlink`]). Weak, so it never keeps the
+    /// channel open past its readers the way `merged_tx` would.
+    merged_weak: mpsc::WeakSender<Vec<u8>>,
     /// First session-fatal receive error observed by any reader task.
     /// `closed()` resolves as soon as this is set: ONE dead session
     /// tears the whole bundle down (the supervisor redials all N), so
@@ -284,6 +307,7 @@ impl MultiHopBundle {
             clients: RwLock::new(clients),
             rr: AtomicUsize::new(0),
             merged_rx: tokio::sync::Mutex::new(merged_rx),
+            merged_weak: merged_tx.downgrade(),
             merged_tx: PlMutex::new(Some(merged_tx)),
             closed_tx,
             reader_tasks: PlMutex::new(reader_tasks),
@@ -456,6 +480,55 @@ impl MultiHopBundle {
     #[must_use]
     pub fn clients(&self) -> Vec<Arc<MultiHopClient>> {
         self.clients.read().clone()
+    }
+
+    /// Delivers what `predecessor` still receives through this bundle's
+    /// [`Self::recv`], until the predecessor's sessions end.
+    ///
+    /// An exit that keeps the session's address for the overlap (the
+    /// placement hint names it) holds the old connections and the new ones
+    /// under that one address, and spreads the downlink over all of them
+    /// until it learns the old ones closed. The consumer reads only the
+    /// published bundle, so without this every packet the exit put on an old
+    /// connection after the swap would be read by nobody. Only IP packets are
+    /// handed over: a control frame or a padding dummy names the old session
+    /// and means nothing on this one.
+    #[must_use]
+    pub fn take_over_downlink(&self, predecessor: Arc<MultiHopBundle>) -> DownlinkHandover {
+        let delivered = Arc::new(AtomicU64::new(0));
+        let into = self.merged_weak.clone();
+        let task = tokio::spawn({
+            let delivered = Arc::clone(&delivered);
+            async move {
+                while let Ok(payload) = predecessor.recv().await {
+                    if !matches!(payload.first().map(|b| b >> 4), Some(4 | 6)) {
+                        continue;
+                    }
+                    let Some(into) = into.upgrade() else {
+                        return;
+                    };
+                    if into.send(payload).await.is_err() {
+                        return;
+                    }
+                    delivered.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        DownlinkHandover { delivered, task }
+    }
+
+    /// Resolves once every session's close has been sent to its peer, or
+    /// after `bound`. Call it after closing the sessions: a firewall that
+    /// stops letting the bundle reach its relay before then drops the close,
+    /// and the exit then keeps the sessions until its idle timeout.
+    pub async fn close_sent(&self, bound: std::time::Duration) {
+        let clients = self.clients();
+        let _ = tokio::time::timeout(bound, async {
+            for client in &clients {
+                client.close_sent().await;
+            }
+        })
+        .await;
     }
 
     /// Clones of every session's Quinn connection, for

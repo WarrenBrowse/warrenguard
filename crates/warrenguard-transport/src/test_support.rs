@@ -510,6 +510,10 @@ pub(crate) struct FakeMultihopExit {
     /// Pushes a sealed control datagram to every admitted leg, optionally
     /// followed by a close with the given code.
     pub(crate) downlink: tokio::sync::broadcast::Sender<(WarrenControlMessage, Option<u32>)>,
+    /// Sends a sealed inner packet down one admitted leg alone, named by its
+    /// answer-order index: what an exit's downlink puts on one connection of
+    /// the several that hold one address.
+    pub(crate) to_leg: tokio::sync::broadcast::Sender<(usize, Vec<u8>)>,
     on_next_dial: NextDialHook,
     _server_ep: Endpoint,
 }
@@ -552,6 +556,8 @@ pub(crate) struct FakeLeg {
     pub(crate) answered_at: Instant,
     /// When the first datagram arrived after that reply, if one did.
     pub(crate) first_datagram_at: Option<Instant>,
+    /// When this exit saw the connection end, if it did.
+    pub(crate) closed_at: Option<Instant>,
     /// Inner packets that were neither a probe nor cover: user traffic.
     pub(crate) user_packets: usize,
 }
@@ -576,6 +582,12 @@ impl FakeMultihopExit {
             .iter()
             .map(|leg| leg.first_datagram_at.map(|at| at - leg.answered_at))
             .collect()
+    }
+
+    /// For every admitted connection, in answer order, when this exit saw it
+    /// end (`None`: still open).
+    pub(crate) fn closed_at(&self) -> Vec<Option<Instant>> {
+        self.legs.lock().iter().map(|leg| leg.closed_at).collect()
     }
 
     /// User packets each admitted connection carried, in answer order.
@@ -635,6 +647,7 @@ struct FakeExitBehaviour {
     lease_requests: Arc<parking_lot::Mutex<Vec<Option<[u8; SESSION_TOKEN_LEN]>>>>,
     lease_script: Arc<parking_lot::Mutex<std::collections::VecDeque<Option<u8>>>>,
     downlink: tokio::sync::broadcast::Sender<(WarrenControlMessage, Option<u32>)>,
+    to_leg: tokio::sync::broadcast::Sender<(usize, Vec<u8>)>,
 }
 
 const FAKE_EXIT_IKM: [u8; 32] = [0x99; 32];
@@ -835,6 +848,7 @@ async fn serve_one_fake_exit_connection(
         legs.push(FakeLeg {
             answered_at: Instant::now(),
             first_datagram_at: None,
+            closed_at: None,
             user_packets: 0,
         });
         legs.len() - 1
@@ -843,6 +857,7 @@ async fn serve_one_fake_exit_connection(
     // The setup reply was sealed at seq 0.
     let mut reverse_seq = 1u64;
     let mut pushed = behaviour.downlink.subscribe();
+    let mut to_leg = behaviour.to_leg.subscribe();
     let seal_control = |msg: &WarrenControlMessage, seq: u64| {
         encode_control(msg)
             .ok()
@@ -853,8 +868,24 @@ async fn serve_one_fake_exit_connection(
         let datagram = tokio::select! {
             read = conn.read_datagram() => match read {
                 Ok(datagram) => datagram,
-                Err(_) => return,
+                Err(_) => {
+                    if let Some(leg) = leg {
+                        behaviour.legs.lock()[leg].closed_at = Some(Instant::now());
+                    }
+                    return;
+                }
             },
+            packet = to_leg.recv(), if leg.is_some() => {
+                if let Ok((target, packet)) = packet
+                    && Some(target) == leg
+                    && let Ok(frame) = exit_session.seal_response(&packet, 0, reverse_seq)
+                    && let Ok(wire) = encode_frame(&frame)
+                {
+                    reverse_seq += 1;
+                    let _ = conn.send_datagram(wire.into());
+                }
+                continue;
+            }
             push = pushed.recv(), if leg.is_some() => {
                 let Ok((msg, close)) = push else {
                     continue;
@@ -1041,6 +1072,7 @@ pub(crate) fn spawn_fake_multihop_exit_on(
         lease_requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
         lease_script: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
         downlink: tokio::sync::broadcast::channel(16).0,
+        to_leg: tokio::sync::broadcast::channel(64).0,
     };
 
     let refuse_handshake = Arc::new(AtomicBool::new(false));
@@ -1117,6 +1149,7 @@ pub(crate) fn spawn_fake_multihop_exit_on(
         lease_requests: behaviour.lease_requests,
         lease_script: behaviour.lease_script,
         downlink: behaviour.downlink,
+        to_leg: behaviour.to_leg,
         on_next_dial,
         _server_ep: server_ep,
     })

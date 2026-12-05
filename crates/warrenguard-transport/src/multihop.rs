@@ -2091,6 +2091,13 @@ impl MultiHopClient {
         );
     }
 
+    /// Resolves once this session's connection is closed and its close has
+    /// been sent to the peer (the endpoint holds no connection any more).
+    /// Pending for as long as the connection is open.
+    pub async fn close_sent(&self) {
+        self.endpoint.wait_idle().await;
+    }
+
     /// Snapshot of the underlying Quinn connection statistics
     /// ([`quinn::ConnectionStats`]). Surfaces the BBR / Cubic
     /// congestion window (`path.cwnd`), smoothed RTT (`path.rtt`),
