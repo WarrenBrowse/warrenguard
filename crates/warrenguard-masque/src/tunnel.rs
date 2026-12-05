@@ -248,11 +248,16 @@ impl CapsuleBuffer {
     }
 }
 
-/// Writes a complete response on `send`, finishes it, and stops reading the
-/// request: the shape of every answer that opens no tunnel.
+/// Writes a complete response on `send` and finishes it: the shape of every
+/// answer that opens no tunnel. The request side is left to the stream's
+/// drop, which stops it with code 0. It is never stopped with `H3_NO_ERROR`:
+/// Firefox reads that code on a CONNECT stream as "send no more body, the
+/// answer follows" and drops the answer that did follow, so a refused page
+/// waited until the proxy connection closed (30 to 98 s, measured on
+/// 2026-12-05) instead of failing at once.
 pub(crate) async fn respond_and_close(
     send: &mut SendStream,
-    recv: &mut RecvStream,
+    _recv: &mut RecvStream,
     response: &[u8],
 ) {
     // Value-free: the status alone, which names no destination and no peer.
@@ -262,7 +267,6 @@ pub(crate) async fn respond_and_close(
     );
     let _ = send.write_all(response).await;
     let _ = send.finish();
-    let _ = recv.stop(H3_NO_ERROR);
 }
 
 /// The `:status` of an encoded response, for the log line above; `0` when the
