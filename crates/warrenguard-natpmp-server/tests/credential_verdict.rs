@@ -34,15 +34,21 @@ const CREDENTIAL: &[u8] = b"an opaque entitlement envelope";
 struct Authority {
     verdict: CredentialVerdict,
     required: bool,
+    cap: Option<Duration>,
     bound: Mutex<Vec<(Vec<u8>, Allocation)>>,
     released_by: Mutex<Vec<Ipv4Addr>>,
 }
 
 impl Authority {
     fn new(verdict: CredentialVerdict, required: bool) -> Arc<Self> {
+        Self::capped(verdict, required, None)
+    }
+
+    fn capped(verdict: CredentialVerdict, required: bool, cap: Option<Duration>) -> Arc<Self> {
         Arc::new(Self {
             verdict,
             required,
+            cap,
             bound: Mutex::new(Vec::new()),
             released_by: Mutex::new(Vec::new()),
         })
@@ -69,6 +75,10 @@ impl CredentialAuthority for Authority {
 
     fn requires_credential(&self) -> bool {
         self.required
+    }
+
+    fn lifetime_cap(&self, _credential: &[u8]) -> Option<Duration> {
+        self.cap
     }
 
     fn on_granted(&self, credential: &[u8], allocation: &Allocation) {
@@ -139,6 +149,21 @@ async fn round_trip(client: &UdpSocket, server: SocketAddr, frame: &[u8]) -> (u1
     (
         u16::from_be_bytes([buf[2], buf[3]]),
         u16::from_be_bytes([buf[10], buf[11]]),
+    )
+}
+
+/// The result code and the lifetime a Map response grants.
+async fn granted_lifetime(client: &UdpSocket, server: SocketAddr, frame: &[u8]) -> (u16, u32) {
+    client.send_to(frame, server).await.expect("send");
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(TIMEOUT, client.recv_from(&mut buf))
+        .await
+        .expect("response before timeout")
+        .expect("recv");
+    assert!(n >= 16, "short map response: {n} bytes");
+    (
+        u16::from_be_bytes([buf[2], buf[3]]),
+        u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
     )
 }
 
@@ -362,4 +387,68 @@ async fn a_delete_that_released_nothing_tells_the_authority_nothing() {
 
     assert_eq!(code, SUCCESS);
     assert!(authority.released_by().is_empty());
+}
+
+#[tokio::test]
+async fn a_granted_credential_maps_no_longer_than_its_authority_allows() {
+    // What a credential bought can end before the RFC maximum (an entitlement
+    // spendable for one epoch): the mapping must not outlive it.
+    let authority = Authority::capped(
+        CredentialVerdict::Grant,
+        true,
+        Some(Duration::from_secs(90)),
+    );
+    let server = spawn_server(authority, Arc::new(Allocator::new())).await;
+
+    let (code, lifetime) = granted_lifetime(
+        &client().await,
+        server,
+        &map_request(MapProto::Udp, 0, 3600, Some(CREDENTIAL)),
+    )
+    .await;
+
+    assert_eq!(code, SUCCESS);
+    assert!(
+        (89..=90).contains(&lifetime),
+        "the mapping runs past what its credential bought: {lifetime} s"
+    );
+}
+
+#[tokio::test]
+async fn a_cap_below_the_rfc_minimum_still_maps_for_the_minimum() {
+    let authority = Authority::capped(CredentialVerdict::Grant, true, Some(Duration::from_secs(5)));
+    let server = spawn_server(authority, Arc::new(Allocator::new())).await;
+
+    let (code, lifetime) = granted_lifetime(
+        &client().await,
+        server,
+        &map_request(MapProto::Udp, 0, 3600, Some(CREDENTIAL)),
+    )
+    .await;
+
+    assert_eq!(code, SUCCESS);
+    assert!(
+        (59..=60).contains(&lifetime),
+        "RFC 6886 floor not kept: {lifetime} s"
+    );
+}
+
+#[tokio::test]
+async fn a_request_without_a_credential_is_not_held_to_a_credential_cap() {
+    let authority = Authority::capped(
+        CredentialVerdict::Grant,
+        false,
+        Some(Duration::from_secs(90)),
+    );
+    let server = spawn_server(authority, Arc::new(Allocator::new())).await;
+
+    let (code, lifetime) = granted_lifetime(
+        &client().await,
+        server,
+        &map_request(MapProto::Udp, 0, 600, None),
+    )
+    .await;
+
+    assert_eq!(code, SUCCESS);
+    assert!((599..=600).contains(&lifetime), "{lifetime} s");
 }

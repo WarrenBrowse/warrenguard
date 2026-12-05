@@ -138,6 +138,18 @@ pub trait CredentialAuthority: Send + Sync {
         false
     }
 
+    /// The longest a mapping granted on `credential` may live, when what the
+    /// credential bought ends before the lifetime the client asked for (an
+    /// entitlement spendable for one epoch must not keep a port forwarded
+    /// through the next). Asked once [`Self::present`] granted it; the
+    /// lifetime handed to the backend is the shorter of the two, never below
+    /// the RFC 6886 minimum, and a renewal asks again. `None`, the default,
+    /// caps nothing.
+    fn lifetime_cap(&self, credential: &[u8]) -> Option<std::time::Duration> {
+        let _ = credential;
+        None
+    }
+
     /// `credential` was granted and now holds `allocation`: one call per
     /// successful Map request that presented one, renewals included, so both
     /// legs of a TCP+UDP pair each report their own slot of the same port.
@@ -509,7 +521,17 @@ impl<B: PortForwardingBackend + 'static> Server<B> {
                     warrenguard_config::NATPMP_LIFETIME_MIN_SECS,
                     warrenguard_config::NATPMP_LIFETIME_MAX_SECS,
                 );
-                let lifetime = std::time::Duration::from_secs(u64::from(clamped_secs));
+                let mut lifetime = std::time::Duration::from_secs(u64::from(clamped_secs));
+                // A mapping lives no longer than what its credential bought.
+                if let Some(cap) = granted_credential
+                    .zip(authority)
+                    .and_then(|(credential, authority)| authority.lifetime_cap(credential))
+                {
+                    let floor = std::time::Duration::from_secs(u64::from(
+                        warrenguard_config::NATPMP_LIFETIME_MIN_SECS,
+                    ));
+                    lifetime = lifetime.min(cap.max(floor));
+                }
                 // The client's suggested external port (RFC 6886 §3.3)
                 // is forwarded as-is; the allocator decides whether it
                 // can honour it. `0` = no preference.
