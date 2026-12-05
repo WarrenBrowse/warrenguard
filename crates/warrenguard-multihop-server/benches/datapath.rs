@@ -66,7 +66,7 @@ fn flow_noter(c: &mut Criterion) {
     // The steady state: a flow already announced, so the memo must answer
     // without the caller ever reaching for the router lock.
     g.bench_function("memoized_hit", |b| {
-        let mut noter = FlowNoter::new();
+        let mut noter = FlowNoter::default();
         noter.is_first_of_flow(&pkt);
         b.iter(|| black_box(noter.is_first_of_flow(black_box(&pkt))));
     });
@@ -127,7 +127,7 @@ fn uplink_gate_chain(c: &mut Criterion) {
     c.bench_function("uplink_gate_chain", |b| {
         let sink = DaitaSink::off();
         let mut gate = SpoofGate::new(ASSIGNED, None, "bench");
-        let mut noter = FlowNoter::new();
+        let mut noter = FlowNoter::default();
         b.iter(|| {
             sink.fire(&[DaitaEvent::TunnelRecv]);
             if gate.admits(black_box(&pkt)) {

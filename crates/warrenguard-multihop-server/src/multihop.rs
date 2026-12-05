@@ -2564,6 +2564,10 @@ struct RouteSlot<A> {
     /// prefers this over the 5-tuple hash so two independent sessions
     /// sharing one sticky IP never receive each other's return packets.
     flows: HashMap<u64, tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// Moved each time a takeover look replaces a sender of this address:
+    /// every connection of the address then announces its flows again, so a
+    /// flow the replaced sender had learned goes to the one carrying it.
+    relearn: Arc<AtomicU64>,
     _addr: std::marker::PhantomData<A>,
 }
 
@@ -2579,6 +2583,7 @@ impl<A> RouteSlot<A> {
             }],
             rr: std::sync::atomic::AtomicUsize::new(0),
             flows: HashMap::new(),
+            relearn: Arc::new(AtomicU64::new(0)),
             _addr: std::marker::PhantomData,
         }
     }
@@ -2890,6 +2895,7 @@ impl<A: std::hash::Hash + Eq + Copy> RouteTable<A> {
         convict_on_silence: bool,
     ) -> Evictions {
         let mut evicted = Evictions::default();
+        let mut newly_replaced = false;
         snapshot.retain(|p| {
             let closed = p.peer.as_ref().is_some_and(|c| c.is_closed());
             let app_silent = p.activity.load(Ordering::Relaxed) == p.activity_seen;
@@ -2912,12 +2918,28 @@ impl<A: std::hash::Hash + Eq + Copy> RouteTable<A> {
                 // share of new flows until it is heard again. A live old
                 // session in a make-before-break swap still ACKs what it
                 // reads until its close, so it is never replaced before it.
-                p.replaced
-                    .store(app_silent && peer_silent, Ordering::Relaxed);
+                let replaced = app_silent && peer_silent;
+                if replaced && !p.replaced.swap(true, Ordering::Relaxed) {
+                    newly_replaced = true;
+                } else if !replaced {
+                    p.replaced.store(false, Ordering::Relaxed);
+                }
             }
             reason.is_none()
         });
+        if newly_replaced && let Some(slot) = self.0.lock().get(&ip) {
+            slot.relearn.fetch_add(1, Ordering::Relaxed);
+        }
         evicted
+    }
+
+    /// The relearn generation of `ip`'s slot (see [`RouteSlot::relearn`]),
+    /// or a generation of its own that never moves when `ip` has no slot.
+    fn relearn_generation(&self, ip: A) -> Arc<AtomicU64> {
+        self.0
+            .lock()
+            .get(&ip)
+            .map_or_else(|| Arc::new(AtomicU64::new(0)), |slot| slot.relearn.clone())
     }
 
     /// One round of the permanent patrol (see [`patrol_stale_downlinks`])
@@ -3274,6 +3296,12 @@ impl MultihopTunRouter {
     ) -> Evictions {
         self.routes_v6
             .evict_stale_predecessors(ip, snapshot, convict_on_silence)
+    }
+
+    /// The relearn generation of `ip`'s downlink slot, which a connection's
+    /// [`FlowNoter`] follows.
+    fn relearn_generation(&self, ip: Ipv4Addr) -> Arc<AtomicU64> {
+        self.routes.relearn_generation(ip)
     }
 
     /// Routes one inner packet to a connection owning its destination
@@ -5319,9 +5347,10 @@ async fn serve_terminating_connection<T>(
     let mut tun_writer = TunWriter::new(tun.clone(), LABEL);
     let mut spoof_gate = SpoofGate::new(assigned_ip, assigned_ip_v6, LABEL);
     let mut pool_gate = PoolGate::new(pool, LABEL);
+    let relearn = router_rx.relearn_generation(assigned_ip);
     let rx_task = tokio::spawn(async move {
         let mut report = RxReport::new(LABEL);
-        let mut flows = FlowNoter::new();
+        let mut flows = FlowNoter::with_relearn(relearn);
         loop {
             let Ok(datagram) = conn_rx.read_datagram().await else {
                 return;
@@ -5744,9 +5773,10 @@ async fn serve_pq_datagram_pump<T>(
     let mut tun_writer = TunWriter::new(tun.clone(), LABEL);
     let mut spoof_gate = SpoofGate::new(assigned_ip, assigned_ip_v6, LABEL);
     let mut pool_gate = PoolGate::new(pool, LABEL);
+    let relearn = router_rx.relearn_generation(assigned_ip);
     let rx_task = tokio::spawn(async move {
         let mut report = RxReport::new(LABEL);
-        let mut flows = FlowNoter::new();
+        let mut flows = FlowNoter::with_relearn(relearn);
         let mut evicted_log = RateLimited::new(10_000);
         loop {
             let Ok(datagram) = conn_rx.read_datagram().await else {
@@ -8097,6 +8127,29 @@ mod tests {
             "no new flow may go to a sender silent since its successor came"
         );
         assert_eq!(Takeover::received(&mut t.new_rx), 32);
+    }
+
+    #[tokio::test]
+    async fn the_look_that_replaces_a_predecessor_asks_the_address_to_relearn_once() {
+        // Its successor must announce again the flows it already carried, or
+        // the ones the predecessor had learned stay with it.
+        let mut t = Takeover::new();
+        let relearn = t.router.relearn_generation(t.ip);
+        let at_start = relearn.load(Ordering::Relaxed);
+
+        t.look();
+        let after_first = relearn.load(Ordering::Relaxed);
+        t.look();
+
+        assert_ne!(
+            after_first, at_start,
+            "the first look replaces the silent predecessor"
+        );
+        assert_eq!(
+            relearn.load(Ordering::Relaxed),
+            after_first,
+            "a predecessor already replaced is not news"
+        );
     }
 
     #[tokio::test]

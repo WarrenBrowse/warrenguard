@@ -663,15 +663,31 @@ impl PoolGate {
 /// Lock-free per-connection memo of the flows already announced to the
 /// downlink router. The owner of a flow is set once (first-writer-wins), so
 /// the router lock is only ever taken on a flow's FIRST uplink packet, never
-/// on the bulk data that follows. Cleared coarsely at the cap.
+/// on the bulk data that follows. Cleared coarsely at the cap, and whenever
+/// the address's relearn generation moves (a predecessor on the address was
+/// replaced, so a flow it had learned must go to whoever carries it now).
 #[derive(Default)]
-pub struct FlowNoter(pub(crate) HashSet<u64>);
+pub struct FlowNoter(pub(crate) HashSet<u64>, Option<Relearn>);
+
+/// The relearn generation a [`FlowNoter`] follows, and the value it last saw.
+struct Relearn {
+    generation: Arc<AtomicU64>,
+    seen: u64,
+}
 
 impl FlowNoter {
-    /// An empty memo: the connection has announced no flow yet.
+    /// An empty memo that forgets what it announced whenever `relearn`
+    /// moves.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn with_relearn(relearn: Arc<AtomicU64>) -> Self {
+        let seen = relearn.load(Ordering::Relaxed);
+        Self(
+            HashSet::new(),
+            Some(Relearn {
+                generation: relearn,
+                seen,
+            }),
+        )
     }
 
     /// `true` when this is the first packet of its flow, so the caller must
@@ -681,6 +697,13 @@ impl FlowNoter {
         let Some(fk) = canonical_flow_key(plaintext) else {
             return false;
         };
+        if let Some(relearn) = self.1.as_mut() {
+            let now = relearn.generation.load(Ordering::Relaxed);
+            if now != relearn.seen {
+                relearn.seen = now;
+                self.0.clear();
+            }
+        }
         if self.0.len() >= FLOW_TABLE_CAP_PER_IP {
             self.0.clear();
         }
@@ -1599,7 +1622,7 @@ pub(crate) mod tests {
         // answer from the memo after its first packet.
         let ip = Ipv4Addr::new(10, 66, 0, 7);
         let pkt = ipv4_tcp_full(ip, PEER, 4242, 443);
-        let mut noter = FlowNoter::new();
+        let mut noter = FlowNoter::default();
         assert!(noter.is_first_of_flow(&pkt), "the first packet announces");
         for _ in 0..5 {
             assert!(
@@ -1610,11 +1633,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_relearn_signal_makes_the_next_packet_of_a_known_flow_announce_again() {
+        // The memo answers every later packet of a flow, so a connection that
+        // reuses a flow a replaced predecessor had taught the router (a
+        // restarted client on its old forwarded port, the NAT-PMP exchange
+        // with the gateway) never announced it again: its replies stayed on
+        // the dead connection until that one was evicted (bench, 2026-12-05).
+        let ip = Ipv4Addr::new(10, 66, 0, 7);
+        let pkt = ipv4_tcp_full(ip, PEER, 41641, 5351);
+        let relearn = Arc::new(AtomicU64::new(0));
+        let mut noter = FlowNoter::with_relearn(Arc::clone(&relearn));
+        assert!(noter.is_first_of_flow(&pkt));
+        assert!(!noter.is_first_of_flow(&pkt));
+
+        relearn.fetch_add(1, Ordering::Relaxed);
+
+        assert!(
+            noter.is_first_of_flow(&pkt),
+            "after the signal the flow is announced again"
+        );
+        assert!(
+            !noter.is_first_of_flow(&pkt),
+            "once: the signal is consumed by the announce"
+        );
+    }
+
+    #[test]
     fn flow_noter_clears_at_the_cap_so_the_memo_stays_bounded() {
         // The memo is per-connection and must not grow with a scanner opening
         // unbounded flows.
         let ip = Ipv4Addr::new(10, 66, 0, 7);
-        let mut noter = FlowNoter::new();
+        let mut noter = FlowNoter::default();
         for port in 0..=u16::try_from(FLOW_TABLE_CAP_PER_IP).expect("cap fits a port") {
             noter.is_first_of_flow(&ipv4_tcp_full(ip, PEER, port, 443));
         }
