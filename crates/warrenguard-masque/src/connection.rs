@@ -66,13 +66,7 @@ impl ConnState {
         self.admitted_until
             .get_or_try_init(|| async {
                 let ttl = verify().await?;
-                let conn = self.conn.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(ttl).await;
-                    // A neutral code: the client reconnects and presents the
-                    // next epoch's credential on its first CONNECT.
-                    conn.close(VarInt::from_u32(0), b"");
-                });
+                tokio::spawn(close_when_admission_ends(self.conn.clone(), ttl));
                 Ok(Instant::now() + ttl)
             })
             .await
@@ -128,6 +122,23 @@ impl ConnState {
     }
 }
 
+/// Closes `conn` once its admission of `ttl` ends.
+///
+/// The handle it holds keeps the connection's state alive, so it lets go as
+/// soon as the connection closes on its own: a client that reconnects in a
+/// loop would otherwise leave one dead connection per attempt for up to an
+/// epoch.
+async fn close_when_admission_ends(conn: Connection, ttl: Duration) {
+    tokio::select! {
+        () = tokio::time::sleep(ttl) => {
+            // A neutral code: the client reconnects and presents the next
+            // epoch's credential on its first CONNECT.
+            conn.close(VarInt::from_u32(0), b"");
+        }
+        _ = conn.closed() => {}
+    }
+}
+
 /// Quarter Stream ID of each live CONNECT-UDP stream on one connection, to the
 /// channel that feeds its pump the HTTP Datagrams received for it. Shared by
 /// the ingress and the client: both ends demultiplex datagrams the same way.
@@ -165,5 +176,57 @@ impl DatagramRoutes {
         {
             let _ = tx.try_send(payload);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn::Endpoint;
+    use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    /// A connected pair over loopback: (client side, server side).
+    async fn connected_pair() -> (Connection, Connection) {
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("self-signed");
+        let der = CertificateDer::from(cert.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let provider = warrenguard_tls::default_crypto_provider();
+        let alpn: &[&[u8]] = &[b"h3"];
+        let server_cfg = warrenguard_tls::make_server_config_x509(
+            vec![der.clone()],
+            key,
+            provider.clone(),
+            alpn,
+        )
+        .expect("server config");
+        let server =
+            Endpoint::server(server_cfg, "127.0.0.1:0".parse().expect("addr")).expect("bind");
+        let addr = server.local_addr().expect("addr");
+        let mut roots = quinn::rustls::RootCertStore::empty();
+        roots.add(der).expect("trust");
+        let client_cfg = warrenguard_tls::make_client_config_webpki(roots, provider, alpn)
+            .expect("client config");
+        let mut client = Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("bind");
+        client.set_default_client_config(client_cfg);
+        let connecting = client.connect(addr, "localhost").expect("connect");
+        let accepted = async { server.accept().await.expect("incoming").await };
+        let (client_conn, server_conn) = tokio::join!(connecting, accepted);
+        Box::leak(Box::new((client, server)));
+        (
+            client_conn.expect("client side"),
+            server_conn.expect("server side"),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_admission_closer_lets_go_when_the_connection_closes_first() {
+        let (client, server) = connected_pair().await;
+        let closer = tokio::spawn(close_when_admission_ends(server, Duration::from_secs(3600)));
+        client.close(VarInt::from_u32(0), b"");
+        tokio::time::timeout(Duration::from_secs(5), closer)
+            .await
+            .expect("a closer that outlives its connection holds its state for the whole admission")
+            .expect("closer task");
     }
 }
