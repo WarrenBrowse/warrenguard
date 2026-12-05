@@ -465,8 +465,8 @@ fn legacy_refusal_detail(request: Option<&WarrenControlMessage>) -> WarrenContro
 /// its own. Refused as in use, it walks to its next token, which keeps one
 /// serial to one session, one rate budget and one lease. A hint-less request
 /// keeps the historical sharing.
-fn serial_held_by_another_session(
-    registry: Option<&Arc<MultihopSessionRegistry>>,
+fn serial_held_by_another_session<C: ClosableConn>(
+    registry: Option<&Arc<MultihopSessionRegistry<C>>>,
     ip_allocator: &Mutex<IpAllocator>,
     serial: &[u8; TOKEN_SERIAL_LEN],
     prefer_ipv4: Option<[u8; 4]>,
@@ -6503,6 +6503,69 @@ mod tests {
             "every connection terminated by one exit process MUST get an independently \
              sampled machine; got a single name across 200 connections: {names:?}"
         );
+    }
+
+    /// The exit half of a make-before-break across an epoch boundary: once
+    /// the live session's lease moved onto the new epoch's serial, an overlap
+    /// leading with that serial and naming the session's address is admitted
+    /// and joins that address; a fresh start or a join of another address on
+    /// the same serial is refused as a second device, and no other serial,
+    /// the one the lease left included, reaches the address.
+    #[test]
+    fn an_overlap_on_the_serial_the_live_lease_moved_onto_joins_its_address_and_no_other_key_does()
+    {
+        let (admitted, refreshed, stranger) = ([0x15; 32], [0x17; 32], [0x19; 32]);
+        let pool = v4_alloc();
+        let registry = MultihopSessionRegistry::<FakeConn>::new();
+        let sink_pool = Arc::clone(&pool);
+        assert!(registry.set_lease_owner_sink(Box::new(move |from, to| {
+            sink_pool.lock().transfer_owner(from, to);
+        })));
+        let owned = pool
+            .lock()
+            .allocate_for_pubkey_with_intent(1, admitted, SessionIntent::Fresh)
+            .expect("the live session's address");
+        registry.register_token(WarrenPubkey::from_bytes(admitted), 1, FakeConn::new());
+        // A renewal round past the boundary reports the lease stale, and the
+        // live session presents a token of the new epoch.
+        registry
+            .lease_refresh_due(&[admitted], 1)
+            .pop()
+            .flatten()
+            .expect("the live lease");
+        assert!(
+            matches!(registry.rebind(admitted, refreshed), route::Rebind::Done),
+            "the lease moves onto the new serial"
+        );
+
+        let join = |addr: Ipv4Addr| Some(addr.octets());
+        let elsewhere = Ipv4Addr::new(10, 66, 0, 200);
+        assert!(
+            !serial_held_by_another_session(Some(&registry), &pool, &refreshed, join(owned)),
+            "the overlap names its session's address: it is admitted"
+        );
+        assert!(
+            serial_held_by_another_session(Some(&registry), &pool, &refreshed, Some([0; 4])),
+            "a fresh start on the live serial is a second device"
+        );
+        assert!(
+            serial_held_by_another_session(Some(&registry), &pool, &refreshed, join(elsewhere)),
+            "so is a join of an address the session does not hold"
+        );
+        assert_eq!(
+            pool.lock()
+                .allocate_for_pubkey_with_intent(2, refreshed, SessionIntent::Join(owned)),
+            Some(owned),
+            "the admitted overlap is placed on its session's address"
+        );
+        for (conn, key) in [(3, stranger), (4, admitted)] {
+            assert_ne!(
+                pool.lock()
+                    .allocate_for_pubkey_with_intent(conn, key, SessionIntent::Join(owned)),
+                Some(owned),
+                "a key that does not hold the lease never reaches the address"
+            );
+        }
     }
 
     // ---- MultihopSessionRegistry (mid-session revocation teardown) ----

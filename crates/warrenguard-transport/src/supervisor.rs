@@ -264,6 +264,20 @@ impl TokenStack {
         self.tokens[0]
     }
 
+    /// Put first the token whose serial is `serial`, the others keeping their
+    /// order. `false`, changing nothing, when the stack holds no such token.
+    fn lead_with_serial(&mut self, serial: &[u8; 32]) -> bool {
+        let Some(at) = self
+            .tokens
+            .iter()
+            .position(|token| warrenguard_multihop::session_token_serial(token) == *serial)
+        else {
+            return false;
+        };
+        self.tokens[..=at].rotate_right(1);
+        true
+    }
+
     /// Whether the stack is recent enough to be re-presented (see
     /// [`RETRYING_STACK_MAX_AGE`]).
     fn is_recent(&self) -> bool {
@@ -1505,7 +1519,12 @@ impl MultiHopSupervisor {
                         // session published as live. Its death takes the cold
                         // path at once, as it does outside an overlap.
                         let dialled = tokio::select! {
-                            dialled = self.try_overlap() => Ok(dialled),
+                            dialled = self.try_overlap(
+                                route_control
+                                    .lease_link
+                                    .clone()
+                                    .map(|link| (session_target.exit_id, link)),
+                            ) => Ok(dialled),
                             err = bundle.closed() => Err(err),
                             () = dead_path_watch({
                                 let sample = bundle.clone();
@@ -1716,6 +1735,7 @@ impl MultiHopSupervisor {
                 events: Some(events),
                 anchoring: None,
                 lease: None,
+                lease_link: None,
                 awaiting_key: None,
             };
         }
@@ -1730,18 +1750,25 @@ impl MultiHopSupervisor {
         bundle.set_lease_tap(lease_tap);
         let (serial_tx, serial_rx) =
             watch::channel(warrenguard_multihop::session_token_serial(&lead));
+        let (align_tx, align_rx) = tokio::sync::mpsc::unbounded_channel();
+        let lease_link = Some(crate::lease_refresh::LeaseLink::new(
+            serial_rx.clone(),
+            align_tx,
+        ));
         let lease = Some(tokio::spawn(crate::lease_refresh::run_lease_refresh(
             Arc::clone(primary),
             self.config.session_token_provider.clone(),
             lease_acks,
             serial_tx,
             self.lease_schedule,
+            align_rx,
         )));
         let Some(anchor) = self.route_anchor.clone() else {
             return SessionRouteControl {
                 events: None,
                 anchoring: None,
                 lease,
+                lease_link,
                 awaiting_key: None,
             };
         };
@@ -1752,6 +1779,7 @@ impl MultiHopSupervisor {
                 events: None,
                 anchoring: None,
                 lease,
+                lease_link,
                 awaiting_key: Some((anchor, serial_rx)),
             };
         }
@@ -1760,6 +1788,7 @@ impl MultiHopSupervisor {
             events: None,
             anchoring: Some(anchoring),
             lease,
+            lease_link,
             awaiting_key: None,
         }
     }
@@ -2452,8 +2481,14 @@ impl MultiHopSupervisor {
     /// `(bundle, primary)` on success, or `None` to keep the current session
     /// (a failed or rejected overlap dial must never tear down the still
     /// healthy current session - the natural cold path covers a real death).
+    ///
+    /// `live` is the exit of the current session and its lease, when it was
+    /// admitted on a token: an overlap to that exit leads with the serial the
+    /// exit holds the session's address under
+    /// ([`Self::align_overlap_lead`]).
     async fn try_overlap(
         &self,
+        live: Option<(ExitId, crate::lease_refresh::LeaseLink)>,
     ) -> Option<(
         Arc<MultiHopBundle>,
         Arc<MultiHopClient>,
@@ -2477,13 +2512,21 @@ impl MultiHopSupervisor {
             };
             // One token stack for this whole session; the admitted token also
             // admits the secondaries.
-            let session_tokens = match self.tokens_for_attempt(retrying_tokens.take()) {
+            let fresh_stack = retrying_tokens.is_none();
+            let mut session_tokens = match self.tokens_for_attempt(retrying_tokens.take()) {
                 Ok(stack) => stack,
                 Err(error) => {
                     tracing::warn!(%error, "overlap dial has no session token; keeping the current session");
                     return None;
                 }
             };
+            if fresh_stack
+                && let Some((live_exit, link)) = live.as_ref()
+                && *live_exit == target.exit_id
+                && let Some(stack) = session_tokens.as_mut()
+            {
+                Self::align_overlap_lead(stack, link).await;
+            }
             match self
                 .establish_session(primary, &target, session_tokens.as_ref())
                 .await
@@ -2530,6 +2573,35 @@ impl MultiHopSupervisor {
                 }
             }
         }
+    }
+
+    /// Make `stack` lead with the serial the exit holds the live session's
+    /// address under. The exit places an overlap on that address only for the
+    /// same serial; any other is a stranger, given another address, and the
+    /// consumer then rebuilds its tunnel instead of swapping. The lease's
+    /// token is moved to the front when the stack holds it; otherwise (the
+    /// lease is of a past epoch, whose tokens the exit no longer admits) the
+    /// live session first moves its lease onto a token of the stack, which
+    /// then leads. Should the lease not move, the stack is left as it is.
+    async fn align_overlap_lead(stack: &mut TokenStack, link: &crate::lease_refresh::LeaseLink) {
+        let lead = if stack.lead_with_serial(&link.serial()) {
+            "the token of the live session's lease"
+        } else {
+            match link
+                .align(stack.tokens.clone(), OVERLAP_LEASE_ALIGN_BOUND)
+                .await
+            {
+                Some(token)
+                    if stack
+                        .lead_with_serial(&warrenguard_multihop::session_token_serial(&token)) =>
+                {
+                    "the token the live session's lease just moved onto"
+                }
+                Some(_) | None => "the provider's token: the live session's lease did not move",
+            }
+        };
+        // No-log: which token leads, never a token or a serial.
+        tracing::info!(lead, "multi-hop overlap dial: lead token chosen");
     }
 
     /// Close an OLD bundle after a grace once a make-before-break overlap has
@@ -2883,6 +2955,9 @@ struct SessionRouteControl {
     anchoring: Option<tokio::task::JoinHandle<()>>,
     /// The session's lease refresh, for a session admitted on a token.
     lease: Option<tokio::task::JoinHandle<()>>,
+    /// The serial that session's lease is on, and the way to move it, for an
+    /// overlap dial to lead with.
+    lease_link: Option<crate::lease_refresh::LeaseLink>,
     /// The anchor of a main session admitted on a token before the anchor had
     /// its key, with the serial of the lease the session holds.
     awaiting_key: Option<(
@@ -3085,6 +3160,12 @@ fn pq_dial_key(_target: &CircuitTarget) -> Option<&[u8]> {
 /// their close reaches it. Kept brief on purpose: a longer grace would hold the
 /// old exit slot during exactly the drain scenario this targets.
 const OVERLAP_DEFERRED_CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// Upper bound on moving the live session's lease before an overlap dial
+/// ([`MultiHopSupervisor::align_overlap_lead`]): one spend on the exit,
+/// bounded there at 10 s, and its acknowledgement. The current session serves
+/// meanwhile; past the bound the overlap leads with the provider's token.
+const OVERLAP_LEASE_ALIGN_BOUND: Duration = Duration::from_secs(12);
 
 /// Longest wait for the replaced session's close to be sent before it is
 /// reported retired anyway ([`MultiHopSupervisor::retired_rx`]). A close is
@@ -8398,6 +8479,166 @@ mod route_run_tests {
             "an expired lease is not a rejection"
         );
         assert!(!task.is_finished());
+        task.abort();
+        reader.abort();
+    }
+
+    /// A token session supervisor, its migrate handle, and the session up.
+    async fn token_session_up(
+        exit: &FakeMultihopExit,
+        operational_key: &SigningKey,
+        tokens: SessionTokenProvider,
+    ) -> (
+        MigrateHandle,
+        tokio::task::JoinHandle<Result<(), MultiHopError>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (supervisor, rx) = token_supervisor(exit, operational_key, tokens);
+        let migrate = supervisor.migrate_handle();
+        let reader = spawn_reader(rx);
+        let task = tokio::spawn(supervisor.run());
+        wait_for("the announcement", || exit.lease_requests.lock().len() == 1).await;
+        // Its acknowledgement reaches the session.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (migrate, task, reader)
+    }
+
+    /// After an epoch boundary the exit holds the session's address under the
+    /// past epoch's serial until the lease moves, and it places an overlap on
+    /// that address only for the same serial: one presenting a token of the
+    /// new epoch is a stranger, given another address, and the consumer
+    /// rebuilds its tunnel instead of swapping (bench round 5: a return to the
+    /// pinned entry 25 s after an hour boundary lost replies that way). So
+    /// the live session moves its lease onto the overlap's lead first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_overlap_after_an_epoch_boundary_moves_the_live_lease_onto_its_lead_first() {
+        let operational_key = SigningKey::from_bytes(&[0xBA; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0xCA; 16]));
+        exit.lease_script
+            .lock()
+            .extend([Some(REGISTERED), Some(REFRESHED)]);
+        // The session's epoch, then the next one's: no token in common.
+        let (tokens, _) = provider(vec![vec![token(0x1A)], vec![token(0xA1), token(0xA2)]]);
+        let (migrate, task, reader) = token_session_up(&exit, &operational_key, tokens).await;
+
+        migrate.overlap_reconnect();
+
+        wait_for("the overlap's setup", || {
+            exit.setup_requests.lock().len() == 2
+        })
+        .await;
+        assert_eq!(
+            exit.setup_requests.lock()[1],
+            SeenSetupRequest::DetailedTokens(vec![token(0xA1).0]),
+            "the overlap leads with the new epoch's token"
+        );
+        // Then the overlap session announces its own refresh.
+        assert_eq!(
+            exit.lease_requests.lock()[..2],
+            [None, Some(token(0xA1).0)],
+            "the live session's lease moved onto that same token"
+        );
+        assert_eq!(
+            exit.setups_before_lease_request.lock()[1],
+            1,
+            "and it moved before the overlap set up, so the exit holds the address under \
+             the serial the overlap presents"
+        );
+        task.abort();
+        reader.abort();
+    }
+
+    /// Within one epoch the lease's own token is in the overlap's stack: it
+    /// leads, wherever the provider put it, and no token is spent on a move.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_overlap_in_the_same_epoch_leads_with_the_leases_token_and_spends_nothing() {
+        let operational_key = SigningKey::from_bytes(&[0xBB; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0xCB; 16]));
+        exit.lease_script.lock().push_back(Some(REGISTERED));
+        let (tokens, _) = provider(vec![vec![token(0x1B)], vec![token(0xB1), token(0x1B)]]);
+        let (migrate, task, reader) = token_session_up(&exit, &operational_key, tokens).await;
+
+        migrate.overlap_reconnect();
+
+        wait_for("the overlap's setup", || {
+            exit.setup_requests.lock().len() == 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            exit.setup_requests.lock()[1],
+            SeenSetupRequest::DetailedTokens(vec![token(0x1B).0]),
+            "the overlap presents the serial the exit holds the session's address under"
+        );
+        assert!(
+            exit.lease_requests.lock().iter().all(Option::is_none),
+            "the lease is already on that serial: nothing is spent to move it"
+        );
+        task.abort();
+        reader.abort();
+    }
+
+    /// A lease the exit will not move leaves the overlap as it was: it leads
+    /// with the provider's token and still swaps in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_overlap_whose_lease_does_not_move_still_dials_with_the_providers_lead() {
+        let operational_key = SigningKey::from_bytes(&[0xBC; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0xCC; 16]));
+        exit.lease_script
+            .lock()
+            .extend([Some(REGISTERED), Some(REFUSED), Some(REFUSED)]);
+        let (tokens, _) = provider(vec![vec![token(0x1C)], vec![token(0xC1), token(0xC2)]]);
+        let (migrate, task, reader) = token_session_up(&exit, &operational_key, tokens).await;
+
+        migrate.overlap_reconnect();
+
+        wait_for("the overlap's setup", || {
+            exit.setup_requests.lock().len() == 2
+        })
+        .await;
+        assert_eq!(
+            exit.lease_requests.lock()[..3],
+            [None, Some(token(0xC1).0), Some(token(0xC2).0)],
+            "every token of the stack was offered to the live session's lease"
+        );
+        assert_eq!(
+            exit.setup_requests.lock()[1],
+            SeenSetupRequest::DetailedTokens(vec![token(0xC1).0]),
+            "the overlap then dials as it would have"
+        );
+        task.abort();
+        reader.abort();
+    }
+
+    /// An overlap to another exit is placed on that exit's own terms: the
+    /// lease the live session holds at its exit is not moved for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_overlap_to_another_exit_leaves_the_live_lease_alone() {
+        let operational_key = SigningKey::from_bytes(&[0xBD; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0xCD; 16]));
+        let other = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0xCE; 16]));
+        exit.lease_script
+            .lock()
+            .extend([Some(REGISTERED), Some(REFRESHED)]);
+        let (tokens, _) = provider(vec![vec![token(0x1D)], vec![token(0xD1)]]);
+        let (migrate, task, reader) = token_session_up(&exit, &operational_key, tokens).await;
+
+        migrate.migrate_to(CircuitTarget {
+            relay: other.relay.clone(),
+            exit_id: other.exit_id,
+            exit_x25519_multihop_pubkey: other.exit_x25519_pubkey,
+            exit_mlkem768_pubkey: None,
+        });
+
+        wait_for("the other exit's setup", || {
+            other.setup_requests.lock().len() == 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            exit.lease_requests.lock().iter().all(Option::is_none),
+            "the session's own exit is not asked to move its lease"
+        );
         task.abort();
         reader.abort();
     }

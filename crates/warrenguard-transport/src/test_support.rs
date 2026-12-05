@@ -504,6 +504,9 @@ pub(crate) struct FakeMultihopExit {
     /// Every `LeaseRefresh` datagram this exit read, in arrival order: the
     /// token it carried, raw, or `None` for the announcement.
     pub(crate) lease_requests: Arc<parking_lot::Mutex<Vec<Option<[u8; SESSION_TOKEN_LEN]>>>>,
+    /// For each of `lease_requests`, how many setup requests this exit had
+    /// opened when it arrived, so a test can tell which came first.
+    pub(crate) setups_before_lease_request: Arc<parking_lot::Mutex<Vec<usize>>>,
     /// Answers to the next lease refresh requests, one per request, in order:
     /// a `LeaseRefreshAck` status, or `None` to stay silent. Empty: silent.
     pub(crate) lease_script: Arc<parking_lot::Mutex<std::collections::VecDeque<Option<u8>>>>,
@@ -645,6 +648,7 @@ struct FakeExitBehaviour {
     anchor_script: Arc<parking_lot::Mutex<std::collections::VecDeque<Option<u8>>>>,
     route_reply: Arc<parking_lot::Mutex<Option<WarrenControlMessage>>>,
     lease_requests: Arc<parking_lot::Mutex<Vec<Option<[u8; SESSION_TOKEN_LEN]>>>>,
+    setups_before_lease_request: Arc<parking_lot::Mutex<Vec<usize>>>,
     lease_script: Arc<parking_lot::Mutex<std::collections::VecDeque<Option<u8>>>>,
     downlink: tokio::sync::broadcast::Sender<(WarrenControlMessage, Option<u32>)>,
     to_leg: tokio::sync::broadcast::Sender<(usize, Vec<u8>)>,
@@ -936,6 +940,10 @@ async fn serve_one_fake_exit_connection(
             plaintext.as_deref().map(try_decode_control)
         {
             behaviour
+                .setups_before_lease_request
+                .lock()
+                .push(behaviour.setup_requests.lock().len());
+            behaviour
                 .lease_requests
                 .lock()
                 .push(session_token.map(|t| t.0));
@@ -1070,6 +1078,7 @@ pub(crate) fn spawn_fake_multihop_exit_on(
         anchor_script: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
         route_reply: Arc::new(parking_lot::Mutex::new(None)),
         lease_requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        setups_before_lease_request: Arc::new(parking_lot::Mutex::new(Vec::new())),
         lease_script: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
         downlink: tokio::sync::broadcast::channel(16).0,
         to_leg: tokio::sync::broadcast::channel(64).0,
@@ -1147,6 +1156,7 @@ pub(crate) fn spawn_fake_multihop_exit_on(
         anchor_script: behaviour.anchor_script,
         route_reply: behaviour.route_reply,
         lease_requests: behaviour.lease_requests,
+        setups_before_lease_request: behaviour.setups_before_lease_request,
         lease_script: behaviour.lease_script,
         downlink: behaviour.downlink,
         to_leg: behaviour.to_leg,
