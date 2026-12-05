@@ -414,7 +414,7 @@ fn clamp_uplink_to_budget(client: &MultiHopBundle, pkt: &mut [u8]) {
     }
     let budget = u16::try_from(client.max_inner_payload()).unwrap_or(u16::MAX);
     if let Some((old, new)) = clamp_uplink_syn(pkt, budget) {
-        tracing::debug!(old, new, budget, "clamped inner TCP MSS to tunnel budget");
+        tracing::trace!(old, new, budget, "clamped inner TCP MSS to tunnel budget");
     }
 }
 
@@ -424,7 +424,7 @@ fn clamp_downlink_to_budget(client: &MultiHopBundle, pkt: &mut [u8]) {
     }
     let budget = u16::try_from(client.max_inner_payload()).unwrap_or(u16::MAX);
     if let Some((old, new)) = clamp_downlink_syn(pkt, budget) {
-        tracing::debug!(old, new, budget, "clamped inner TCP MSS to tunnel budget");
+        tracing::trace!(old, new, budget, "clamped inner TCP MSS to tunnel budget");
     }
 }
 
@@ -2025,6 +2025,11 @@ mod live_pump_tests {
     static DRAIN_LINES: PlMutex<Vec<(std::thread::ThreadId, tracing::Level)>> =
         parking_lot::const_mutex(Vec::new());
 
+    /// Every MSS clamp line logged in this test process, with the thread that
+    /// logged it.
+    static MSS_LINES: PlMutex<Vec<(std::thread::ThreadId, tracing::Level)>> =
+        parking_lot::const_mutex(Vec::new());
+
     /// Starts filling [`DRAIN_LINES`]. Process-wide on purpose: with a single
     /// thread-local subscriber, tracing caches a callsite's interest from
     /// whichever thread registers it first, so a test running in parallel
@@ -2061,12 +2066,58 @@ mod live_pump_tests {
         ) {
             let mut message = MessageOf(None);
             event.record(&mut message);
-            if message.0.is_some_and(|m| m.contains("ExitDraining")) {
-                DRAIN_LINES
-                    .lock()
-                    .push((std::thread::current().id(), *event.metadata().level()));
+            let line = (std::thread::current().id(), *event.metadata().level());
+            match message.0 {
+                Some(m) if m.contains("ExitDraining") => DRAIN_LINES.lock().push(line),
+                Some(m) if m.contains("clamped inner TCP MSS") => MSS_LINES.lock().push(line),
+                _ => {}
             }
         }
+    }
+
+    /// An IPv4 SYN carrying only an MSS option. Checksums are left at zero:
+    /// the clamp maintains them incrementally and never checks them.
+    fn syn_with_mss(mss: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 44];
+        p[0] = 0x45;
+        p[9] = 6;
+        let t = 20;
+        p[t + 12] = 6 << 4;
+        p[t + 13] = 0x02;
+        p[t + 20] = 2;
+        p[t + 21] = 4;
+        p[t + 22..t + 24].copy_from_slice(&mss.to_be_bytes());
+        p
+    }
+
+    /// Both pump directions clamp every SYN that crosses them. Logged at
+    /// DEBUG, a client that logs at DEBUG wrote one line per new TCP
+    /// connection: a macOS daemon log reached 74 MB in a day, and the 4 MiB
+    /// tail a problem report keeps of it held two hours.
+    #[tokio::test]
+    async fn a_clamped_syn_is_logged_below_debug() {
+        record_drain_lines();
+        let this_test = std::thread::current().id();
+        let leg = spawn_loopback_multihop(ExitId::from_bytes([0x31; 16])).await;
+        let bundle = MultiHopBundle::new(vec![leg.client.clone()]);
+        let mut uplink = syn_with_mss(1460);
+        let mut downlink = syn_with_mss(1460);
+
+        clamp_uplink_to_budget(&bundle, &mut uplink);
+        clamp_downlink_to_budget(&bundle, &mut downlink);
+
+        assert!(
+            u16::from_be_bytes([uplink[42], uplink[43]]) < 1460
+                && u16::from_be_bytes([downlink[42], downlink[43]]) < 1460,
+            "both SYNs were clamped"
+        );
+        let levels: Vec<tracing::Level> = MSS_LINES
+            .lock()
+            .iter()
+            .filter(|(thread, _)| *thread == this_test)
+            .map(|(_, level)| *level)
+            .collect();
+        assert_eq!(levels, vec![tracing::Level::TRACE, tracing::Level::TRACE]);
     }
 
     /// An exit repeats its drain advisory on every leg every few seconds until
