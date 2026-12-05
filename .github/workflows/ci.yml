@@ -74,13 +74,14 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml, never the shared default)
         if: runner.os == 'macOS'
         run: bash scripts/ci/rust_toolchain.sh . --components clippy
+      # Hosted leg only. The self-hosted macOS runners keep target/ and the
+      # registry across jobs, and they share one CARGO_HOME: rust-cache's
+      # post step prunes that registry under every other job of the Mac
+      # (warren-sdk-rs ci.yml's header has the 2026-08-16 incident), and its
+      # target prune drops .d dep-info and corrupts the restore there.
       - uses: Swatinem/rust-cache@v2
-        # The persistent self-hosted macOS runner already keeps target/ across
-        # jobs, and rust-cache's target prune drops .d dep-info and corrupts the
-        # restore there, so it caches only the registry. The ephemeral hosted
-        # Linux runner starts empty and caches its target too.
+        if: runner.os != 'macOS'
         with:
-          cache-targets: ${{ matrix.name == 'linux' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # --all-features lints the cfg-gated per-OS datapath (the Apple fast path,
       # the pfctl killswitch, the experimental TUN) on each native runner.
