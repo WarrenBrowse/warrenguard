@@ -302,7 +302,7 @@ where
     admitter.admit(&tokens).await
 }
 
-/// Reads until a complete head has arrived, the deadline passes, or the peer
+/// Reads until a complete head has arrived, `deadline` after the call passes, or the peer
 /// goes away. The outer result is an I/O failure on the client stream; the inner
 /// one separates an acceptable head from a refusal the caller must answer.
 async fn read_head<S>(
@@ -314,6 +314,9 @@ where
     S: AsyncRead + Unpin + Send,
 {
     let mut buf = prefix.to_vec();
+    // One deadline for the whole head: restarted on every read, it would let
+    // a peer that sends a byte now and then hold the slot indefinitely.
+    let deadline = tokio::time::Instant::now() + deadline;
     loop {
         match parse_connect_head(&buf) {
             Ok(Some(head)) => return Ok(Ok(head)),
@@ -321,7 +324,7 @@ where
             Err(e) => return Ok(Err(ProxyRefusal::Head(e))),
         }
         let mut chunk = [0u8; 1024];
-        let read = match tokio::time::timeout(deadline, stream.read(&mut chunk)).await {
+        let read = match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
             Err(_elapsed) => return Ok(Err(ProxyRefusal::Timeout)),
             Ok(Err(e)) => return Err(e),
             Ok(Ok(0)) => return Ok(Err(ProxyRefusal::Closed)),

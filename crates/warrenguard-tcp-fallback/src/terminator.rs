@@ -14,6 +14,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -37,6 +38,23 @@ pub struct TerminatorConfig {
     /// How long to wait for the first complete carrier frame before treating
     /// the connection as a non-carrier probe and handing it to the decoy.
     pub first_frame_timeout: Duration,
+    /// How long a carrier may carry nothing in either direction before the
+    /// shuttle ends it. The inner QUIC connection keeps a live carrier busy
+    /// well inside it; a peer that went silent would otherwise hold its
+    /// stream, its UDP socket and its task until it closes.
+    pub idle_timeout: Duration,
+}
+
+impl TerminatorConfig {
+    /// The defaults: a 10 s first-frame deadline and a 5 minute idle timeout.
+    #[must_use]
+    pub fn new(dispatcher: SocketAddr) -> Self {
+        Self {
+            dispatcher,
+            first_frame_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(300),
+        }
+    }
 }
 
 /// Terminates a carrier `stream` and shuttles its datagrams to `dispatcher`
@@ -56,7 +74,7 @@ where
 {
     let udp = Arc::new(bind_shuttle_to(dispatcher).await?);
     let (read, write) = tokio::io::split(stream);
-    run_shuttle(read, write, udp, Deframer::new(), None).await
+    run_shuttle(read, write, udp, Deframer::new(), None, None).await
 }
 
 /// Terminates a carrier `stream`, or hands it to `decoy` if it is not a Warren
@@ -88,8 +106,11 @@ where
     let mut consumed = Vec::new();
     let mut buf = vec![0u8; READ_BUF];
 
+    // One deadline for the whole first frame: restarted on every read, it
+    // would let a peer that sends a byte now and then hold the slot forever.
+    let deadline = tokio::time::Instant::now() + config.first_frame_timeout;
     let first = loop {
-        match tokio::time::timeout(config.first_frame_timeout, stream.read(&mut buf)).await {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
             Ok(Ok(0)) => break None,
             Ok(Ok(n)) => {
                 consumed.extend_from_slice(&buf[..n]);
@@ -122,7 +143,15 @@ where
 
     let udp = Arc::new(bind_shuttle_to(config.dispatcher).await?);
     let (read, write) = tokio::io::split(stream);
-    run_shuttle(read, write, udp, deframer, Some(first_datagram)).await
+    run_shuttle(
+        read,
+        write,
+        udp,
+        deframer,
+        Some(first_datagram),
+        Some(config.idle_timeout),
+    )
+    .await
 }
 
 /// Whether a de-encapsulated datagram looks like a QUIC long-header packet (the
@@ -162,23 +191,66 @@ async fn bind_shuttle_to(dispatcher: SocketAddr) -> io::Result<UdpSocket> {
     Ok(udp)
 }
 
-/// Runs the two shuttle legs until either finishes. `first` (if present) and any
-/// datagrams already buffered in `deframer` are flushed to the dispatcher before
-/// the uplink reads more from the stream.
+/// Runs the two shuttle legs until either finishes, or until nothing has
+/// crossed in either direction for `idle` when it is set. `first` (if
+/// present) and any datagrams already buffered in `deframer` are flushed to
+/// the dispatcher before the uplink reads more from the stream.
 async fn run_shuttle<R, W>(
     read: R,
     write: W,
     udp: Arc<UdpSocket>,
     deframer: Deframer,
     first: Option<Vec<u8>>,
+    idle: Option<Duration>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let activity = Activity::new();
+    let idle_watch = async {
+        match idle {
+            Some(idle) => activity.quiet_for(idle).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        result = pump_uplink(read, Arc::clone(&udp), deframer, first) => result,
-        result = pump_downlink(write, udp) => result,
+        result = pump_uplink(read, Arc::clone(&udp), deframer, first, &activity) => result,
+        result = pump_downlink(write, udp, &activity) => result,
+        () = idle_watch => Ok(()),
+    }
+}
+
+/// When a shuttle last carried something, for its idle timeout.
+struct Activity {
+    started: tokio::time::Instant,
+    /// Milliseconds after `started` of the last datagram either way.
+    last: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.store(now, Ordering::Relaxed);
+    }
+
+    /// Returns once nothing has been carried for `idle`.
+    async fn quiet_for(&self, idle: Duration) {
+        loop {
+            let last = Duration::from_millis(self.last.load(Ordering::Relaxed));
+            let quiet_until = self.started + last + idle;
+            if tokio::time::Instant::now() >= quiet_until {
+                return;
+            }
+            tokio::time::sleep_until(quiet_until).await;
+        }
     }
 }
 
@@ -189,6 +261,7 @@ async fn pump_uplink<R>(
     udp: Arc<UdpSocket>,
     mut deframer: Deframer,
     first: Option<Vec<u8>>,
+    activity: &Activity,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -205,6 +278,7 @@ where
         if n == 0 {
             return Ok(());
         }
+        activity.touch();
         deframer.push(&buf[..n]);
     }
 }
@@ -212,7 +286,7 @@ where
 /// Downlink leg: dispatcher -> carrier stream. Frames every datagram the
 /// dispatcher sends back and writes it to the stream. Runs until a socket error
 /// (including the peer closing, surfaced by the paired uplink ending the select).
-async fn pump_downlink<W>(mut write: W, udp: Arc<UdpSocket>) -> io::Result<()>
+async fn pump_downlink<W>(mut write: W, udp: Arc<UdpSocket>, activity: &Activity) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
@@ -220,6 +294,7 @@ where
     let mut framed = Vec::with_capacity(DISPATCHER_RECV_BUF + LEN_PREFIX_BYTES);
     loop {
         let n = udp.recv(&mut datagram).await?;
+        activity.touch();
         framed.clear();
         encode_frame(&mut framed, &datagram[..n]).map_err(io::Error::other)?;
         write.write_all(&framed).await?;

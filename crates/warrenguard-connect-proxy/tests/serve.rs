@@ -620,3 +620,41 @@ async fn a_tunnel_where_neither_side_speaks_ends_at_the_idle_timeout() {
     );
     drop((client, destination));
 }
+
+#[tokio::test]
+async fn a_head_trickled_byte_by_byte_meets_one_overall_deadline() {
+    let (mut client, server) = duplex(4096);
+    let dialer = StubDialer::refusing();
+    let admitter = StubAdmitter::admitting();
+    let head = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n".to_vec();
+    tokio::spawn(async move {
+        for byte in head {
+            if client.write_all(&[byte]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Keep the stream open past the head.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let outcome = serve_connect(
+        server,
+        &[],
+        &ConnectProxyConfig {
+            head_deadline: Duration::from_millis(200),
+            ..ConnectProxyConfig::default()
+        },
+        &AllowAll,
+        &admitter,
+        &dialer,
+    )
+    .await
+    .expect("served");
+
+    assert_eq!(
+        outcome,
+        ProxyOutcome::Refused(ProxyRefusal::Timeout),
+        "the head deadline runs from the first byte, not from the last one"
+    );
+}

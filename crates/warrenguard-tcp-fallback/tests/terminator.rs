@@ -126,6 +126,7 @@ async fn serve_carrier_hands_non_quic_first_frame_to_decoy() {
     let cfg = TerminatorConfig {
         dispatcher,
         first_frame_timeout: Duration::from_secs(5),
+        ..TerminatorConfig::new(dispatcher)
     };
 
     let (mut client, term) = tokio::io::duplex(64 * 1024);
@@ -164,6 +165,7 @@ async fn serve_carrier_shuttles_a_quic_initial_first_frame() {
     let cfg = TerminatorConfig {
         dispatcher,
         first_frame_timeout: Duration::from_secs(5),
+        ..TerminatorConfig::new(dispatcher)
     };
 
     let (mut client, term) = tokio::io::duplex(64 * 1024);
@@ -267,6 +269,7 @@ async fn serve_carrier_hands_immediate_close_to_decoy_with_empty_prefix() {
     let cfg = TerminatorConfig {
         dispatcher,
         first_frame_timeout: Duration::from_secs(5),
+        ..TerminatorConfig::new(dispatcher)
     };
 
     let (client, term) = tokio::io::duplex(64 * 1024);
@@ -345,6 +348,7 @@ async fn serve_carrier_surfaces_a_read_error_instead_of_hanging_or_decoying() {
     let cfg = TerminatorConfig {
         dispatcher,
         first_frame_timeout: Duration::from_secs(5),
+        ..TerminatorConfig::new(dispatcher)
     };
 
     let decoy_called = Arc::new(AtomicBool::new(false));
@@ -382,6 +386,7 @@ async fn serve_carrier_times_out_to_decoy_when_no_frame() {
     let cfg = TerminatorConfig {
         dispatcher,
         first_frame_timeout: Duration::from_millis(150),
+        ..TerminatorConfig::new(dispatcher)
     };
 
     let (_client, term) = tokio::io::duplex(64 * 1024);
@@ -425,6 +430,7 @@ async fn serve_carrier_hands_a_non_quic_opening_to_the_decoy_without_waiting() {
         dispatcher,
         // Long enough that a timeout-driven fallback would blow the assertion.
         first_frame_timeout: Duration::from_secs(30),
+        ..TerminatorConfig::new(dispatcher)
     };
 
     let (mut client, term) = tokio::io::duplex(64 * 1024);
@@ -460,4 +466,68 @@ async fn serve_carrier_hands_a_non_quic_opening_to_the_decoy_without_waiting() {
         rx.try_recv().is_err(),
         "an HTTP request must never reach the QUIC dispatcher"
     );
+}
+
+/// A peer that trickles its first frame one byte at a time is handed to the
+/// decoy at the first-frame deadline, counted from the start: a deadline that
+/// restarted on every read would hold the slot for as long as the bytes keep
+/// coming.
+#[tokio::test]
+async fn a_first_frame_trickled_byte_by_byte_meets_one_overall_deadline() {
+    let (dispatcher, _rx) = spawn_dispatcher().await;
+    let cfg = TerminatorConfig {
+        first_frame_timeout: Duration::from_millis(300),
+        ..TerminatorConfig::new(dispatcher)
+    };
+    let (mut client, term) = tokio::io::duplex(64 * 1024);
+    let (decoyed_tx, decoyed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve_carrier(term, &cfg, move |_s, _p| async move {
+            let _ = decoyed_tx.send(());
+            Ok(())
+        })
+        .await;
+    });
+    // A 200-byte frame whose datagram starts like a QUIC Initial, so every
+    // prefix of it could still become a carrier.
+    let mut whole = frame(&[0xc0; 200]);
+    tokio::spawn(async move {
+        for byte in whole.drain(..) {
+            if client.write_all(&[byte]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), decoyed)
+        .await
+        .expect("the first-frame deadline must not restart on every byte")
+        .expect("decoy ran");
+}
+
+/// A carrier on which nothing crosses either way is ended at the shuttle's
+/// idle timeout instead of holding its socket and task until the peer closes.
+#[tokio::test]
+async fn a_carrier_silent_both_ways_ends_at_the_idle_timeout() {
+    let (dispatcher, mut rx) = spawn_dispatcher().await;
+    let cfg = TerminatorConfig {
+        idle_timeout: Duration::from_millis(300),
+        ..TerminatorConfig::new(dispatcher)
+    };
+    let (mut client, term) = tokio::io::duplex(64 * 1024);
+    let served =
+        tokio::spawn(async move { serve_carrier(term, &cfg, |_s, _p| async { Ok(()) }).await });
+    client.write_all(&frame(&[0xc0, 1, 2, 3])).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("the Initial is shuttled")
+        .expect("channel open");
+
+    tokio::time::timeout(Duration::from_secs(3), served)
+        .await
+        .expect("an idle carrier must not be held until its peer closes")
+        .expect("join")
+        .expect("an idle end is a clean end");
+    drop(client);
 }
