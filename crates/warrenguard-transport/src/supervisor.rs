@@ -2888,12 +2888,20 @@ impl MultiHopSupervisor {
     /// unroutable (no observer, no other entry, or a retarget going round in
     /// circles), the cycle ends in [`MultiHopError::NoReachableEntry`]: the
     /// fleet bounds the loop, and the user learns the network is the cause.
+    ///
+    /// An exit below the seal floor ([`MultiHopError::PostQuantumUnavailable`])
+    /// is handled the same way, keyed on the exit: reported, then the exit the
+    /// retarget names is dialed at once. The cycle ends in that error once the
+    /// retarget comes back to an exit already found below the floor. A build
+    /// without the `pq-hpke` feature is below the floor on every exit, so
+    /// there the error ends the cycle at once, with nothing reported.
     async fn connect_with_unbounded_retry(
         &self,
         redial: &mut JitterBackoff,
     ) -> Result<(MultiHopClient, CircuitTarget), MultiHopError> {
         let mut attempt_count = 0u64;
         let mut unroutable: Vec<[u8; 16]> = Vec::new();
+        let mut below_floor: Vec<ExitId> = Vec::new();
         let mut redial_at_once = false;
         loop {
             if std::mem::take(&mut redial_at_once) {
@@ -2924,6 +2932,22 @@ impl MultiHopSupervisor {
                         attempt = attempt_count,
                         "entry relay unreachable on this network's address families; \
                          dialing the entry the retarget named"
+                    );
+                    redial_at_once = true;
+                }
+                Err(e @ MultiHopError::PostQuantumUnavailable) if cfg!(feature = "pq-hpke") => {
+                    below_floor.push(target.exit_id);
+                    self.notify_dial_refused(&e, &target);
+                    if below_floor.contains(&self.current_target().exit_id) {
+                        tracing::warn!(
+                            attempt = attempt_count,
+                            "no exit the retarget named offers a seal at the floor; stopping"
+                        );
+                        return Err(e);
+                    }
+                    tracing::info!(
+                        attempt = attempt_count,
+                        "exit offers no seal at the floor; dialing the exit the retarget named"
                     );
                     redial_at_once = true;
                 }
@@ -4997,6 +5021,64 @@ mod run_tests {
             .map(|(_, relay_id, _)| *relay_id)
             .collect();
         assert_eq!(refused, vec![first.relay.relay_id, second.relay.relay_id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exit_below_the_seal_floor_is_reported_and_left_for_the_exit_the_retarget_names() {
+        // Neither exit offers a seal at the floor: each is reported as an
+        // exit refusal, the retarget is taken at once, and the supervisor
+        // stops at the first exit it would dial twice. A build without the
+        // post-quantum seal can never reach that floor on any exit, so it
+        // stops at once with nothing to report.
+        let operational_key = SigningKey::from_bytes(&[0x67; 32]);
+        let first_exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x68; 16]));
+        let second_exit =
+            spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x69; 16]));
+        let first = circuit_to(&first_exit, [0xE7; 16], &operational_key);
+        let second = circuit_to(&second_exit, [0xE8; 16], &operational_key);
+        let reports = RefusalReports::default();
+        let migrate = Arc::new(std::sync::OnceLock::new());
+        let mut config = SupervisorConfig {
+            relay: first.relay.clone(),
+            ..config_with_fake_exit(&first_exit, &operational_key)
+        };
+        config.min_suite = KemSuite::XWing768;
+        config.backoff = TEST_BACKOFF;
+        let (a, b) = (first.clone(), second.clone());
+        config.on_dial_refused = Some(record_and_retarget(&reports, &migrate, move |refused| {
+            Some(if refused == a.relay.relay_id {
+                b.clone()
+            } else {
+                a.clone()
+            })
+        }));
+        let (supervisor, _rx) = wallet_admitted(config);
+        let _ = migrate.set(supervisor.migrate_handle());
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), supervisor.run())
+            .await
+            .expect("the supervisor stops instead of looping");
+        assert!(
+            matches!(ended, Err(MultiHopError::PostQuantumUnavailable)),
+            "the run ends on the floor refusal"
+        );
+        let expected = if cfg!(feature = "pq-hpke") {
+            vec![
+                (
+                    multihop::DialRefusedHop::Exit,
+                    first.relay.relay_id,
+                    *first_exit.exit_id.as_bytes(),
+                ),
+                (
+                    multihop::DialRefusedHop::Exit,
+                    second.relay.relay_id,
+                    *second_exit.exit_id.as_bytes(),
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(*reports.lock().expect("reports lock"), expected);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -303,10 +303,17 @@ impl MultiHopError {
     /// only a cover certificate, choose which exits the client avoids;
     /// naming the entry lets it make the client avoid only itself. On a
     /// one-hop circuit both are the same node.
+    ///
+    /// [`MultiHopError::PostQuantumUnavailable`] names the exit: no suite its
+    /// signed descriptor offers reaches the client's floor. The client reads
+    /// that verdict from the directory before any packet leaves, so no peer
+    /// on the path can forge it, and another exit may offer a key.
     #[must_use]
     pub fn dial_refusal(&self) -> Option<DialRefusedHop> {
-        if let MultiHopError::NoRouteToRelay = self {
-            return Some(DialRefusedHop::Entry);
+        match self {
+            MultiHopError::NoRouteToRelay => return Some(DialRefusedHop::Entry),
+            MultiHopError::PostQuantumUnavailable => return Some(DialRefusedHop::Exit),
+            _ => {}
         }
         let (MultiHopError::Handshake(err)
         | MultiHopError::Recv(err)
@@ -386,9 +393,11 @@ pub enum DialRefusedHop {
     /// The node the client's connection terminates at refused it: the entry
     /// relay, which on a one-hop circuit is the exit itself.
     Entry,
-    /// The exit beyond the entry refused the session. A close code cannot
-    /// say so on its own authority (see [`MultiHopError::dial_refusal`]), so
-    /// the engine does not report this today.
+    /// The exit refused the session. A close code cannot say so on its own
+    /// authority (see [`MultiHopError::dial_refusal`]), so the engine reports
+    /// it only for a verdict the client reached itself: an exit whose signed
+    /// descriptor offers no suite at the floor
+    /// ([`MultiHopError::PostQuantumUnavailable`]).
     Exit,
 }
 
@@ -4210,6 +4219,17 @@ mod tests {
             ));
             assert_eq!(err.dial_refusal(), Some(DialRefusedHop::Entry));
         }
+    }
+
+    #[test]
+    fn an_exit_below_the_seal_floor_is_an_exit_refusal() {
+        // The client judges the exit's offer itself, from the signed
+        // descriptor: the refusal is the exit's, and a retarget to another
+        // exit can clear it.
+        assert_eq!(
+            MultiHopError::PostQuantumUnavailable.dial_refusal(),
+            Some(DialRefusedHop::Exit)
+        );
     }
 
     #[test]
