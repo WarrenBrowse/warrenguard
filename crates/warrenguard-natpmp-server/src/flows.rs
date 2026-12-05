@@ -1,25 +1,33 @@
-//! Ending the kernel's translations when a mapping's translation changes.
+//! Ending the kernel's translations: deleting a live socket's flows when its
+//! mapping's translation changes, and marking a departed holder's flows dead.
 //!
 //! Conntrack fixes a flow's NAT at its first packet and keeps it for the life
-//! of the flow, and every packet of the flow refreshes it. When a mapping
-//! changes (created with consent, consent removed, public port changed,
-//! deleted, expired, reaped), a socket that keeps talking to the same peers
-//! keeps the OLD translation for as long as it talks.
+//! of the flow, and every packet of the flow refreshes it. When a client
+//! changes a mapping (consent given or withdrawn, public port moved, mapping
+//! deleted), a socket that keeps talking to the same peers keeps the OLD
+//! translation for as long as it talks: those flows are deleted, so the
+//! socket's next packet takes the current one.
 //!
-//! Delivery never depends on what this module does. The ruleset drops every
-//! packet of a flow a mapping translated once no live mapping backs that exact
-//! translation (`natpmp_mapping_guard`, in both modes). Ending the entries only
-//! frees kernel state and lets a sender whose flow the guard black-holes open
-//! a new flow, which the current rules evaluate.
+//! An entry also holds its public port toward its remote: the kernel never
+//! gives another flow a port whose reply tuple an entry holds. Deleting the
+//! entry of a flow whose remote keeps sending frees that port, and another
+//! session's new flow toward the same remote can draw it and receive what the
+//! remote sends. So a departed holder's flows (the cleaning of a released
+//! tunnel address, the start of a new process) are never deleted: they are
+//! marked dead ([`crate::nftables::CT_MARK_DEAD`]) and the dead-flow guard
+//! ([`crate::nftables::render_dead_flow_guard`]) drops every packet of them,
+//! while their entries keep their ports for as long as their remotes send.
+//! The flows forwarded through a mapping that left are neither deleted nor
+//! marked: the forward guard (`natpmp_mapping_guard`, in both modes) already
+//! drops them, and the identical mapping granted again brings them back.
 //!
 //! An operation commits its `nft` change, then queues the filters naming what
-//! that change removed or rewrote, and returns: no NAT-PMP request waits on a
-//! table walk. One worker per backend ([`crate::nftables::NftablesBackend`]
-//! starts it, in both modes) is the only caller of the `conntrack` tool. It
-//! serves the waiting filters by [`Lane`], the highest first: what a reap or a
-//! sweep removed, then what a client deleted, then what a client's change
-//! rewrote, then the cleaning of a tunnel address before it serves another
-//! key. Within a lane it serves the waiting addresses in turn, one call at a
+//! that change rewrote, and returns: no NAT-PMP request waits on a table walk.
+//! One worker per backend ([`crate::nftables::NftablesBackend`] starts it, in
+//! both modes) is the only caller of the `conntrack` tool. It serves the
+//! waiting filters by [`Lane`], the highest first: what a resync gave consent
+//! to, then what a client deleted, then what a client's change rewrote, then
+//! the cleaning of a tunnel address before it serves another key. Within a lane it serves the waiting addresses in turn, one call at a
 //! time, so a client that changes its mappings in a loop delays another
 //! client's deletion in the same lane by at most one call per address waiting
 //! ahead of it, and never delays a reap.
@@ -31,14 +39,16 @@
 //! was abandoned, in flight included, so a deployer that reuses tunnel
 //! addresses keeps it meanwhile. Abandoning is bounded
 //! ([`MAX_ATTEMPTS`], [`MAX_AGE`], [`MAX_PENDING_PER_ADDRESS`]) and safe because
-//! of the guard.
+//! of the guards.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use crate::{NatPmpError, Proto};
 
-/// The kernel flows one deletion ends.
+/// The kernel flows one call ends: deleted for a live socket's own flows
+/// ([`FlowFilter::From`]), marked dead for every other filter
+/// ([`FlowFilter::marks_dead`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowFilter {
     /// Flows a tunnel socket opened: original source `addr` and `port`. With
@@ -54,23 +64,6 @@ pub enum FlowFilter {
         /// The public endpoint the flows left from, when only those end.
         via: Option<SocketAddrV4>,
     },
-    /// Flows forwarded to a tunnel socket: reply source `addr` and `port`,
-    /// that arrived on forwarded port `ext` (of address `public`, when the
-    /// forward is scoped to one).
-    To {
-        /// Transport protocol.
-        proto: Proto,
-        /// The socket's tunnel address.
-        addr: Ipv4Addr,
-        /// The socket's port.
-        port: u16,
-        /// The public address the forward answers on, when scoped.
-        public: Option<Ipv4Addr>,
-        /// The forwarded port.
-        ext: u16,
-    },
-    /// Every flow carrying the conntrack mark bit `mark`.
-    Marked(u32),
     /// Every flow originated by the tunnel addresses in `addr / len`. Run
     /// once at start, before the pool hands out its first address.
     Prefix {
@@ -83,7 +76,9 @@ pub enum FlowFilter {
     /// the only DNAT is the forwards', so this is every flow that reached a
     /// tunnel address from outside. Run once at start with
     /// [`FlowFilter::Prefix`]: the tool takes a prefix only for the original
-    /// source, which these flows do not have in the pool.
+    /// source, which these flows do not have in the pool. It matches the
+    /// live flows of every session too, so it runs only before the first
+    /// session.
     DnatIn {
         /// IPv6 rather than IPv4.
         v6: bool,
@@ -101,10 +96,9 @@ pub enum FlowFilter {
 /// every ready filter of a higher lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lane {
-    /// What the exit removed on its own: a reaped or expired mapping, a
-    /// resync, a rebuild, the start's marked flows. Never abandoned for its
-    /// age, only after [`MAX_ATTEMPTS`] failed calls: the address it names
-    /// is a departed client's.
+    /// What the exit changed on its own: a resync or a rebuild that gave a
+    /// socket its consent. Never abandoned for its age, only after
+    /// [`MAX_ATTEMPTS`] failed calls.
     Reap,
     /// What a client deleted.
     Release,
@@ -133,12 +127,18 @@ impl FlowFilter {
     #[must_use]
     pub fn addr(&self) -> Option<Ipv4Addr> {
         match self {
-            Self::From { addr, .. }
-            | Self::To { addr, .. }
-            | Self::OrigHost(addr)
-            | Self::ReplyHost(addr) => Some(*addr),
-            Self::Marked(_) | Self::Prefix { .. } | Self::DnatIn { .. } => None,
+            Self::From { addr, .. } | Self::OrigHost(addr) | Self::ReplyHost(addr) => Some(*addr),
+            Self::Prefix { .. } | Self::DnatIn { .. } => None,
         }
+    }
+
+    /// Whether the filter's flows are marked dead rather than deleted. Only
+    /// a live socket's own flows are deleted, because that socket needs its
+    /// 5-tuple back; every other filter names departed flows, whose entries
+    /// must keep holding their public ports.
+    #[must_use]
+    pub fn marks_dead(&self) -> bool {
+        !matches!(self, Self::From { .. })
     }
 
     /// `true` when every flow `other` names is also named by `self`. Only an
@@ -173,12 +173,15 @@ fn proto_name(proto: Proto) -> &'static str {
     }
 }
 
-/// The `conntrack` arguments that delete what `filter` names. Every option
-/// is a filter the kernel applies during one walk of its table.
+/// The `conntrack` arguments that end what `filter` names: `-D` for a live
+/// socket's flows, `-U` setting [`crate::nftables::CT_MARK_DEAD`] (and no
+/// other bit) with a [`DEAD_FLOW_TIMEOUT`] for every other filter. Every
+/// option is a filter the tool applies during one dump of the table.
 #[must_use]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the shell executor is Linux-only
 pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
-    let mut args = vec!["-D".to_owned()];
+    let verb = if filter.marks_dead() { "-U" } else { "-D" };
+    let mut args = vec![verb.to_owned()];
     match *filter {
         FlowFilter::From {
             proto,
@@ -194,21 +197,6 @@ pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
                 args.extend(["--reply-port-dst".into(), via.port().to_string()]);
             }
         }
-        FlowFilter::To {
-            proto,
-            addr,
-            port,
-            public,
-            ext,
-        } => {
-            args.extend(["-p".into(), proto_name(proto).into()]);
-            args.extend(["--reply-src".into(), addr.to_string()]);
-            args.extend(["--reply-port-src".into(), port.to_string()]);
-            if let Some(public) = public {
-                args.extend(["--orig-dst".into(), public.to_string()]);
-            }
-            args.extend(["--orig-port-dst".into(), ext.to_string()]);
-        }
         FlowFilter::Prefix { addr, len } => {
             if addr.is_ipv6() {
                 args.extend(["-f".into(), "ipv6".into()]);
@@ -221,9 +209,6 @@ pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
             }
             args.push("--dst-nat".into());
         }
-        FlowFilter::Marked(mark) => {
-            args.extend(["--mark".into(), format!("{mark:#010x}/{mark:#010x}")]);
-        }
         FlowFilter::OrigHost(addr) => {
             args.extend(["--orig-src".into(), addr.to_string()]);
         }
@@ -231,13 +216,18 @@ pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
             args.extend(["--reply-src".into(), addr.to_string()]);
         }
     }
+    if filter.marks_dead() {
+        let dead = crate::nftables::CT_MARK_DEAD;
+        args.extend(["--mark".into(), format!("{dead:#010x}/{dead:#010x}")]);
+        args.extend(["--timeout".into(), DEAD_FLOW_TIMEOUT.as_secs().to_string()]);
+    }
     args
 }
 
-/// Reads a `conntrack -D` outcome from its stderr: conntrack-tools prints
-/// "N flow entries have been deleted." whether or not anything matched (and
-/// exits 1 when nothing did, so the status alone cannot tell success). The
-/// netns suite pins this wording against the real binary.
+/// Reads a `conntrack -D` or `-U` outcome from its stderr: conntrack-tools
+/// prints "N flow entries have been deleted." (or "updated.") whether or not
+/// anything matched, and exits 1 when nothing did, so the status alone cannot
+/// tell success. The netns suite pins this wording against the real binary.
 ///
 /// # Errors
 ///
@@ -245,7 +235,9 @@ pub(crate) fn conntrack_args(filter: &FlowFilter) -> Vec<String> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the shell executor is Linux-only
 pub(crate) fn conntrack_outcome(stderr: &str) -> Result<usize, NatPmpError> {
     for line in stderr.lines() {
-        if let Some(head) = line.strip_suffix(" flow entries have been deleted.")
+        if let Some(head) = line
+            .strip_suffix(" flow entries have been deleted.")
+            .or_else(|| line.strip_suffix(" flow entries have been updated."))
             && let Some(count) = head.rsplit(' ').next()
             && let Ok(count) = count.parse::<usize>()
         {
@@ -255,15 +247,19 @@ pub(crate) fn conntrack_outcome(stderr: &str) -> Result<usize, NatPmpError> {
     Err(NatPmpError::Backend(crate::nftables::redact(stderr)))
 }
 
-/// The deletion the backend runs once at start to learn whether deletions
-/// work here: a loopback source no tunnel flow can carry, so it matches
-/// nothing and answers "0 flow entries have been deleted".
-pub const PROBE: FlowFilter = FlowFilter::From {
-    proto: Proto::Udp,
-    addr: Ipv4Addr::new(127, 255, 255, 254),
-    port: 9,
-    via: None,
-};
+/// The marking the backend runs at start to learn whether the tool works
+/// here: a loopback source no tunnel flow can carry, so it matches nothing
+/// and answers "0 flow entries have been updated". A marking needs the same
+/// netlink access a deletion does.
+pub const PROBE: FlowFilter = FlowFilter::OrigHost(Ipv4Addr::new(127, 255, 255, 254));
+
+/// The timeout a dead entry is given when it is marked: the UDP stream
+/// timeout of the exit image. A remote that keeps sending refreshes the entry
+/// to its state's timeout at each packet, so the entry, and the public port it
+/// holds, last for as long as the remote sends; one whose remote went silent
+/// dies within this, a TCP one included, instead of holding its slot for the
+/// established timeout.
+pub const DEAD_FLOW_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How many times one filter runs before it is abandoned.
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -593,13 +589,14 @@ mod tests {
     const B: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 99);
     const PUBLIC: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 
-    fn to(addr: Ipv4Addr, ext: u16) -> FlowFilter {
-        FlowFilter::To {
+    /// The rewritten flows of socket `addr:40001` that left from public
+    /// port `ext`: a client change's deletion.
+    fn rewritten(addr: Ipv4Addr, ext: u16) -> FlowFilter {
+        FlowFilter::From {
             proto: Proto::Udp,
             addr,
             port: 40_001,
-            public: Some(PUBLIC),
-            ext,
+            via: Some(SocketAddrV4::new(PUBLIC, ext)),
         }
     }
 
@@ -652,34 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_s_flows_are_named_by_reply_source_and_forwarded_port() {
-        assert_eq!(
-            conntrack_args(&to(A, 60_001)),
-            [
-                "-D",
-                "-p",
-                "udp",
-                "--reply-src",
-                "10.66.0.42",
-                "--reply-port-src",
-                "40001",
-                "--orig-dst",
-                "203.0.113.1",
-                "--orig-port-dst",
-                "60001"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_mark_bit_is_matched_alone() {
-        assert_eq!(
-            conntrack_args(&FlowFilter::Marked(0x0400_0000)),
-            ["-D", "--mark", "0x04000000/0x04000000"]
-        );
-    }
-
-    #[test]
     fn nothing_to_end_is_a_success_and_a_count_is_read() {
         assert_eq!(
             conntrack_outcome(
@@ -714,8 +683,11 @@ mod tests {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
         for ext in 60_000..60_000 + 20 {
-            assert_eq!(q.push(to(A, ext), Lane::Change, now), Pushed::Queued);
-            assert_eq!(q.push(to(A, ext), Lane::Change, now), Pushed::Coalesced);
+            assert_eq!(q.push(rewritten(A, ext), Lane::Change, now), Pushed::Queued);
+            assert_eq!(
+                q.push(rewritten(A, ext), Lane::Change, now),
+                Pushed::Coalesced
+            );
         }
         let mut seen = Vec::new();
         while let Some((id, f, _)) = q.take(now) {
@@ -724,7 +696,7 @@ mod tests {
         }
         assert_eq!(seen.len(), 20, "one deletion per change, {seen:?}");
         assert!(
-            seen.iter().all(|f| matches!(f, FlowFilter::To { port: 40_001, ext, .. } if (60_000..60_020).contains(ext))),
+            seen.iter().all(|f| matches!(f, FlowFilter::From { port: 40_001, via: Some(via), .. } if (60_000..60_020).contains(&via.port()))),
             "every deletion is exactly one the changes asked for: {seen:?}"
         );
     }
@@ -762,7 +734,7 @@ mod tests {
     fn a_filter_in_flight_keeps_its_address_named_until_it_succeeds() {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), Lane::Change, now);
+        q.push(rewritten(A, 60_001), Lane::Change, now);
         let (id, _, _) = q.take(now).expect("ready");
         assert!(
             q.names_address(A),
@@ -777,7 +749,7 @@ mod tests {
     fn a_failing_filter_backs_off_then_is_abandoned_and_frees_its_address() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), Lane::Change, t0);
+        q.push(rewritten(A, 60_001), Lane::Change, t0);
         let mut now = t0;
         for attempt in 1..MAX_ATTEMPTS {
             let (id, _, _) = q.take(now).expect("ready");
@@ -796,7 +768,7 @@ mod tests {
     fn a_filter_older_than_the_bound_is_abandoned_even_without_a_turn() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), Lane::Change, t0);
+        q.push(rewritten(A, 60_001), Lane::Change, t0);
         assert_eq!(q.expire(t0 + MAX_AGE - Duration::from_secs(1)), 0);
         assert_eq!(q.expire(t0 + MAX_AGE), 1);
         assert!(!q.names_address(A));
@@ -809,14 +781,17 @@ mod tests {
         let mut q = FlowEndQueue::new();
         for i in 0..MAX_PENDING_PER_ADDRESS {
             assert_eq!(
-                q.push(to(A, 60_000 + i as u16), Lane::Change, now),
+                q.push(rewritten(A, 60_000 + i as u16), Lane::Change, now),
                 Pushed::Queued
             );
         }
-        assert_eq!(q.push(to(A, 61_000), Lane::Change, now), Pushed::Abandoned);
+        assert_eq!(
+            q.push(rewritten(A, 61_000), Lane::Change, now),
+            Pushed::Abandoned
+        );
         assert_eq!(q.abandoned_total(), 1);
         assert_eq!(
-            q.push(to(B, 61_000), Lane::Change, now),
+            q.push(rewritten(B, 61_000), Lane::Change, now),
             Pushed::Queued,
             "another address is not affected"
         );
@@ -827,9 +802,9 @@ mod tests {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
         for i in 0..20 {
-            q.push(to(A, 60_000 + i), Lane::Change, now);
+            q.push(rewritten(A, 60_000 + i), Lane::Change, now);
         }
-        q.push(to(B, 61_000), Lane::Change, now);
+        q.push(rewritten(B, 61_000), Lane::Change, now);
         let mut order = Vec::new();
         for _ in 0..3 {
             let (id, f, _) = q.take(now).expect("ready");
@@ -846,14 +821,14 @@ mod tests {
     fn a_change_merged_into_a_failing_entry_restarts_its_budget() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), Lane::Change, t0);
+        q.push(rewritten(A, 60_001), Lane::Change, t0);
         for _ in 1..MAX_ATTEMPTS {
             let (id, _, _) = q.take(q.next_ready_at().expect("waits")).expect("ready");
             q.finish(id, false, t0);
         }
         let later = t0 + Duration::from_secs(100);
         assert_eq!(
-            q.push(to(A, 60_001), Lane::Change, later),
+            q.push(rewritten(A, 60_001), Lane::Change, later),
             Pushed::Coalesced
         );
         let (id, _, _) = q.take(later).expect("ready at once");
@@ -873,7 +848,7 @@ mod tests {
     fn a_filter_whose_worker_died_waits_again() {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), Lane::Change, now);
+        q.push(rewritten(A, 60_001), Lane::Change, now);
         q.take(now).expect("in flight");
         q.requeue_in_flight(now);
         assert!(q.names_address(A));
@@ -882,36 +857,82 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_prefix_is_deleted_both_ways_in_its_family() {
+    fn a_pool_prefix_is_marked_dead_both_ways_in_its_family() {
         let v4 = FlowFilter::Prefix {
             addr: std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)),
             len: 16,
         };
-        assert_eq!(conntrack_args(&v4), ["-D", "--orig-src", "10.66.0.0/16"]);
+        assert_eq!(
+            conntrack_args(&v4),
+            [
+                "-U",
+                "--orig-src",
+                "10.66.0.0/16",
+                "--mark",
+                "0x08000000/0x08000000",
+                "--timeout",
+                "120"
+            ]
+        );
         let v6 = FlowFilter::Prefix {
             addr: "fdcc:f:1::".parse().expect("v6"),
             len: 64,
         };
         assert_eq!(
             conntrack_args(&v6),
-            ["-D", "-f", "ipv6", "--orig-src", "fdcc:f:1::/64"]
+            [
+                "-U",
+                "-f",
+                "ipv6",
+                "--orig-src",
+                "fdcc:f:1::/64",
+                "--mark",
+                "0x08000000/0x08000000",
+                "--timeout",
+                "120"
+            ]
         );
         assert_eq!(
             conntrack_args(&FlowFilter::DnatIn { v6: true }),
-            ["-D", "-f", "ipv6", "--dst-nat"]
+            [
+                "-U",
+                "-f",
+                "ipv6",
+                "--dst-nat",
+                "--mark",
+                "0x08000000/0x08000000",
+                "--timeout",
+                "120"
+            ]
         );
         assert_eq!(v4.addr(), None, "it claims no address");
     }
 
     #[test]
-    fn a_released_address_is_cleaned_by_its_source_and_by_its_replies() {
+    fn a_released_address_is_marked_dead_by_its_source_and_by_its_replies() {
         assert_eq!(
             conntrack_args(&FlowFilter::OrigHost(A)),
-            ["-D", "--orig-src", "10.66.0.42"]
+            [
+                "-U",
+                "--orig-src",
+                "10.66.0.42",
+                "--mark",
+                "0x08000000/0x08000000",
+                "--timeout",
+                "120"
+            ]
         );
         assert_eq!(
             conntrack_args(&FlowFilter::ReplyHost(A)),
-            ["-D", "--reply-src", "10.66.0.42"]
+            [
+                "-U",
+                "--reply-src",
+                "10.66.0.42",
+                "--mark",
+                "0x08000000/0x08000000",
+                "--timeout",
+                "120"
+            ]
         );
         assert_eq!(
             FlowFilter::OrigHost(A).addr(),
@@ -921,22 +942,82 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_socket_s_own_flows_are_deleted() {
+        let socket = FlowFilter::From {
+            proto: Proto::Udp,
+            addr: A,
+            port: 40_001,
+            via: None,
+        };
+        assert!(!socket.marks_dead(), "the socket needs its 5-tuple back");
+        for departed in [
+            FlowFilter::OrigHost(A),
+            FlowFilter::ReplyHost(A),
+            FlowFilter::DnatIn { v6: false },
+            FlowFilter::Prefix {
+                addr: std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)),
+                len: 16,
+            },
+        ] {
+            assert!(
+                departed.marks_dead(),
+                "{departed:?}: deleting it would free its public port to another key"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_count_is_read_like_a_deletion_count() {
+        assert_eq!(
+            conntrack_outcome(
+                "conntrack v1.4.9 (conntrack-tools): 0 flow entries have been updated.\n"
+            )
+            .ok(),
+            Some(0)
+        );
+        assert_eq!(
+            conntrack_outcome(
+                "conntrack v1.4.9 (conntrack-tools): 7 flow entries have been updated.\n"
+            )
+            .ok(),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn the_probe_marks_a_loopback_address_no_tunnel_flow_carries() {
+        assert!(PROBE.marks_dead(), "it proves the marking path");
+        assert_eq!(
+            conntrack_args(&PROBE),
+            [
+                "-U",
+                "--orig-src",
+                "127.255.255.254",
+                "--mark",
+                "0x08000000/0x08000000",
+                "--timeout",
+                "120"
+            ]
+        );
+    }
+
+    #[test]
     fn the_lanes_run_reap_then_release_then_change_and_a_cleaning_gets_its_share() {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
         for i in 0..30u8 {
             let attacker = Ipv4Addr::new(10, 66, 1, i);
-            q.push(to(attacker, 60_000), Lane::Change, now);
+            q.push(rewritten(attacker, 60_000), Lane::Change, now);
         }
         q.push(FlowFilter::OrigHost(B), Lane::Clean, now);
         q.push(FlowFilter::ReplyHost(B), Lane::Clean, now);
-        q.push(to(A, 61_000), Lane::Release, now);
+        q.push(rewritten(A, 61_000), Lane::Release, now);
         let mut order = Vec::new();
         for call in 0..12 {
             // Pushed when the cleaning's share is due: the cleaning runs, the
             // reap at the next call.
             if call == 5 {
-                q.push(to(B, 62_000), Lane::Reap, now);
+                q.push(rewritten(B, 62_000), Lane::Reap, now);
             }
             let (id, f, lane) = q.take(now).expect("ready");
             order.push((f, lane));
@@ -944,13 +1025,13 @@ mod tests {
         }
         assert_eq!(
             order[0],
-            (to(A, 61_000), Lane::Release),
+            (rewritten(A, 61_000), Lane::Release),
             "the release first"
         );
         assert_eq!(order[5].1, Lane::Clean, "the cleaning's share: {order:?}");
         assert_eq!(
             order[6],
-            (to(B, 62_000), Lane::Reap),
+            (rewritten(B, 62_000), Lane::Reap),
             "a reap waits at most one call: {order:?}"
         );
         let cleans: Vec<usize> = order
@@ -975,7 +1056,11 @@ mod tests {
         let now = Instant::now();
         let mut q = FlowEndQueue::new();
         for i in 0..40u8 {
-            q.push(to(Ipv4Addr::new(10, 66, 4, i), 60_000), Lane::Reap, now);
+            q.push(
+                rewritten(Ipv4Addr::new(10, 66, 4, i), 60_000),
+                Lane::Reap,
+                now,
+            );
         }
         q.push(FlowFilter::OrigHost(B), Lane::Clean, now);
         q.push(FlowFilter::ReplyHost(B), Lane::Clean, now);
@@ -1004,14 +1089,14 @@ mod tests {
     fn a_reap_and_a_cleaning_wait_for_their_turn_however_long_while_changes_age_out() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), Lane::Reap, t0);
+        q.push(rewritten(A, 60_001), Lane::Reap, t0);
         q.push(FlowFilter::OrigHost(B), Lane::Clean, t0);
-        q.push(to(B, 60_002), Lane::Change, t0);
-        q.push(to(B, 60_003), Lane::Release, t0);
+        q.push(rewritten(B, 60_002), Lane::Change, t0);
+        q.push(rewritten(B, 60_003), Lane::Release, t0);
         let late = t0 + MAX_AGE * 10;
         assert_eq!(q.expire(late), 2, "the change and the release aged out");
         let (id, f, _) = q.take(late).expect("the reap still waits");
-        assert_eq!(f, to(A, 60_001));
+        assert_eq!(f, rewritten(A, 60_001));
         q.finish(id, true, late);
         let (_, f, _) = q.take(late).expect("the cleaning still waits");
         assert_eq!(f, FlowFilter::OrigHost(B));
@@ -1021,7 +1106,7 @@ mod tests {
     fn a_reap_that_keeps_failing_is_abandoned_after_its_attempts() {
         let t0 = Instant::now();
         let mut q = FlowEndQueue::new();
-        q.push(to(A, 60_001), Lane::Reap, t0);
+        q.push(rewritten(A, 60_001), Lane::Reap, t0);
         let mut now = t0 + MAX_AGE * 2;
         for attempt in 1..MAX_ATTEMPTS {
             let (id, _, _) = q.take(now).expect("ready");

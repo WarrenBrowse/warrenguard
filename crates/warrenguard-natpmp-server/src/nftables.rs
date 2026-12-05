@@ -212,6 +212,39 @@ pub const CT_MARK_MAPPED_DNAT: u32 = 0x0200_0000;
 /// tunnel-to-tunnel traffic through on this bit alone and drop every other
 /// tunnel-to-tunnel flow.
 pub const CT_MARK_HAIRPIN: u32 = 0x0400_0000;
+/// Conntrack mark bit on a departed holder's flow, kept rather than deleted
+/// so that its entry keeps holding its public port toward its remote
+/// ([`crate::flows`]). Set only by the flow worker's `conntrack -U`, with a
+/// mask, and never cleared: the dead-flow guard ([`render_dead_flow_guard`])
+/// drops every packet of such a flow.
+pub const CT_MARK_DEAD: u32 = 0x0800_0000;
+
+/// The flow worker's own table, holding the dead-flow guard. A table of its
+/// own because the worker also runs without the NAT-PMP backend (a deployer
+/// that only cleans released tunnel addresses), and because the backend's
+/// table is replaced by its rebuild.
+pub const DEAD_FLOW_TABLE: &str = "warren_dead_flows";
+
+/// How often the flow worker installs the dead-flow guard again while it
+/// runs: a ruleset reload that flushed every table leaves the dead flows
+/// unguarded for at most this long.
+pub const DEAD_FLOW_GUARD_REASSERT: Duration = Duration::from_secs(30);
+
+/// Renders the dead-flow guard: a forward chain of [`DEAD_FLOW_TABLE`] that
+/// drops every packet of a flow carrying [`CT_MARK_DEAD`], in both families.
+/// Every packet of a dead flow crosses the forward hook, since its translated
+/// end is a tunnel address. Idempotent: the chain is flushed and its one rule
+/// written again, so installing it again repairs it whatever was left.
+#[must_use]
+pub fn render_dead_flow_guard() -> String {
+    let dead = CT_MARK_DEAD;
+    format!(
+        "add table inet {DEAD_FLOW_TABLE}\n\
+         add chain inet {DEAD_FLOW_TABLE} forward {{ type filter hook forward priority filter - 20 ; policy accept ; }}\n\
+         flush chain inet {DEAD_FLOW_TABLE} forward\n\
+         add rule inet {DEAD_FLOW_TABLE} forward ct mark and {dead:#010x} == {dead:#010x} drop\n"
+    )
+}
 
 /// Lowest source port a hairpin flow no mapping rewrote is given.
 pub const HAIRPIN_SOURCE_PORT_MIN: u16 = 1024;
@@ -422,6 +455,19 @@ pub fn render_forward_guard_setup(table: &str) -> String {
         ));
     }
     out
+}
+
+/// Renders the rule a setup without bidirectional mappings adds to the
+/// forward guard: such a daemon holds no rewrite, so a flow carrying
+/// [`CT_MARK_MAPPED_SNAT`] is a previous daemon's, and every packet of it is
+/// dropped. Its entry is kept rather than deleted, so its public port stays
+/// taken toward its peer while the peer sends.
+#[must_use]
+pub fn render_rewrite_free_guard(table: &str) -> String {
+    let snat = CT_MARK_MAPPED_SNAT;
+    format!(
+        "add rule inet {table} natpmp_mapping_guard ct mark and {snat:#010x} == {snat:#010x} drop\n"
+    )
 }
 
 /// The element bodies of one mapping, in DNAT, SNAT, live, rewrite order.
@@ -700,9 +746,11 @@ pub trait NftExecutor: Send + Sync {
     /// failure.
     fn run_script(&self, script: &str) -> impl Future<Output = Result<(), String>> + Send;
 
-    /// Ends the kernel flows `filter` names, so their next packet is
-    /// evaluated by the current rules, and returns how many ended
-    /// ([`crate::flows`]). [`ShellNftExecutor`] runs `conntrack -D`. The
+    /// Ends the kernel flows `filter` names and returns how many ended
+    /// ([`crate::flows`]): a live socket's flows are deleted, so their next
+    /// packet is evaluated by the current rules, and every other filter's
+    /// flows are marked dead ([`FlowFilter::marks_dead`]).
+    /// [`ShellNftExecutor`] runs `conntrack -D` or `conntrack -U`. The
     /// default ends none: an executor that cannot reach conntrack leaves
     /// each flow its old translation until the flow ends on its own.
     ///
@@ -722,7 +770,7 @@ pub trait NftExecutor: Send + Sync {
     }
 
     /// [`Self::end_flows`] bounded by `timeout` instead of
-    /// [`crate::flows::CONNTRACK_COMMAND_TIMEOUT`]: the start-up deletion
+    /// [`crate::flows::CONNTRACK_COMMAND_TIMEOUT`]: the start-up marking
     /// walks a table the previous process may have filled. The default
     /// ignores the bound.
     ///
@@ -890,20 +938,13 @@ impl FlowShared {
         }
     }
 
-    /// Drops the waiting deletions of the flows `mapping` translates: it is
-    /// in the kernel again, identical, so its flows are valid again.
+    /// Drops the waiting deletions of the flows `mapping` rewrote: it is in
+    /// the kernel again, identical, so its flows are valid again.
     fn revive(&self, mapping: &KernelMapping, public: Option<Ipv4Addr>) {
         let mut queue = self.queue.lock();
         if queue.is_empty() {
             return;
         }
-        queue.cancel(&FlowFilter::To {
-            proto: mapping.proto,
-            addr: mapping.internal_ip,
-            port: mapping.dnat_port,
-            public,
-            ext: mapping.external_port,
-        });
         if mapping.rewrite
             && let Some(public) = public
         {
@@ -964,18 +1005,20 @@ impl FlowShared {
 /// most this plus its own redial backoff (15 s at most).
 pub const START_DELETION_BUDGET: Duration = Duration::from_secs(90);
 
-/// Ends every flow of the tunnel address `prefixes`, both directions (what
-/// they originated, and every flow a forward delivered to them), as this
-/// process, and returns whether nothing of them is left. Each filter is
-/// repeated until the tool reports that it deleted nothing, all within
-/// [`START_DELETION_BUDGET`]: a call cut short by its bound, on a table the
-/// previous process filled, is run again. A tool that is missing or refused
-/// ends it at once: the pool then serves without waiting. A deployer calls it once at
-/// start, before its address pool hands out a first address, beside the
-/// backend's own deletion of the marked flows: the previous process's flows
-/// follow the addresses, and only then is an address never held by this
-/// process clean for any session. Awaited, not queued: the pool must not
-/// serve before it ran.
+/// Marks dead every flow of the tunnel address `prefixes`, both directions
+/// (what they originated, and every flow a forward delivered to them), as
+/// this process, after installing the dead-flow guard, and returns whether
+/// all of it ran. Nothing is deleted: a deleted entry would free its public
+/// port while its remote keeps sending ([`crate::flows`]). Each filter runs
+/// once within [`START_DELETION_BUDGET`], and again only when a call was cut
+/// short by its bound, on a table the previous process filled. A guard that
+/// cannot be installed, or a tool that is missing or refused, ends it at
+/// once: the pool then serves without waiting. A deployer calls it once at
+/// start, before its address pool hands out a first address: the previous
+/// process's flows follow the addresses, and only then is an address never
+/// held by this process clean for any session. Awaited, not queued: the pool
+/// must not serve before it ran, and its DNAT filter would mark a session's
+/// own flows.
 pub async fn end_pool_flows<E: NftExecutor>(
     runner: &E,
     prefixes: &[(std::net::IpAddr, u8)],
@@ -992,6 +1035,13 @@ pub async fn end_pool_flows_within<E: NftExecutor>(
     budget: Duration,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + budget;
+    if let Err(reason) = runner.run_script(&render_dead_flow_guard()).await {
+        tracing::warn!(
+            error = %nft_reason(&reason),
+            "the dead-flow guard could not be installed at start: the tunnel pool's flows are not marked"
+        );
+        return false;
+    }
     for &(addr, len) in prefixes {
         // The same two commands the image's launcher runs as root.
         for filter in [
@@ -1003,21 +1053,20 @@ pub async fn end_pool_flows_within<E: NftExecutor>(
                 if left.is_zero() {
                     tracing::warn!(
                         budget_secs = budget.as_secs(),
-                        "deleting the tunnel pool's flows at start did not finish within its budget"
+                        "marking the tunnel pool's flows dead at start did not finish within its budget"
                     );
                     return false;
                 }
                 match runner.end_flows_within(&filter, left).await {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    // A walk cut short by its bound deleted part of the
+                    Ok(_) => break,
+                    // A walk cut short by its bound marked part of the
                     // table: run it again with what is left of the budget.
                     Err(NatPmpError::Backend(reason))
                         if reason == crate::flows::CONNTRACK_TIMED_OUT => {}
                     // A tool missing or refused will not do better: the pool
                     // serves at once with the fallback.
                     Err(reason) => {
-                        tracing::warn!(error = %reason, "deleting the tunnel pool's flows at start failed");
+                        tracing::warn!(error = %reason, "marking the tunnel pool's flows dead at start failed");
                         return false;
                     }
                 }
@@ -1044,14 +1093,14 @@ impl std::fmt::Debug for FlowEnds {
 }
 
 impl FlowEnds {
-    /// Probes the tool as this process and starts the worker under its
-    /// supervisor.
+    /// Installs the dead-flow guard, probes the tool as this process and
+    /// starts the worker under its supervisor.
     pub async fn start<E: NftExecutor + 'static>(runner: Arc<E>) -> Self {
         let shared: FlowQueue = Arc::new(FlowShared::new());
-        if !runner.flow_tool_available().await {
+        if !tool_ready(runner.as_ref()).await {
             shared.tool_available.store(false, Ordering::Relaxed);
             tracing::warn!(
-                "conntrack cannot delete flows as this process (missing, or not permitted): stale flows are left to the forward guard and their own timeouts, no released tunnel address counts as cleaned, and the tool is tried again every minute"
+                "conntrack cannot end flows as this process, or the dead-flow guard cannot be installed (missing, or not permitted): stale flows are left to the forward guard and their own timeouts, no released tunnel address counts as cleaned, and the tool is tried again every minute"
             );
         }
         tokio::spawn(supervise_flow_worker(runner, Arc::clone(&shared)));
@@ -1061,9 +1110,9 @@ impl FlowEnds {
         }
     }
 
-    /// Ends every flow of the released tunnel address `addr`, both
+    /// Marks dead every flow of the released tunnel address `addr`, both
     /// directions, in the lowest lane ([`Lane::Clean`]), and answers through
-    /// the receiver whether both deletions succeeded. `None` while the tool
+    /// the receiver whether both markings succeeded. `None` while the tool
     /// cannot run. The caller keeps `addr` from every session until the
     /// answer: a deletion running while a session holds the address would
     /// end that session's flows.
@@ -1145,6 +1194,31 @@ pub struct FlowEndStats {
     pub resync_failures_total: u64,
 }
 
+/// Whether the worker can end flows as this process: the dead-flow guard
+/// installs, and a marking that matches nothing succeeds. A marking without
+/// its guard would leave dead flows delivering, so the two count as one.
+async fn tool_ready<E: NftExecutor>(runner: &E) -> bool {
+    runner.run_script(&render_dead_flow_guard()).await.is_ok() && runner.flow_tool_available().await
+}
+
+/// Runs one filter: a marking only once the dead-flow guard applied, so a
+/// flow is never marked dead while nothing drops it. A guard that fails
+/// fails the call, which the queue retries like any failed call.
+async fn end_one<E: NftExecutor>(runner: &E, filter: &FlowFilter) -> Result<usize, NatPmpError> {
+    if filter.marks_dead() {
+        runner
+            .run_script(&render_dead_flow_guard())
+            .await
+            .map_err(|reason| {
+                NatPmpError::Backend(format!(
+                    "the dead-flow guard could not be installed: {}",
+                    nft_reason(&reason)
+                ))
+            })?;
+    }
+    runner.end_flows(filter).await
+}
+
 /// Runs the backend's flow worker for as long as the backend lives, and
 /// starts a new one whenever it ends: a stopped worker would leave every
 /// address that later gets a filter claimed for the life of the process.
@@ -1197,7 +1271,9 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
     let mut seen_abandoned = shared.queue.lock().abandoned_total();
     let mut warned_failure = false;
     let mut warned_abandon = false;
+    let mut warned_guard = false;
     let mut failures_in_a_row = 0u32;
+    let mut guard_due = tokio::time::Instant::now() + DEAD_FLOW_GUARD_REASSERT;
     loop {
         if shared.closed.load(Ordering::Relaxed) {
             return;
@@ -1210,11 +1286,28 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
             if shared.closed.load(Ordering::Relaxed) {
                 return;
             }
-            if runner.flow_tool_available().await {
+            if tool_ready(runner.as_ref()).await {
                 shared.tool_available.store(true, Ordering::Relaxed);
-                tracing::info!("conntrack deletes flows as this process again");
+                tracing::info!("conntrack ends flows as this process again");
             }
             continue;
+        }
+        // Flows marked dead earlier deliver again if a ruleset reload
+        // flushed the guard: put it back on a timer, whatever is queued.
+        if tokio::time::Instant::now() >= guard_due {
+            guard_due = tokio::time::Instant::now() + DEAD_FLOW_GUARD_REASSERT;
+            match runner.run_script(&render_dead_flow_guard()).await {
+                Ok(()) => warned_guard = false,
+                Err(reason) => {
+                    if !warned_guard {
+                        tracing::warn!(
+                            error = %nft_reason(&reason),
+                            "the dead-flow guard could not be installed again; retried every 30 s"
+                        );
+                        warned_guard = true;
+                    }
+                }
+            }
         }
         let job = {
             let now = clock();
@@ -1223,7 +1316,7 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
             queue.take(now)
         };
         if let Some((id, filter, lane)) = job {
-            let outcome = runner.end_flows(&filter).await;
+            let outcome = end_one(runner.as_ref(), &filter).await;
             let finished = shared.queue.lock().finish(id, outcome.is_ok(), clock());
             if lane == Lane::Clean
                 && let Some(addr) = filter.addr()
@@ -1240,7 +1333,7 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
                     if !warned_failure {
                         tracing::warn!(
                             error = %reason,
-                            "ending a changed mapping's kernel flows failed; retried, and the forward guard keeps them from delivering meanwhile"
+                            "ending kernel flows failed; retried, and the guards keep them from delivering meanwhile"
                         );
                         warned_failure = true;
                     }
@@ -1253,15 +1346,15 @@ async fn run_flow_worker<E: NftExecutor>(runner: Arc<E>, shared: FlowQueue) {
             }
             tokio::time::sleep(crate::flows::FLOW_END_SPACING).await;
         } else {
-            let next = shared.queue.lock().next_ready_at();
-            match next {
-                Some(at) => {
-                    tokio::select! {
-                        () = shared.wake.notified() => {}
-                        () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
-                    }
-                }
-                None => shared.wake.notified().await,
+            let next = shared
+                .queue
+                .lock()
+                .next_ready_at()
+                .map(tokio::time::Instant::from_std)
+                .map_or(guard_due, |at| at.min(guard_due));
+            tokio::select! {
+                () = shared.wake.notified() => {}
+                () = tokio::time::sleep_until(next) => {}
             }
         }
         let abandoned = shared.queue.lock().abandoned_total();
@@ -1608,25 +1701,21 @@ impl<E: NftExecutor + 'static> NftablesBackend<E> {
         // its forward delivers nothing, with or without the option.
         match bidirectional.as_ref() {
             Some(mapping) => setup.push_str(&render_bidirectional_setup(table, mapping)),
-            None => setup.push_str(&render_forward_guard_setup(table)),
+            None => {
+                setup.push_str(&render_forward_guard_setup(table));
+                setup.push_str(&render_rewrite_free_guard(table));
+            }
         }
         runner.run_script(&setup).await.map_err(|e| nft_error(&e))?;
         // Conntrack outlives the process. A flow a previous daemon rewrote,
         // forwarded through a mapping or hairpinned keeps that translation,
-        // whether or not this one runs the same option or the same mappings:
-        // every marked flow ends at start (doc 99, "Start-up"). The guard
-        // already stops them from delivering, since this setup's sets are
-        // empty; the deletion frees the kernel state.
+        // whether or not this one runs the same option or the same mappings.
+        // They are not deleted: this setup's sets are empty, so the guard
+        // drops every one of them, and a deletion would free their public
+        // ports while their remotes keep sending (doc 99, "Start-up"). The
+        // deployer marks them dead before its first session.
         let flow_ends = FlowEnds::start(Arc::clone(&runner)).await;
         let flows = Arc::clone(&flow_ends.shared);
-        flows.enqueue(
-            vec![
-                FlowFilter::Marked(CT_MARK_MAPPED_SNAT),
-                FlowFilter::Marked(CT_MARK_MAPPED_DNAT),
-                FlowFilter::Marked(CT_MARK_HAIRPIN),
-            ],
-            Lane::Reap,
-        );
         Ok(Self {
             allocator: Arc::new(Allocator::new()),
             runner,
@@ -2133,8 +2222,10 @@ impl<E: NftExecutor> Ops<E> {
         for mapping in added {
             self.flows.revive(mapping, self.public_ip);
         }
-        self.flows
-            .enqueue(transition_ends(removed, added, self.public_ip), lane);
+        self.flows.enqueue(
+            transition_ends(removed, added, self.public_ip, lane == Lane::Reap),
+            lane,
+        );
     }
 
     /// Whether `alloc`, the allocator's current grant, carries the rewrite.
@@ -2546,18 +2637,20 @@ impl<E: NftExecutor> Ops<E> {
 /// `added` entered it, in one committed change. Both lists are what the
 /// change itself replaced and granted, never a scan of the whole table.
 ///
-/// For a mapping that left: the flows forwarded through its port, unless a
-/// mapping of the same port to the same socket replaced it; and, when it
-/// carried the rewrite, the flows the rewrite translated, unless its
-/// replacement carries the same rewrite. For a mapping that arrived with the
-/// rewrite: every flow of its socket, so a flow opened before (masqueraded,
-/// or on a previous port) takes the mapping at its next packet. A renewal
-/// that changes nothing ends nothing. Every filter names one socket of the
-/// mapping's own address.
+/// For a mapping a client's own change took away while it carried the
+/// rewrite (`by_the_exit` false): the flows the rewrite translated, unless
+/// its replacement carries the same rewrite. For a mapping that arrived with
+/// the rewrite: every flow of its socket, so a flow opened before
+/// (masqueraded, or on a previous port) takes the mapping at its next
+/// packet. Nothing else is deleted: the forwarded flows of a mapping that
+/// left, and the rewritten flows of one the exit removed, stay under the
+/// forward guard, holding their public ports. A renewal that changes nothing
+/// ends nothing. Every filter names one socket of the mapping's own address.
 fn transition_ends(
     removed: &[KernelMapping],
     added: &[KernelMapping],
     public: Option<Ipv4Addr>,
+    by_the_exit: bool,
 ) -> Vec<FlowFilter> {
     let removed_set: HashSet<&KernelMapping> = removed.iter().collect();
     let added_set: HashSet<&KernelMapping> = added.iter().collect();
@@ -2577,16 +2670,15 @@ fn transition_ends(
         let successor = arrivals
             .get(&(r.proto, r.internal_ip, r.dnat_port, r.external_port))
             .copied();
-        if successor.is_none() {
-            out.push(FlowFilter::To {
-                proto: r.proto,
-                addr: r.internal_ip,
-                port: r.dnat_port,
-                public,
-                ext: r.external_port,
-            });
-        }
-        if r.rewrite
+        // The flows forwarded through a mapping that left are kept: the
+        // guard drops them, and their entries keep their public port from
+        // another key while their peers keep sending. Its rewritten flows
+        // are deleted only for a client's own change, whose socket needs its
+        // 5-tuple back to take the masquerade; the exit's own removal (an
+        // expiry, the reaper, a revocation, a resync, a rebuild) keeps them
+        // dead under the guard the same way.
+        if !by_the_exit
+            && r.rewrite
             && let Some(public) = public
             && !successor.is_some_and(|g| g.rewrite)
         {

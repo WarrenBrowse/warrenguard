@@ -22,9 +22,10 @@ use parking_lot::Mutex;
 use warrenguard_natpmp_server::flows::FlowFilter;
 use warrenguard_natpmp_server::nftables::{
     BidirectionalMapping, CT_MARK_HAIRPIN, CT_MARK_MAPPED_DNAT, CT_MARK_MAPPED_SNAT,
-    HAIRPIN_SOURCE_PORT_MAX, HAIRPIN_SOURCE_PORT_MIN, NftExecutor, NftablesBackend,
-    render_absent_inbound_mapping, render_absent_mapping, render_add_inbound_mapping,
-    render_add_mapping, render_bidirectional_setup, render_delete_mapping, render_liveness_refresh,
+    DEAD_FLOW_TABLE, HAIRPIN_SOURCE_PORT_MAX, HAIRPIN_SOURCE_PORT_MIN, NftExecutor,
+    NftablesBackend, render_absent_inbound_mapping, render_absent_mapping,
+    render_add_inbound_mapping, render_add_mapping, render_bidirectional_setup,
+    render_delete_mapping, render_liveness_refresh,
 };
 use warrenguard_natpmp_server::{Allocation, NatPmpError, PortForwardingBackend, Proto};
 
@@ -405,8 +406,23 @@ impl KernelModel {
             .collect()
     }
 
+    /// The daemon's scripts, without the flow worker's dead-flow guard.
     fn scripts(&self) -> Vec<String> {
-        self.scripts.lock().clone()
+        self.scripts
+            .lock()
+            .iter()
+            .filter(|s| !s.contains(DEAD_FLOW_TABLE))
+            .cloned()
+            .collect()
+    }
+
+    /// How many times the flow worker installed its dead-flow guard.
+    fn guard_installs(&self) -> usize {
+        self.scripts
+            .lock()
+            .iter()
+            .filter(|s| s.contains(DEAD_FLOW_TABLE))
+            .count()
     }
 
     fn elements(&self) -> Elements {
@@ -584,7 +600,10 @@ impl NftExecutor for KernelModel {
                     None => false,
                 }
             };
-        let creates_table = script.contains("add table inet warren");
+        // The dead-flow guard is a table of the flow worker's own: it neither
+        // creates the daemon's table nor needs it.
+        let guard = script.contains(DEAD_FLOW_TABLE);
+        let creates_table = !guard && script.contains("add table inet warren");
         let delay = if script.contains(" element ") {
             *self.delay.lock()
         } else {
@@ -597,6 +616,8 @@ impl NftExecutor for KernelModel {
                 "nft exited with exit status: 1: /dev/stdin:2:1-60: Error: Could not process rule: simulated\n{}",
                 script.lines().last().unwrap_or_default()
             ))
+        } else if guard {
+            Ok(())
         } else if !creates_table && !self.has_table() {
             Err("Error: Could not process rule: No such file or directory".to_string())
         } else {
@@ -1260,15 +1281,10 @@ async fn without_the_feature_the_sweep_expires_a_forward_too() {
         "{:?}",
         kernel.naming(ALICE)
     );
-    assert_eq!(
-        ends_after(&b, &kernel).await,
-        vec![FlowFilter::To {
-            proto: Proto::Udp,
-            addr: ALICE,
-            port: 40_001,
-            public: None,
-            ext: 60_001,
-        }]
+    assert!(
+        ends_after(&b, &kernel).await.is_empty(),
+        "the expired forward's flows are kept: the guard drops them, and their entries \
+         keep the public port from another key while their peers send"
     );
     settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
@@ -1659,20 +1675,14 @@ fn socket_flows(ip: Ipv4Addr, port: u16) -> FlowFilter {
     }
 }
 
-fn forwarded(ip: Ipv4Addr, port: u16, ext: u16) -> FlowFilter {
-    FlowFilter::To {
-        proto: Proto::Udp,
-        addr: ip,
-        port,
-        public: Some(PUBLIC),
-        ext,
-    }
-}
-
 #[tokio::test]
-async fn a_restart_ends_every_flow_a_previous_daemon_marked() {
-    // Conntrack outlives the process: a flow the previous daemon rewrote or
-    // hairpinned keeps its translation into the next one, option on or off.
+async fn a_restart_deletes_no_flow_a_previous_daemon_marked() {
+    // Conntrack outlives the process: a flow the previous daemon rewrote,
+    // forwarded or hairpinned keeps its translation into the next one, and
+    // its remote may keep sending. Deleting it would free its public port to
+    // another key; the empty sets of the new table make the guard drop it,
+    // option on or off, and the dead-flow guard is in place for the
+    // deployer's start-up marking.
     for bidirectional in [true, false] {
         let kernel = KernelModel::new();
         let b = if bidirectional {
@@ -1682,13 +1692,15 @@ async fn a_restart_ends_every_flow_a_previous_daemon_marked() {
                 .await
                 .expect("setup")
         };
-        let ends = ends_after(&b, &kernel).await;
-        for mark in [CT_MARK_MAPPED_SNAT, CT_MARK_MAPPED_DNAT, CT_MARK_HAIRPIN] {
-            assert!(
-                ends.contains(&FlowFilter::Marked(mark)),
-                "{mark:#x}: {ends:?}"
-            );
-        }
+        assert!(
+            ends_after(&b, &kernel).await.is_empty(),
+            "bidirectional {bidirectional}: nothing deleted at start"
+        );
+        assert_eq!(
+            kernel.guard_installs(),
+            1,
+            "bidirectional {bidirectional}: the dead-flow guard installed at start"
+        );
     }
 }
 
@@ -1731,7 +1743,7 @@ async fn consent_given_ends_the_socket_s_flows_so_they_take_the_mapping() {
 }
 
 #[tokio::test]
-async fn a_new_public_port_ends_the_old_port_s_flows_both_ways() {
+async fn a_new_public_port_deletes_the_socket_s_flows_and_keeps_the_old_port_s_forwarded_ones() {
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
@@ -1742,11 +1754,11 @@ async fn a_new_public_port_ends_the_old_port_s_flows_both_ways() {
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_002, LIFETIME)
         .await
         .expect("moved");
-    let ends = ends_after(&b, &kernel).await;
-    assert!(ends.contains(&forwarded(ALICE, 40_001, 60_001)), "{ends:?}");
-    assert!(
-        ends.contains(&socket_flows(ALICE, 40_001)),
-        "the socket's outbound flows, those on the old port included, take the new one: {ends:?}"
+    assert_eq!(
+        ends_after(&b, &kernel).await,
+        vec![socket_flows(ALICE, 40_001)],
+        "the socket's outbound flows, those on the old port included, take the new one; \
+         the old port's forwarded flows stay under the guard"
     );
 }
 
@@ -1759,11 +1771,7 @@ async fn a_renewal_that_changes_nothing_ends_nothing() {
             .await
             .expect("renewal");
     }
-    let after_first: Vec<FlowFilter> = ends_after(&b, &kernel)
-        .await
-        .into_iter()
-        .filter(|f| !matches!(f, FlowFilter::Marked(_)))
-        .collect();
+    let after_first: Vec<FlowFilter> = ends_after(&b, &kernel).await;
     assert_eq!(
         after_first,
         vec![socket_flows(ALICE, 40_001)],
@@ -1772,7 +1780,7 @@ async fn a_renewal_that_changes_nothing_ends_nothing() {
 }
 
 #[tokio::test]
-async fn a_release_ends_the_forward_and_the_rewrite() {
+async fn a_client_release_deletes_the_rewritten_flows_and_keeps_the_forwarded_ones() {
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
@@ -1790,10 +1798,8 @@ async fn a_release_ends_the_forward_and_the_rewrite() {
     );
     assert_eq!(
         ends_after(&b, &kernel).await,
-        vec![
-            forwarded(ALICE, 40_001, 60_001),
-            rewritten(ALICE, 40_001, 60_001)
-        ]
+        vec![rewritten(ALICE, 40_001, 60_001)],
+        "the socket goes back to the masquerade; its forwarded flows stay under the guard"
     );
     settled(&b, &kernel).await;
     kernel.clear_ends();
@@ -1802,14 +1808,14 @@ async fn a_release_ends_the_forward_and_the_rewrite() {
             .await
             .expect("delete")
     );
-    assert_eq!(
-        ends_after(&b, &kernel).await,
-        vec![forwarded(BOB, 40_002, 60_002)]
+    assert!(
+        ends_after(&b, &kernel).await.is_empty(),
+        "an inbound forward's flows are kept"
     );
 }
 
 #[tokio::test]
-async fn an_expired_or_reaped_mapping_ends_its_flows() {
+async fn an_expired_or_reaped_mapping_deletes_nothing() {
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
     let t0 = Instant::now();
@@ -1833,32 +1839,31 @@ async fn an_expired_or_reaped_mapping_ends_its_flows() {
         .await
         .expect("sweep");
     assert!(
-        ends_after(&b, &kernel)
-            .await
-            .contains(&forwarded(ALICE, 40_001, 60_001))
+        ends_after(&b, &kernel).await.is_empty(),
+        "an expiry is the exit's removal: its forwarded and rewritten flows stay under the guard"
     );
     assert!(
-        ends_after(&b, &kernel)
-            .await
-            .contains(&rewritten(ALICE, 40_001, 60_001))
+        kernel.naming(ALICE).is_empty(),
+        "{:?}",
+        kernel.naming(ALICE)
     );
     settled(&b, &kernel).await;
-    kernel.clear_ends();
     b.allocator().take_active_for_port(reaped.external_port);
     b.release(&reaped)
         .await
         .expect("the cleanup worker's release");
     assert!(
-        ends_after(&b, &kernel)
-            .await
-            .contains(&forwarded(BOB, 40_002, 60_002))
+        ends_after(&b, &kernel).await.is_empty(),
+        "nor does the reaper's"
     );
+    assert!(kernel.naming(BOB).is_empty(), "{:?}", kernel.naming(BOB));
 }
 
 #[tokio::test]
-async fn without_the_feature_a_released_forward_ends_its_flows() {
-    // An inbound flow opened through a forwarded port kept arriving after the
-    // port was deleted, and kept arriving at whoever held the address next.
+async fn without_the_feature_a_released_forward_deletes_nothing() {
+    // An inbound flow opened through a forwarded port is dropped by the guard
+    // once the port is deleted; deleting its entry would only let its peer
+    // reach whoever is granted the port next.
     let kernel = KernelModel::new();
     let b = NftablesBackend::new(Arc::clone(&kernel))
         .await
@@ -1873,16 +1878,7 @@ async fn without_the_feature_a_released_forward_ends_its_flows() {
             .await
             .expect("delete")
     );
-    assert_eq!(
-        ends_after(&b, &kernel).await,
-        vec![FlowFilter::To {
-            proto: Proto::Udp,
-            addr: ALICE,
-            port: 40_001,
-            public: None,
-            ext: 60_001,
-        }]
-    );
+    assert!(ends_after(&b, &kernel).await.is_empty());
 }
 
 #[tokio::test]
@@ -1906,11 +1902,8 @@ async fn a_failed_end_keeps_its_address_named_until_it_succeeds() {
     );
     assert_eq!(
         ends_after(&b, &kernel).await,
-        vec![
-            forwarded(ALICE, 40_001, 60_001),
-            rewritten(ALICE, 40_001, 60_001)
-        ],
-        "both deletions were retried by the worker, with no request nor sweep"
+        vec![rewritten(ALICE, 40_001, 60_001)],
+        "the deletion was retried by the worker, with no request nor sweep"
     );
     settled(&b, &kernel).await;
     assert!(!b.kernel_names_address(ALICE));
@@ -1943,7 +1936,7 @@ async fn a_deletion_that_never_succeeds_is_abandoned_within_its_bound_and_frees_
         !b.kernel_names_address(ALICE),
         "an abandoned deletion frees the address"
     );
-    assert_eq!(b.flow_end_stats().abandoned_total, 2);
+    assert_eq!(b.flow_end_stats().abandoned_total, 1);
 }
 
 #[tokio::test]
@@ -2061,6 +2054,13 @@ async fn a_worker_that_dies_is_restarted_and_its_queue_served() {
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
     settled(&b, &kernel).await;
+    // Nothing is queued at start any more: let the spawned worker run once.
+    for _ in 0..100 {
+        if b.flow_end_stats().worker_alive {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(b.flow_end_stats().worker_alive);
     *kernel.end_panics_left.lock() = 1;
     b.allocate_from(from(ALICE, 40_001), Proto::Udp, 40_001, 60_001, LIFETIME)
@@ -2076,8 +2076,8 @@ async fn a_worker_that_dies_is_restarted_and_its_queue_served() {
     assert!(
         ends_after(&b, &kernel)
             .await
-            .contains(&forwarded(ALICE, 40_001, 60_001)),
-        "the queue was served by the new worker"
+            .contains(&socket_flows(ALICE, 40_001)),
+        "the filter the dead worker ran, which covers the release's, was served by the new one"
     );
     assert!(!b.kernel_names_address(ALICE));
 }
@@ -2121,17 +2121,6 @@ async fn an_unchanged_renewal_spends_no_budget() {
 fn changed_element(filter: &FlowFilter) -> Option<(String, String, bool)> {
     let p = |proto| if proto == Proto::Tcp { "tcp" } else { "udp" };
     match *filter {
-        FlowFilter::To {
-            proto,
-            addr,
-            port,
-            ext,
-            ..
-        } => Some((
-            format!("natpmp_{}_live", p(proto)),
-            format!("{addr} . {port} . {ext}"),
-            false,
-        )),
         FlowFilter::From {
             proto,
             addr,
@@ -2142,8 +2131,7 @@ fn changed_element(filter: &FlowFilter) -> Option<(String, String, bool)> {
             format!("{addr} . {port}"),
             via.is_none(),
         )),
-        FlowFilter::Marked(_)
-        | FlowFilter::Prefix { .. }
+        FlowFilter::Prefix { .. }
         | FlowFilter::DnatIn { .. }
         | FlowFilter::OrigHost(_)
         | FlowFilter::ReplyHost(_) => None,
@@ -2282,16 +2270,21 @@ async fn every_deletion_follows_the_nft_change_it_ends_on_every_path() {
         idle(&b, &kernel).await;
         b.sweep_expired().await.expect("rebuild");
         settled(&b, &kernel).await;
-        assert!(
-            kernel
-                .events()
-                .iter()
-                .filter(|e| matches!(e, Event::End(_)))
-                .count()
-                >= 6,
-            "bidirectional {bidirectional}: {:#?}",
-            kernel.events()
-        );
+        let deletions = kernel
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::End(_)))
+            .count();
+        if bidirectional {
+            assert!(deletions >= 6, "{:#?}", kernel.events());
+        } else {
+            assert_eq!(
+                deletions,
+                0,
+                "without the option no socket has a rewrite, so nothing is ever deleted: {:#?}",
+                kernel.events()
+            );
+        }
         assert_ends_follow_their_change(&kernel);
     }
 }
@@ -2495,7 +2488,7 @@ async fn one_leg_deleted_leaves_the_other_whole_and_backed() {
 }
 
 #[tokio::test]
-async fn without_the_feature_a_forward_moved_to_another_port_ends_the_old_port_s_flows() {
+async fn without_the_feature_a_forward_moved_to_another_port_deletes_nothing() {
     let kernel = KernelModel::new();
     let b = NftablesBackend::new(Arc::clone(&kernel))
         .await
@@ -2511,16 +2504,9 @@ async fn without_the_feature_a_forward_moved_to_another_port_ends_the_old_port_s
     b.allocate(ALICE, Proto::Udp, 40_001, 60_002, LIFETIME)
         .await
         .expect("moved");
-    assert_eq!(
-        ends_after(&b, &kernel).await,
-        vec![FlowFilter::To {
-            proto: Proto::Udp,
-            addr: ALICE,
-            port: 40_001,
-            public: None,
-            ext: 60_001,
-        }],
-        "the old port stops delivering; the renewal before ended nothing"
+    assert!(
+        ends_after(&b, &kernel).await.is_empty(),
+        "the old port's flows stay under the guard, which drops them"
     );
 }
 
@@ -2550,10 +2536,11 @@ async fn a_request_never_waits_on_a_flow_deletion() {
 }
 
 #[tokio::test]
-async fn a_mapping_granted_again_before_its_deletion_ran_keeps_its_flows() {
-    // The reaper released the forward; its deletion failed once and waits
-    // to retry. The client comes back and gets the identical forward: the
-    // waiting deletion would now end the new forward's flows, so it goes.
+async fn a_forward_reaped_then_granted_again_keeps_its_flows() {
+    // The reaper released the forward while its peers kept sending. The
+    // client comes back and gets the identical forward: its flows were kept
+    // under the guard, which lets them through again, so nothing may have
+    // deleted or marked them meanwhile, even with the tool failing once.
     let kernel = KernelModel::new();
     let b = backend(&kernel).await;
     b.allocate_from(from(ALICE, 5_351), Proto::Udp, 40_001, 60_001, LIFETIME)
@@ -2753,77 +2740,6 @@ fn asked_at(kernel: &KernelModel, filter: &FlowFilter) -> usize {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reap_runs_before_every_consent_change_waiting_ahead_of_it() {
-    // Twenty clients withdraw their consent while the worker is busy (each
-    // call takes a second); then the reaper releases a departed client's
-    // forward. Its deletion runs next, not after the twenty.
-    let kernel = KernelModel::new();
-    let b = backend(&kernel).await;
-    let departed = consenting(&b, BOB, 61_000).await;
-    for i in 0..20u8 {
-        consenting(&b, Ipv4Addr::new(10, 66, 1, i), 60_000 + u16::from(i)).await;
-    }
-    settled(&b, &kernel).await;
-    *kernel.end_delay.lock() = Duration::from_secs(1);
-    for i in 0..20u8 {
-        b.allocate_from(
-            from(Ipv4Addr::new(10, 66, 1, i), 5_351),
-            Proto::Udp,
-            40_001,
-            60_000 + u16::from(i),
-            LIFETIME,
-        )
-        .await
-        .expect("consent withdrawn");
-    }
-    b.release(&departed).await.expect("reaped");
-    settled(&b, &kernel).await;
-    let reap = asked_at(&kernel, &forwarded(BOB, 40_001, 61_000));
-    let changes_before = kernel.events()[..reap]
-        .iter()
-        .rev()
-        .take_while(|e| matches!(e, Event::End(_)))
-        .count();
-    assert!(
-        changes_before <= 1,
-        "{changes_before} consent changes ran ahead of the reap"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_reap_waiting_past_the_max_age_still_runs_while_the_tool_works() {
-    // Twenty reaps of ten seconds each: the last waits about 200 s, past the
-    // 120 s that abandon a client's change, and still runs.
-    let kernel = KernelModel::new();
-    let b = backend(&kernel).await;
-    let mut held = Vec::new();
-    for i in 0..20u8 {
-        held.push(consenting(&b, Ipv4Addr::new(10, 66, 2, i), 60_100 + u16::from(i)).await);
-    }
-    settled(&b, &kernel).await;
-    kernel.clear_ends();
-    *kernel.end_delay.lock() = Duration::from_secs(10);
-    let t0 = tokio::time::Instant::now();
-    for alloc in &held {
-        b.release(alloc).await.expect("reaped");
-    }
-    settled(&b, &kernel).await;
-    assert!(
-        t0.elapsed() > warrenguard_natpmp_server::flows::MAX_AGE,
-        "{:?}",
-        t0.elapsed()
-    );
-    let last = held.last().expect("twenty");
-    assert!(
-        kernel
-            .ends()
-            .contains(&forwarded(last.internal_ip, 40_001, last.external_port)),
-        "the last reap ran"
-    );
-    assert_eq!(b.flow_end_stats().abandoned_total, 0);
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_tool_missing_at_start_is_tried_again_and_cleaning_resumes() {
     let kernel = KernelModel::new();
     *kernel.tool_missing.lock() = true;
@@ -2960,6 +2876,9 @@ struct Counts {
     left: Mutex<std::collections::VecDeque<Result<usize, &'static str>>>,
     asked: Mutex<Vec<FlowFilter>>,
     pause: Duration,
+    /// Every script, and whether a filter had been asked before it.
+    scripts: Mutex<Vec<(String, usize)>>,
+    guard_fails: bool,
 }
 
 impl Counts {
@@ -2968,12 +2887,19 @@ impl Counts {
             left: Mutex::new(counts.into_iter().collect()),
             asked: Mutex::new(Vec::new()),
             pause,
+            scripts: Mutex::new(Vec::new()),
+            guard_fails: false,
         }
     }
 }
 
 impl NftExecutor for Counts {
-    async fn run_script(&self, _script: &str) -> Result<(), String> {
+    async fn run_script(&self, script: &str) -> Result<(), String> {
+        let asked = self.asked.lock().len();
+        self.scripts.lock().push((script.to_string(), asked));
+        if self.guard_fails && script.contains(DEAD_FLOW_TABLE) {
+            return Err("Error: Could not process rule: Operation not permitted".into());
+        }
         Ok(())
     }
 
@@ -2992,15 +2918,15 @@ impl NftExecutor for Counts {
 }
 
 #[tokio::test]
-async fn the_start_up_deletion_repeats_each_filter_until_the_tool_reports_nothing_left() {
+async fn the_start_up_marking_runs_each_filter_once_and_again_only_after_its_bound() {
+    // A marking leaves the entries in place, so a second pass would count
+    // them again: only a call cut short by its bound runs once more.
     let pool = [(std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)), 16)];
     let nft = Counts::new(
         [
             Ok(500),
             Err(warrenguard_natpmp_server::flows::CONNTRACK_TIMED_OUT),
             Ok(7),
-            Ok(0),
-            Ok(3),
         ],
         Duration::ZERO,
     );
@@ -3019,15 +2945,46 @@ async fn the_start_up_deletion_repeats_each_filter_until_the_tool_reports_nothin
     let dnat = FlowFilter::DnatIn { v6: false };
     assert_eq!(
         *nft.asked.lock(),
-        [prefix, prefix, prefix, prefix, dnat, dnat],
-        "500, a call cut short, 7, then nothing; 3, then nothing"
+        [prefix, dnat, dnat],
+        "500 marked; a call cut short, then 7"
     );
+    let scripts = nft.scripts.lock().clone();
+    assert!(
+        scripts
+            .first()
+            .is_some_and(|(s, asked)| s.contains(DEAD_FLOW_TABLE) && *asked == 0),
+        "the dead-flow guard is installed before the first marking: {scripts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_up_marking_whose_guard_cannot_be_installed_marks_nothing() {
+    // A flow marked dead with nothing to drop it would keep delivering: the
+    // pool serves at once instead, every draw counted.
+    let pool = [(std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)), 16)];
+    let mut nft = Counts::new([Ok(5), Ok(5)], Duration::ZERO);
+    nft.guard_fails = true;
+    assert!(
+        !warrenguard_natpmp_server::nftables::end_pool_flows_within(
+            &nft,
+            &pool,
+            Duration::from_secs(10)
+        )
+        .await
+    );
+    assert!(nft.asked.lock().is_empty(), "{:?}", nft.asked.lock());
 }
 
 #[tokio::test]
 async fn the_start_up_deletion_stops_at_its_budget_and_says_so() {
     let pool = [(std::net::IpAddr::V4(Ipv4Addr::new(10, 66, 0, 0)), 16)];
-    let nft = Counts::new(std::iter::repeat_n(Ok(1), 1_000), Duration::from_millis(20));
+    let nft = Counts::new(
+        std::iter::repeat_n(
+            Err(warrenguard_natpmp_server::flows::CONNTRACK_TIMED_OUT),
+            1_000,
+        ),
+        Duration::from_millis(20),
+    );
     let started = std::time::Instant::now();
     assert!(
         !warrenguard_natpmp_server::nftables::end_pool_flows_within(
@@ -3036,7 +2993,7 @@ async fn the_start_up_deletion_stops_at_its_budget_and_says_so() {
             Duration::from_millis(200)
         )
         .await,
-        "a table that never empties within the budget is not cleared"
+        "a table whose walk never finishes within the budget is not cleared"
     );
     assert!(started.elapsed() < Duration::from_millis(400));
 }
@@ -3098,4 +3055,135 @@ async fn a_tool_that_starts_failing_is_held_unavailable_then_tried_again() {
     tokio::time::sleep(warrenguard_natpmp_server::flows::REPROBE_INTERVAL + Duration::from_secs(1))
         .await;
     assert!(ends.stats().tool_available, "tried again and back");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleaning_marks_dead_only_after_the_dead_flow_guard_applied() {
+    // A flow marked dead with nothing to drop it would keep delivering to
+    // the next holder of its address: each marking follows the guard.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    let answer = b
+        .flow_ends()
+        .clean_address(ALICE)
+        .expect("the tool answered");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(600), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    );
+    let events = kernel.events();
+    let mut marked = 0;
+    for (i, e) in events.iter().enumerate() {
+        let Event::End(f) = e else { continue };
+        assert!(f.marks_dead(), "a cleaning deletes nothing: {f:?}");
+        marked += 1;
+        assert!(
+            i > 0 && matches!(&events[i - 1], Event::Nft(s, true) if s.contains(DEAD_FLOW_TABLE)),
+            "{f:?} was not preceded by an applied guard: {events:#?}"
+        );
+    }
+    assert_eq!(marked, 2, "its source and its replies");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_marking_whose_guard_cannot_be_installed_never_runs_and_the_cleaning_answers_no() {
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    kernel.clear_ends();
+    kernel
+        .fail_containing
+        .lock()
+        .extend(std::iter::repeat_n(DEAD_FLOW_TABLE.to_string(), 64));
+    let answer = b
+        .flow_ends()
+        .clean_address(ALICE)
+        .expect("the tool answered");
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(600), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered"),
+        "an address whose flows could not be marked is not cleaned"
+    );
+    assert!(
+        !kernel
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::End(f) if f.marks_dead())),
+        "nothing was marked without its guard: {:#?}",
+        kernel.events()
+    );
+}
+
+#[tokio::test]
+async fn a_guard_that_cannot_be_installed_at_start_holds_the_tool_unavailable() {
+    let kernel = KernelModel::new();
+    kernel
+        .fail_containing
+        .lock()
+        .push(DEAD_FLOW_TABLE.to_string());
+    let b = backend(&kernel).await;
+    assert!(
+        !b.flow_end_stats().tool_available,
+        "the marking and its guard are one capability"
+    );
+    assert!(b.flow_ends().clean_address(ALICE).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_worker_installs_the_dead_flow_guard_again_on_a_timer() {
+    // A ruleset reload flushes every table: the dead flows marked earlier
+    // would deliver again until the guard is back.
+    let kernel = KernelModel::new();
+    let b = backend(&kernel).await;
+    settled(&b, &kernel).await;
+    let guards = || kernel.guard_installs();
+    let before = guards();
+    tokio::time::sleep(
+        warrenguard_natpmp_server::nftables::DEAD_FLOW_GUARD_REASSERT * 3 + Duration::from_secs(1),
+    )
+    .await;
+    assert!(
+        guards() >= before + 3,
+        "{} guard installs in three periods",
+        guards() - before
+    );
+}
+
+#[tokio::test]
+async fn without_the_feature_every_flow_a_previous_daemon_rewrote_is_dropped() {
+    // A daemon that ran the option leaves rewritten flows in conntrack; one
+    // started without it holds no rewrite, so every flow carrying the
+    // rewrite mark is a previous daemon's. Its entry is kept (deleting it
+    // would free its public port), so the guard must drop it, or the socket
+    // would keep leaving from a port nobody maps.
+    let kernel = KernelModel::new();
+    let _b = NftablesBackend::new(Arc::clone(&kernel))
+        .await
+        .expect("setup");
+    let setup = &kernel.scripts()[0];
+    assert!(
+        rule_lines(setup).contains(
+            &format!(
+                "add rule inet warren natpmp_mapping_guard ct mark and {m:#010x} == {m:#010x} drop",
+                m = CT_MARK_MAPPED_SNAT
+            )
+            .as_str()
+        ),
+        "{setup}"
+    );
+    let b = backend(&kernel).await;
+    let with_option = &kernel.scripts()[1];
+    assert!(
+        !with_option.contains(&format!(
+            "ct mark and {m:#010x} == {m:#010x} drop",
+            m = CT_MARK_MAPPED_SNAT
+        )),
+        "with the option a rewrite stands while its mapping consents: {with_option}"
+    );
+    drop(b);
 }

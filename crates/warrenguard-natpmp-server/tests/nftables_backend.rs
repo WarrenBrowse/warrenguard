@@ -10,14 +10,17 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use warrenguard_natpmp_server::nftables::{
-    HairpinSnat, NftExecutor, NftablesBackend, PortFailGuard,
+    DEAD_FLOW_TABLE, HairpinSnat, NftExecutor, NftablesBackend, PortFailGuard,
 };
 use warrenguard_natpmp_server::{PortForwardingBackend, Proto};
 
 /// Recorder: captures each script submitted to `nft -f -`. Allows
-/// asserting on order and content without real I/O.
+/// asserting on order and content without real I/O. The flow worker's
+/// dead-flow guard, a table of its own, is kept apart from the daemon's
+/// scripts.
 struct Recorder {
     scripts: Mutex<Vec<String>>,
+    guards: Mutex<usize>,
     fail_next: Mutex<bool>,
 }
 
@@ -25,8 +28,13 @@ impl Recorder {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             scripts: Mutex::new(Vec::new()),
+            guards: Mutex::new(0),
             fail_next: Mutex::new(false),
         })
+    }
+
+    fn guards(&self) -> usize {
+        *self.guards.lock()
     }
 
     fn scripts(&self) -> Vec<String> {
@@ -44,8 +52,14 @@ impl NftExecutor for Recorder {
         script: &str,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send {
         let recorded = script.to_string();
-        let fail = std::mem::replace(&mut *self.fail_next.lock(), false);
-        self.scripts.lock().push(recorded);
+        let fail = if recorded.contains(DEAD_FLOW_TABLE) {
+            *self.guards.lock() += 1;
+            false
+        } else {
+            let fail = std::mem::replace(&mut *self.fail_next.lock(), false);
+            self.scripts.lock().push(recorded);
+            fail
+        };
         async move {
             if fail {
                 Err("simulated nft failure".to_string())
@@ -137,6 +151,11 @@ async fn backend_setup_runs_setup_script_on_construction() {
         1,
         "exactly one setup script expected, got {}",
         scripts.len()
+    );
+    assert_eq!(
+        recorder.guards(),
+        1,
+        "the flow worker installs its dead-flow guard once at start"
     );
     assert!(
         scripts[0].contains("delete table inet warren"),
