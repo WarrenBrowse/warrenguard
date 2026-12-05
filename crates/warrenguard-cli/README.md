@@ -46,12 +46,20 @@ multihop exit-id  aabbccddeeff00112233445566778899
 multihop pubkey   1f2e...d067
 public key        ed25519:FejfKsU2bIyOb138pztV6D9A4VMSlxLT+TVe3Fa/Qa4=
 listening         127.0.0.1:443
+seal suites       xwing_sha256_chacha20poly1305 hpke_x25519_sha256_chacha20poly1305
 ```
 
-The printed block is what a client pins: the exit id, the X25519 multi-hop
+The first four lines are what a client pins: the exit id, the X25519 multi-hop
 pubkey derived from the identity, the Ed25519 raw public key, and the bind
 address. The identity must be stable across restarts, which is why `serve`
 requires a seed and refuses to invent an ephemeral one.
+
+The last line lists the session seals the exit terminates, strongest first. The
+exit derives its post-quantum seal (X-Wing: ML-KEM-768 with the X25519 key
+above) from the same identity, as a fleet exit does, and still accepts the
+classical seal. With `--multihop-x25519-ikm`, the X25519 key no longer comes
+from the identity, the X25519 half of the X-Wing key would not match it, and
+the exit stays classical: the line names only the classical seal and says why.
 
 ## The exit is open, so exposure is explicit
 

@@ -20,10 +20,12 @@ path = "src/main.rs"
 warrenguard-server = { path = "../warrenguard-server" }
 warrenguard-transport = { path = "../warrenguard-transport" }
 # Multi-hop exit termination datapath: the terminator loop, IP pool allocator,
-# and the X25519 identity derivation the `serve --multihop` mode wires.
-warrenguard-multihop-server = { path = "../warrenguard-multihop-server" }
-# Multi-hop wire types (`ExitId`) shared with the dialing client.
-warrenguard-multihop = { path = "../warrenguard-multihop" }
+# and the identity derivations the `serve --multihop` mode wires, the
+# post-quantum seal included, so a self-hosted exit terminates `/v2` as the
+# fleet exit does.
+warrenguard-multihop-server = { path = "../warrenguard-multihop-server", features = ["pq-hpke"] }
+# Multi-hop wire types (`ExitId`, the seal suites) shared with the dialing client.
+warrenguard-multihop = { path = "../warrenguard-multihop", features = ["pq-hpke"] }
 # The exit multi-hop inbound transport profile served to dialers.
 warrenguard-transport-core = { path = "../warrenguard-transport-core" }
 warrenguard-tls = { path = "../warrenguard-tls" }

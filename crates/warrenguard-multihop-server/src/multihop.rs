@@ -3626,6 +3626,25 @@ where
         // `ExitTerminateCtx::new`.
         None,
     );
+    serve_multihop_with_ctx(endpoint, ctx).await
+}
+
+/// Serve a standalone multi-hop exit with a terminate context the caller
+/// built, for a single-tenant exit that attaches more than
+/// [`serve_multihop_with_tun_and_daita`] takes, such as the post-quantum
+/// seal ([`ExitTerminateCtx::with_xwing_secret`]).
+///
+/// # Errors
+///
+/// - [`MultihopExitError::EndpointClosed`] when the underlying
+///   `endpoint.accept()` returns `None`.
+pub async fn serve_multihop_with_ctx<T>(
+    endpoint: Endpoint,
+    ctx: ExitTerminateCtx<T>,
+) -> Result<(), MultihopExitError>
+where
+    T: PacketDevice + Clone,
+{
     while let Some(incoming) = endpoint.accept().await {
         let ctx = ctx.clone();
         tokio::spawn(async move {
@@ -4868,6 +4887,29 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
         }
         self.freshness.min_seal_suite = min_seal_suite;
         self
+    }
+
+    /// The seal suites this exit accepts a setup under, strongest first: the
+    /// classical `/v1` seal, the post-quantum `/v2` seal once the exit
+    /// terminates it (the `pq-hpke` feature and [`Self::with_xwing_secret`]),
+    /// and neither below the floor ([`Self::with_min_seal_suite`]).
+    #[must_use]
+    pub fn accepted_seal_suites(&self) -> Vec<KemSuite> {
+        #[cfg(feature = "pq-hpke")]
+        let post_quantum = self.xwing_secret.is_some();
+        #[cfg(not(feature = "pq-hpke"))]
+        let post_quantum = false;
+        let terminated = [
+            Some(KemSuite::Dhkem),
+            post_quantum.then_some(KemSuite::XWing768),
+        ];
+        let mut suites: Vec<KemSuite> = terminated
+            .into_iter()
+            .flatten()
+            .filter(|suite| *suite >= self.freshness.min_seal_suite)
+            .collect();
+        suites.sort_unstable_by(|a, b| b.cmp(a));
+        suites
     }
 
     /// Attach a [`SessionRatePolicy`] so every session this ctx terminates
@@ -6325,6 +6367,54 @@ mod tests {
             ctx.next_uplink.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "single-queue pick must short-circuit to the primary, never spinning the cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_classical_exit_accepts_the_classical_seal_only() {
+        let (priv_key, _pub) = derive_x25519_keypair(&[4u8; 32]).expect("32-byte ikm");
+        let ctx = ExitTerminateCtx::new(
+            priv_key,
+            ExitId::from_bytes([1u8; 16]),
+            warrenguard_transport_core::FakeTun::new(),
+            None,
+            None,
+            v4_alloc(),
+            None,
+            None,
+        );
+        assert_eq!(ctx.accepted_seal_suites(), vec![KemSuite::Dhkem]);
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test]
+    async fn an_exit_with_its_seal_accepts_both_seals_strongest_first_and_none_below_the_floor() {
+        let identity = SigningKey::from_bytes(&[5u8; 32]);
+        let ikm = derive_x25519_ikm_from_ed25519(&identity);
+        let pq_ctx = || {
+            let (priv_key, _pub) = derive_x25519_keypair(&ikm).expect("32-byte ikm");
+            let (secret, _) = derive_exit_xwing_from_identity(&identity).expect("derives");
+            ExitTerminateCtx::new(
+                priv_key,
+                ExitId::from_bytes([1u8; 16]),
+                warrenguard_transport_core::FakeTun::new(),
+                None,
+                None,
+                v4_alloc(),
+                None,
+                None,
+            )
+            .with_xwing_secret(Arc::new(secret))
+        };
+        assert_eq!(
+            pq_ctx().accepted_seal_suites(),
+            vec![KemSuite::XWing768, KemSuite::Dhkem]
+        );
+        assert_eq!(
+            pq_ctx()
+                .with_min_seal_suite(KemSuite::XWing768)
+                .accepted_seal_suites(),
+            vec![KemSuite::XWing768]
         );
     }
 

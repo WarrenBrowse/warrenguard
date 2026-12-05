@@ -7,7 +7,9 @@
 //!   `PublicKey=`).
 //! - `serve`  - bind a multi-hop exit (the datapath the Warren desktop app
 //!   dials), admit every peer that completes the handshake (no control-plane),
-//!   allocate one tunnel IP per connection, and serve until interrupted.
+//!   allocate one tunnel IP per connection, and serve until interrupted. It
+//!   terminates the post-quantum seal it derives from its identity, and the
+//!   classical one.
 //! - `masque-forward` - forward local TCP and UDP through an HTTP/3 proxy
 //!   ingress (`warrenguard-masque`), the way a browser handed that proxy does.
 //!
@@ -40,14 +42,14 @@ use ed25519_dalek::SigningKey;
 use parking_lot::Mutex;
 use quinn::Endpoint;
 use warrenguard_identity::derive_node_key;
-use warrenguard_multihop::ExitId;
+use warrenguard_multihop::{ExitId, KemSuite, WarrenKemPrivateKey, XWingRecipientSecretKey};
 use warrenguard_multihop_server::ip_pool::IpAllocator;
 use warrenguard_multihop_server::multihop::{
-    derive_x25519_ikm_from_ed25519, derive_x25519_keypair, format_x25519_pubkey_hex,
-    serve_multihop_with_tun_and_daita,
+    ExitTerminateCtx, derive_exit_xwing_from_identity, derive_x25519_ikm_from_ed25519,
+    derive_x25519_keypair, format_x25519_pubkey_hex, serve_multihop_with_ctx,
 };
 use warrenguard_transport::RealTun;
-use warrenguard_transport_core::warren_transport_config_exit_multihop_with_gso;
+use warrenguard_transport_core::{PacketDevice, warren_transport_config_exit_multihop_with_gso};
 use zeroize::Zeroizing;
 
 /// Default multi-hop client subnet: every accepted 1-hop connection draws one
@@ -306,6 +308,66 @@ fn resolve_multihop_ikm(
     }
 }
 
+/// The post-quantum seal `serve` terminates, derived from the exit's identity
+/// with the function the fleet exit calls: the X-Wing secret, and the
+/// encapsulation key a client seals to. `None` when `--multihop-x25519-ikm`
+/// keys the multi-hop key apart from the identity: the classical half of the
+/// X-Wing key would then differ from the published key, so the exit stays
+/// classical, as the fleet exit does in the same case.
+#[allow(clippy::type_complexity)]
+fn multihop_pq_seal(
+    signing_key: &SigningKey,
+    separate_multihop_key: bool,
+) -> Result<Option<(Arc<XWingRecipientSecretKey>, Vec<u8>)>> {
+    if separate_multihop_key {
+        return Ok(None);
+    }
+    let (secret, encapsulation_key) = derive_exit_xwing_from_identity(signing_key)
+        .context("derive the post-quantum seal from the identity")?;
+    Ok(Some((Arc::new(secret), encapsulation_key)))
+}
+
+/// The line `serve` prints after the four values: the seal suites the exit
+/// accepts ([`ExitTerminateCtx::accepted_seal_suites`]), strongest first, by
+/// registry text id. An exit left without its post-quantum seal by a separate
+/// multi-hop key file says why.
+fn multihop_seal_line(accepted: &[KemSuite], separate_multihop_key: bool) -> String {
+    let ids: Vec<&str> = accepted.iter().map(|suite| suite.text_id()).collect();
+    let why = if separate_multihop_key {
+        " (post-quantum off: the multi-hop key file is not derived from the identity)"
+    } else {
+        ""
+    };
+    format!("seal suites       {}{why}\n", ids.join(" "))
+}
+
+/// The terminate context of a self-hosted exit: admit-all (no allowlist), no
+/// token admitter, no DAITA, one IPv4 pool, and the post-quantum seal when
+/// the exit has one. Spawns the context's TUN pump, so it runs inside the
+/// runtime.
+fn multihop_exit_ctx<T: PacketDevice + Clone>(
+    exit_priv: WarrenKemPrivateKey,
+    exit_id: ExitId,
+    tun: T,
+    ip_allocator: Arc<Mutex<IpAllocator>>,
+    pq_seal: Option<Arc<XWingRecipientSecretKey>>,
+) -> ExitTerminateCtx<T> {
+    let ctx = ExitTerminateCtx::new(
+        exit_priv,
+        exit_id,
+        tun,
+        None,
+        None,
+        ip_allocator,
+        None,
+        None,
+    );
+    match pq_seal {
+        Some(secret) => ctx.with_xwing_secret(secret),
+        None => ctx,
+    }
+}
+
 /// The four values a self-hoster pastes into a client's custom-exit form: the
 /// exit id, the X25519 multi-hop pubkey, the Ed25519 RPK pubkey, and the bind
 /// endpoint. Rendered as a block so the exact shape is directly testable.
@@ -345,13 +407,16 @@ async fn serve_multihop(
     listen: SocketAddr,
     signing_key: SigningKey,
     exit_id: ExitId,
-    x25519_ikm: Zeroizing<[u8; 32]>,
+    multihop_key_file: Option<&str>,
     network: Ipv4Addr,
     prefix_len: u8,
     gateway: Ipv4Addr,
 ) -> Result<()> {
+    let x25519_ikm = resolve_multihop_ikm(multihop_key_file, &signing_key)?;
     let (exit_priv, exit_pub) =
         derive_x25519_keypair(&x25519_ikm[..]).context("derive the X25519 multi-hop keypair")?;
+    let separate_multihop_key = multihop_key_file.is_some();
+    let pq_seal = multihop_pq_seal(&signing_key, separate_multihop_key)?;
     let x25519_pubkey_hex = format_x25519_pubkey_hex(&exit_pub);
     let rpk = signing_key.verifying_key().to_bytes();
 
@@ -361,27 +426,28 @@ async fn serve_multihop(
         .await
         .context("create the exit-side TUN (need root / CAP_NET_ADMIN)")?;
 
-    // This print is the point of the mode: it hands the operator the four
-    // values a client needs to dial this self-hosted node.
-    print!(
-        "{}",
-        multihop_identity_block(&exit_id, &x25519_pubkey_hex, &rpk, listen)
-    );
-
-    // Admit-all (no allowlist), no token admitter, no DAITA: a self-host serve
-    // has no control-plane. The terminator loops until the endpoint closes.
-    serve_multihop_with_tun_and_daita(
-        endpoint,
+    // A self-host serve has no control-plane. The terminator loops until the
+    // endpoint closes.
+    let ctx = multihop_exit_ctx(
         exit_priv,
         exit_id,
         tun,
-        None,
-        None,
         ip_allocator,
-        None,
-    )
-    .await
-    .context("multi-hop serve loop")?;
+        pq_seal.map(|(secret, _)| secret),
+    );
+
+    // This print is the point of the mode: it hands the operator the four
+    // values a client needs to dial this self-hosted node. The seal line
+    // follows them, so a reader of the four stays unchanged.
+    print!(
+        "{}{}",
+        multihop_identity_block(&exit_id, &x25519_pubkey_hex, &rpk, listen),
+        multihop_seal_line(&ctx.accepted_seal_suites(), separate_multihop_key),
+    );
+
+    serve_multihop_with_ctx(endpoint, ctx)
+        .await
+        .context("multi-hop serve loop")?;
     Ok(())
 }
 
@@ -463,13 +529,12 @@ async fn main() -> Result<()> {
                 anyhow::anyhow!("serve requires --multihop-exit-id <32 hex chars>")
             })?;
             let exit_id = parse_multihop_exit_id(&exit_id_hex)?;
-            let x25519_ikm = resolve_multihop_ikm(multihop_x25519_ikm.as_deref(), &signing_key)?;
             let (network, prefix_len) = parse_multihop_subnet(&multihop_subnet)?;
             serve_multihop(
                 listen,
                 signing_key,
                 exit_id,
-                x25519_ikm,
+                multihop_x25519_ikm.as_deref(),
                 network,
                 prefix_len,
                 multihop_gateway,
@@ -719,15 +784,9 @@ mod tests {
         )
         .expect("/24 pool builds");
 
-        let serve = tokio::spawn(serve_multihop_with_tun_and_daita(
+        let serve = tokio::spawn(serve_multihop_with_ctx(
             endpoint,
-            exit_priv,
-            exit_id,
-            FakeTun::new(),
-            None,
-            None,
-            ip_allocator,
-            None,
+            multihop_exit_ctx(exit_priv, exit_id, FakeTun::new(), ip_allocator, None),
         ));
 
         // A real multi-hop client dials the exit's RPK-via-SNI endpoint.
@@ -770,6 +829,166 @@ mod tests {
 
         serve.abort();
         drop(conn);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn serve_terminates_a_post_quantum_setup_with_the_seal_derived_from_its_identity() {
+        use std::time::Duration;
+
+        use rand_core::{OsRng, UnwrapErr};
+        use warrenguard_multihop::{
+            PqClientSession, WarrenControlMessage, XWingRecipientPublicKey, decode_frame_v2,
+            encode_control, encode_frame_v2, ip_assignment_from_setup_plaintext,
+        };
+        use warrenguard_transport_core::FakeTun;
+        use warrenguard_wire::WarrenPubkey;
+
+        // Exit identity, multi-hop key and post-quantum seal, exactly as
+        // `serve --multihop` derives them from a seed with no key file.
+        let signing_key = derive_node_key(&[0x52u8; 32]);
+        let exit_id = ExitId::from_bytes([0xAB; 16]);
+        let ikm = derive_x25519_ikm_from_ed25519(&signing_key);
+        let (exit_priv, exit_pub) =
+            derive_x25519_keypair(&ikm).expect("derive the exit multi-hop keypair");
+        let (secret, encapsulation_key) = multihop_pq_seal(&signing_key, false)
+            .expect("the seal derives")
+            .expect("an identity-derived multi-hop key seals post-quantum");
+
+        let listen: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+        let endpoint = build_multihop_endpoint(listen, &signing_key).expect("bind loopback exit");
+        let addr = endpoint.local_addr().expect("exit local addr");
+        let ip_allocator = build_multihop_ip_allocator(
+            Ipv4Addr::new(10, 67, 0, 0),
+            24,
+            Ipv4Addr::new(10, 67, 0, 1),
+        )
+        .expect("/24 pool builds");
+        let serve = tokio::spawn(serve_multihop_with_ctx(
+            endpoint,
+            multihop_exit_ctx(
+                exit_priv,
+                exit_id,
+                FakeTun::new(),
+                ip_allocator,
+                Some(secret),
+            ),
+        ));
+
+        let provider = warrenguard_tls::default_crypto_provider();
+        let client_cfg =
+            warrenguard_tls::make_client_config(provider, &[warrenguard_config::ALPN_H3])
+                .expect("client config builds");
+        let mut client_ep = Endpoint::client((Ipv4Addr::LOCALHOST, 0).into())
+            .expect("loopback client endpoint binds");
+        client_ep.set_default_client_config(client_cfg);
+        let sni = warrenguard_tls::name::encode(WarrenPubkey::from_bytes(
+            signing_key.verifying_key().to_bytes(),
+        ));
+        let conn = client_ep
+            .connect(addr, &sni)
+            .expect("connect call accepted")
+            .await
+            .expect("handshake completes against the multi-hop exit");
+
+        // A `/v2` client seals to the published multi-hop key and the derived
+        // encapsulation key, as a client reading a descriptor would.
+        let published: [u8; 32] = hex::decode(format_x25519_pubkey_hex(&exit_pub))
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes");
+        let recipient =
+            XWingRecipientPublicKey::from_descriptor_bytes(&encapsulation_key, &published)
+                .expect("the recipient key builds");
+        let session = PqClientSession::new(&recipient, exit_id, &mut UnwrapErr(OsRng))
+            .expect("post-quantum client session");
+        let request = encode_control(&WarrenControlMessage::IpRequest {
+            prefer_ipv4: None,
+            client_pubkey: None,
+            wants_ipv6: false,
+            pop_sig: None,
+            wants_daita: false,
+        })
+        .expect("encode the IpRequest");
+        let frame = session
+            .seal_setup(&request, 0, 0)
+            .expect("seal the v2 setup");
+        let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
+        send.write_all(&encode_frame_v2(&frame).expect("encode v2 setup"))
+            .await
+            .expect("write setup request");
+        send.finish().expect("finish setup send");
+        let reply = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(64 * 1024))
+            .await
+            .expect("setup reply must arrive")
+            .expect("read the setup reply bytes");
+        let plaintext = session
+            .open_response(&decode_frame_v2(&reply).expect("a v2 reply frame"))
+            .expect("the reply opens under the post-quantum session");
+        let assign = ip_assignment_from_setup_plaintext(&plaintext).expect("an IpAssign");
+        assert_eq!(Ipv4Addr::from(assign.ipv4).octets()[0..3], [10, 67, 0]);
+
+        serve.abort();
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn a_separate_multihop_key_file_keeps_the_exit_classical_and_says_so() {
+        use warrenguard_transport_core::FakeTun;
+
+        let signing_key = derive_node_key(&[0x53u8; 32]);
+        let exit_ctx = |separate_multihop_key: bool| {
+            let ikm = derive_x25519_ikm_from_ed25519(&signing_key);
+            let (exit_priv, _) = derive_x25519_keypair(&ikm).expect("keypair");
+            let pq_seal = multihop_pq_seal(&signing_key, separate_multihop_key)
+                .expect("the seal derives")
+                .map(|(secret, _)| secret);
+            let pool = build_multihop_ip_allocator(
+                Ipv4Addr::new(10, 68, 0, 0),
+                24,
+                Ipv4Addr::new(10, 68, 0, 1),
+            )
+            .expect("/24 pool builds");
+            multihop_exit_ctx(
+                exit_priv,
+                ExitId::from_bytes([0xAC; 16]),
+                FakeTun::new(),
+                pool,
+                pq_seal,
+            )
+        };
+        assert!(
+            multihop_pq_seal(&signing_key, true)
+                .expect("no derivation to fail")
+                .is_none(),
+            "the classical half of the seal would not match the published key"
+        );
+        assert_eq!(
+            multihop_seal_line(&exit_ctx(true).accepted_seal_suites(), true),
+            "seal suites       hpke_x25519_sha256_chacha20poly1305 (post-quantum off: \
+             the multi-hop key file is not derived from the identity)\n"
+        );
+        assert_eq!(
+            multihop_seal_line(&exit_ctx(false).accepted_seal_suites(), false),
+            "seal suites       xwing_sha256_chacha20poly1305 \
+             hpke_x25519_sha256_chacha20poly1305\n"
+        );
+    }
+
+    #[test]
+    fn the_seal_is_derived_from_the_identity_and_stable() {
+        let signing_key = derive_node_key(&[0x54u8; 32]);
+        let (_, first) = multihop_pq_seal(&signing_key, false)
+            .expect("derives")
+            .expect("post-quantum");
+        let (_, again) = multihop_pq_seal(&signing_key, false)
+            .expect("derives")
+            .expect("post-quantum");
+        let (_, other) = multihop_pq_seal(&derive_node_key(&[0x55u8; 32]), false)
+            .expect("derives")
+            .expect("post-quantum");
+        assert_eq!(first, again, "a restart publishes the same key");
+        assert_ne!(first, other, "the key is bound to the identity");
+        assert_eq!(first.len(), warrenguard_multihop::XWING_MLKEM_EK_LEN);
     }
 
     // ---- open-exit exposure ------------------------------------------
