@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use warrenguard_server::{SessionTokenAdmitter, TokenAdmission};
 use warrenguard_wire::{SESSION_TOKEN_LEN, SessionToken};
 
+use crate::CredentialTunnels;
 use crate::head::{
     Authority, ConnectHead, HeadError, MAX_HEAD_BYTES, ProxyCredential, challenge_response,
     established_response, method_not_allowed_response, parse_connect_head, refused_response,
@@ -68,6 +69,9 @@ pub enum ProxyRefusal {
     CredentialRejected,
     /// A credential verified but its serial is already spent elsewhere.
     CredentialSpent,
+    /// A credential verified but already holds as many live tunnels as it
+    /// may.
+    CredentialBusy,
     /// The upstream refused or was unreachable.
     UpstreamUnreachable,
 }
@@ -96,6 +100,11 @@ pub struct ConnectProxyConfig {
     /// it is closed. A client that went away without a word would otherwise
     /// leave its upstream socket open until the destination speaks.
     pub idle_timeout: Duration,
+    /// The live tunnels of each credential, across every connection served
+    /// with this config. The default is a ledger of its own with
+    /// [`crate::DEFAULT_MAX_TUNNELS_PER_CREDENTIAL`]; a clone of one value
+    /// in two configs makes them count together.
+    pub credential_tunnels: CredentialTunnels,
 }
 
 impl Default for ConnectProxyConfig {
@@ -103,6 +112,7 @@ impl Default for ConnectProxyConfig {
         Self {
             head_deadline: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(600),
+            credential_tunnels: CredentialTunnels::default(),
         }
     }
 }
@@ -160,8 +170,15 @@ where
         return Ok(ProxyOutcome::Refused(ProxyRefusal::Challenged));
     };
 
-    match admit_credential(admitter, &credential).await {
-        TokenAdmission::Admit { .. } => {}
+    let _counted = match admit_credential(admitter, &credential).await {
+        TokenAdmission::Admit { serial } => {
+            let Some(counted) = config.credential_tunnels.try_open(serial) else {
+                stream.write_all(refused_response()).await?;
+                stream.flush().await?;
+                return Ok(ProxyOutcome::Refused(ProxyRefusal::CredentialBusy));
+            };
+            counted
+        }
         TokenAdmission::Reject => {
             // Challenge rather than refuse: a stale credential is the ordinary
             // case at an epoch boundary, and the client answers a 407 with a
@@ -175,7 +192,7 @@ where
             stream.flush().await?;
             return Ok(ProxyOutcome::Refused(ProxyRefusal::CredentialSpent));
         }
-    }
+    };
 
     let mut upstream = match dialer.dial(&head.target).await {
         Ok(upstream) => upstream,

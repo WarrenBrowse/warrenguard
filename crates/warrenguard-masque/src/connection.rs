@@ -13,10 +13,11 @@ use warrenguard_edge::read_masque_datagram;
 /// What one HTTP/3 connection knows about itself while the ingress serves it.
 pub(crate) struct ConnState {
     conn: Connection,
-    /// Set once a credential verified on this connection, to the instant the
-    /// admission ends. It is never extended: the connection is closed at that
-    /// instant and the client reconnects with a fresh credential.
-    admitted_until: OnceCell<Instant>,
+    /// Set once a credential verified on this connection: the instant the
+    /// admission ends, and the serial of the credential that admitted it. It
+    /// is never extended: the connection is closed at that instant and the
+    /// client reconnects with a fresh credential.
+    admitted: OnceCell<(Instant, [u8; 32])>,
     /// One permit per live tunnel.
     tunnels: Arc<Semaphore>,
     /// The HTTP Datagram routes of the connection's CONNECT-UDP tunnels.
@@ -30,7 +31,7 @@ impl ConnState {
     pub(crate) fn new(conn: Connection, max_tunnels: u32) -> Self {
         Self {
             conn,
-            admitted_until: OnceCell::new(),
+            admitted: OnceCell::new(),
             tunnels: Arc::new(Semaphore::new(max_tunnels as usize)),
             routes: DatagramRoutes::default(),
             h3_datagram: watch::Sender::new(None),
@@ -42,12 +43,17 @@ impl ConnState {
     /// connection at the deadline, so an open connection with an admission is
     /// admitted.
     pub(crate) fn is_admitted(&self) -> bool {
-        self.admitted_until.initialized()
+        self.admitted.initialized()
+    }
+
+    /// The serial of the credential that admitted this connection.
+    pub(crate) fn admitted_serial(&self) -> Option<[u8; 32]> {
+        self.admitted.get().map(|(_, serial)| *serial)
     }
 
     /// Admits the connection through `verify` unless it is admitted already,
     /// and arms the close that ends the admission after the `ttl` `verify`
-    /// grants.
+    /// grants, recording the serial it reports.
     ///
     /// One verification at a time: a request arriving while another is being
     /// verified waits for that outcome, and runs its own only if that one did
@@ -61,13 +67,13 @@ impl ConnState {
     pub(crate) async fn admit_once<F, Fut, E>(&self, verify: F) -> Result<(), E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Duration, E>>,
+        Fut: Future<Output = Result<(Duration, [u8; 32]), E>>,
     {
-        self.admitted_until
+        self.admitted
             .get_or_try_init(|| async {
-                let ttl = verify().await?;
+                let (ttl, serial) = verify().await?;
                 tokio::spawn(close_when_admission_ends(self.conn.clone(), ttl));
-                Ok(Instant::now() + ttl)
+                Ok((Instant::now() + ttl, serial))
             })
             .await
             .map(|_| ())

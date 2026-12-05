@@ -14,7 +14,7 @@ use bytes::Bytes;
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use warrenguard_connect_proxy::{Authority, ConnectDialer, EgressPolicy};
+use warrenguard_connect_proxy::{Authority, ConnectDialer, CredentialTunnels, EgressPolicy};
 use warrenguard_edge::{
     FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS, SETTINGS_H3_DATAGRAM, STREAM_CONTROL,
     decode_field_section, encode_field_section, encode_frame, encode_masque_datagram,
@@ -1011,6 +1011,53 @@ async fn tunnels_past_the_per_connection_cap_are_refused() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(fourth.is_some(), "a freed slot admits a new tunnel");
+}
+
+/// One credential admits any number of connections: its live tunnels are
+/// counted across all of them, so opening a fresh connection does not reset
+/// what it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnels_past_the_per_credential_cap_are_refused_on_every_connection() {
+    let (mut config, dialer) = tunnel_config().await;
+    config.credential_tunnels = CredentialTunnels::new(2);
+    let (addr, root) = spawn_server(ingress(StubAdmitter::admitting(), true, dialer, config));
+
+    let first_conn = connect(addr, &root).await;
+    let _first_ctrl = open_control(&first_conn, true).await;
+    let a = request(
+        &first_conn,
+        &connect_head("a.example:443", Some(&credential())),
+    )
+    .await;
+    let b = request(&first_conn, &connect_head("b.example:443", None)).await;
+    assert_eq!((a.status, b.status), (200, 200));
+
+    let second_conn = connect(addr, &root).await;
+    let _second_ctrl = open_control(&second_conn, true).await;
+    let c = request(
+        &second_conn,
+        &connect_head("c.example:443", Some(&credential())),
+    )
+    .await;
+    assert_eq!(
+        c.status, 503,
+        "a new connection under the same credential gets no tunnel past its cap"
+    );
+
+    drop(a);
+    let mut freed = None;
+    for _ in 0..50 {
+        let x = request(&second_conn, &connect_head("d.example:443", None)).await;
+        if x.status == 200 {
+            freed = Some(x);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        freed.is_some(),
+        "a tunnel that ended frees its place for the credential"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -34,6 +34,7 @@
 
 mod head;
 mod serve;
+mod tunnels;
 
 pub use head::{
     Authority, CREDENTIAL_USERNAME, ConnectHead, HeadError, MAX_HEAD_BYTES, ProxyCredential,
@@ -44,3 +45,4 @@ pub use serve::{
     ConnectDialer, ConnectProxyConfig, EgressPolicy, ProxyOutcome, ProxyRefusal, admit_credential,
     serve_connect,
 };
+pub use tunnels::{CredentialTunnel, CredentialTunnels, DEFAULT_MAX_TUNNELS_PER_CREDENTIAL};

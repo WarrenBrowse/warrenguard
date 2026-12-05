@@ -51,8 +51,8 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use quinn::{Connection, RecvStream, SendStream};
 use warrenguard_connect_proxy::{
-    Authority, ConnectDialer, EgressPolicy, ProxyCredential, admit_credential,
-    parse_proxy_authorization,
+    Authority, ConnectDialer, CredentialTunnel, CredentialTunnels, EgressPolicy, ProxyCredential,
+    admit_credential, parse_proxy_authorization,
 };
 use warrenguard_edge::{
     FRAME_HEADERS, ProxyRequest, STREAM_CONTROL, classify_proxy_request,
@@ -121,6 +121,11 @@ pub struct MasqueConfig {
     /// to a request that is not a proxy request, so the endpoint answers a
     /// plain GET like the web server it appears to be.
     pub other_response: Bytes,
+    /// The live tunnels of each credential, across every connection this
+    /// ingress serves: a credential admits any number of connections, so the
+    /// per-connection cap alone bounds nothing per client. A clone of the
+    /// value a CONNECT ingress uses makes the two count together.
+    pub credential_tunnels: CredentialTunnels,
 }
 
 impl Default for MasqueConfig {
@@ -133,6 +138,7 @@ impl Default for MasqueConfig {
             admission_grace: Duration::from_secs(300),
             tunnel_idle_timeout: Duration::from_secs(600),
             other_response: Bytes::from(encode_response_headers(404, &[])),
+            credential_tunnels: CredentialTunnels::default(),
         }
     }
 }
@@ -393,6 +399,10 @@ where
                 if let Some(response) = self.admit(&state, credential).await {
                     return respond_and_close(&mut send, reader.recv_mut(), &response).await;
                 }
+                let Some(_counted) = self.count_tunnel(&state) else {
+                    let response = encode_response_headers(503, &[]);
+                    return respond_and_close(&mut send, reader.recv_mut(), &response).await;
+                };
                 let Ok(upstream) = self.tcp.dial(&target).await else {
                     let response = encode_response_headers(502, &[]);
                     return respond_and_close(&mut send, reader.recv_mut(), &response).await;
@@ -444,6 +454,10 @@ where
                 if let Some(response) = self.admit(&state, credential).await {
                     return respond_and_close(&mut send, reader.recv_mut(), &response).await;
                 }
+                let Some(_counted) = self.count_tunnel(&state) else {
+                    let response = encode_response_headers(503, &[]);
+                    return respond_and_close(&mut send, reader.recv_mut(), &response).await;
+                };
                 let stream_id = u64::from(send.id());
                 let route = UdpRoute::open(&state, stream_id);
                 let Ok(socket) = self.udp.dial(&target).await else {
@@ -465,6 +479,14 @@ where
         }
     }
 
+    /// Counts one more live tunnel against the credential that admitted
+    /// `state`, or `None` when that credential holds its cap already.
+    fn count_tunnel(&self, state: &ConnState) -> Option<CredentialTunnel> {
+        self.config
+            .credential_tunnels
+            .try_open(state.admitted_serial()?)
+    }
+
     /// Admits the connection if it is not yet, from `credential`. Returns the
     /// response to write when the request cannot proceed: a `407` challenge
     /// when no credential verified, a `403` when one verified but is spent
@@ -480,7 +502,7 @@ where
                     return Err(proxy_challenge_response());
                 };
                 match admit_credential(self.admitter.as_ref(), &credential).await {
-                    TokenAdmission::Admit { .. } => {
+                    TokenAdmission::Admit { serial } => {
                         let ttl = admission_ttl(
                             unix_now(),
                             self.config.admission_period,
@@ -493,7 +515,7 @@ where
                             ttl_secs = ttl.as_secs(),
                             "masque: connection admitted"
                         );
-                        Ok(ttl)
+                        Ok((ttl, serial))
                     }
                     // Challenge rather than refuse: a stale credential is the
                     // ordinary case at an epoch boundary, and the client

@@ -8,8 +8,8 @@ use std::time::Duration;
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use warrenguard_connect_proxy::{
-    Authority, ConnectDialer, ConnectProxyConfig, EgressPolicy, ProxyOutcome, ProxyRefusal,
-    serve_connect,
+    Authority, ConnectDialer, ConnectProxyConfig, CredentialTunnels, EgressPolicy, ProxyOutcome,
+    ProxyRefusal, serve_connect,
 };
 use warrenguard_server::{BoxFuture, SessionTokenAdmitter, TOKEN_SERIAL_LEN, TokenAdmission};
 use warrenguard_wire::{SESSION_TOKEN_LEN, SessionToken};
@@ -656,5 +656,85 @@ async fn a_head_trickled_byte_by_byte_meets_one_overall_deadline() {
         outcome,
         ProxyOutcome::Refused(ProxyRefusal::Timeout),
         "the head deadline runs from the first byte, not from the last one"
+    );
+}
+
+/// A credential that admitted connection after connection keeps no more live
+/// tunnels than its cap, whatever connection each one came on; a tunnel that
+/// ends gives its place back.
+#[tokio::test]
+async fn a_credential_holds_no_more_live_tunnels_than_its_cap() {
+    let config = ConnectProxyConfig {
+        credential_tunnels: CredentialTunnels::new(1),
+        ..ConnectProxyConfig::default()
+    };
+    let token = [7u8; SESSION_TOKEN_LEN];
+    let request = connect_request("example.com:443", Some(&credential_header(&token)));
+
+    let (mut first_client, first_server) = duplex(4096);
+    let (first_dialer, first_destination) = StubDialer::ready();
+    first_client
+        .write_all(request.as_bytes())
+        .await
+        .expect("write");
+    let first = {
+        let config = config.clone();
+        tokio::spawn(async move {
+            serve_connect(
+                first_server,
+                &[],
+                &config,
+                &AllowAll,
+                &StubAdmitter::admitting(),
+                &first_dialer,
+            )
+            .await
+        })
+    };
+    assert!(
+        read_response(&mut first_client)
+            .await
+            .starts_with("HTTP/1.1 200 ")
+    );
+
+    let (mut second_client, second_server) = duplex(4096);
+    let (second_dialer, _second_destination) = StubDialer::ready();
+    second_client
+        .write_all(request.as_bytes())
+        .await
+        .expect("write");
+    // Bounded: a second tunnel let through would wait on its client forever.
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        serve_connect(
+            second_server,
+            &[],
+            &config,
+            &AllowAll,
+            &StubAdmitter::admitting(),
+            &second_dialer,
+        ),
+    )
+    .await
+    .expect("a refused tunnel is answered at once")
+    .expect("served");
+    assert_eq!(second, ProxyOutcome::Refused(ProxyRefusal::CredentialBusy));
+    assert!(
+        read_response(&mut second_client)
+            .await
+            .starts_with("HTTP/1.1 403 ")
+    );
+    assert!(
+        second_dialer.dialed().is_empty(),
+        "a refused tunnel opens no upstream socket"
+    );
+
+    drop(first_client);
+    drop(first_destination);
+    first.await.expect("join").expect("served");
+    assert_eq!(
+        config.credential_tunnels.live(&[9u8; TOKEN_SERIAL_LEN]),
+        0,
+        "an ended tunnel no longer counts"
     );
 }
