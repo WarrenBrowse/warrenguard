@@ -1545,10 +1545,7 @@ impl Allocator {
     ) -> Vec<RevokedAllocation> {
         let until = now + quarantine.min(MAX_ABUSE_QUARANTINE);
         let mut g = self.inner.lock();
-        let slot = g.abuse_quarantine_until.entry(port).or_insert(until);
-        if until > *slot {
-            *slot = until;
-        }
+        arm_quarantine(&mut g, port, until);
         let removed = take_port(&mut g, port, now + self.cooldown);
         // Every live port has an entry; `now` only answers for one that would
         // not, and it is the answer that blames nobody for anything earlier.
@@ -1569,6 +1566,22 @@ impl Allocator {
                 held_since,
             })
             .collect()
+    }
+
+    /// Keeps `port` out of every client's reach for `quarantine`, the way
+    /// [`Self::revoke_for_abuse`] does, without taking anything: for a
+    /// quarantine already decided and still running that this process does
+    /// not hold, such as one armed before a restart. Never shortens a running
+    /// quarantine; capped at [`MAX_ABUSE_QUARANTINE`].
+    pub fn quarantine(&self, port: u16, quarantine: Duration) {
+        self.quarantine_at(port, quarantine, Instant::now());
+    }
+
+    /// [`Self::quarantine`] with an injectable `now`.
+    pub fn quarantine_at(&self, port: u16, quarantine: Duration, now: Instant) {
+        let until = now + quarantine.min(MAX_ABUSE_QUARANTINE);
+        let mut g = self.inner.lock();
+        arm_quarantine(&mut g, port, until);
     }
 
     /// Number of ports under an abuse quarantine, expired ones included until
@@ -1757,6 +1770,15 @@ impl Default for Allocator {
 /// only so a caller's `Duration::MAX` cannot overflow the clock; a real
 /// quarantine is hours.
 pub const MAX_ABUSE_QUARANTINE: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// Keeps `port` quarantined until `until` at least: a running quarantine is
+/// never shortened.
+fn arm_quarantine(g: &mut Inner, port: u16, until: Instant) {
+    let slot = g.abuse_quarantine_until.entry(port).or_insert(until);
+    if until > *slot {
+        *slot = until;
+    }
+}
 
 /// Removes both legs of `port`, arming the ordinary release cooldown until
 /// `cooldown_until` for each one taken.

@@ -663,3 +663,51 @@ fn a_single_leg_renewal_keeps_the_first_grant_time() {
         vec![t0]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Re-arming: the quarantine lives in this process, so a restarted exit is told
+// the ones still running and arms them again without revoking anything.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_quarantine_armed_again_keeps_the_former_tenant_off_its_port() {
+    let alloc = allocator();
+    let t0 = Instant::now();
+    alloc.quarantine_at(PINNED, Duration::from_secs(3600), t0);
+
+    let other = alloc
+        .allocate_at(
+            ALICE,
+            Proto::Tcp,
+            4242,
+            PINNED,
+            3600,
+            t0 + Duration::from_secs(1),
+        )
+        .expect("served another port");
+
+    assert_ne!(other.external_port, PINNED);
+    assert_eq!(alloc.abuse_quarantine_count(), 1);
+}
+
+#[test]
+fn arming_a_quarantine_removes_nothing_and_never_shortens_a_running_one() {
+    let alloc = allocator();
+    let t0 = Instant::now();
+    alloc.revoke_for_abuse_at(PINNED + 1, QUARANTINE, t0);
+    pin_pair(&alloc, t0);
+
+    alloc.quarantine_at(PINNED, Duration::from_secs(60), t0);
+    alloc.quarantine_at(PINNED + 1, Duration::from_secs(60), t0);
+
+    assert_eq!(alloc.active_count(), 2, "the holder keeps its mapping");
+    let later = t0 + Duration::from_secs(120);
+    let refused = alloc
+        .allocate_at(BOB, Proto::Tcp, 80, PINNED + 1, 3600, later)
+        .expect("served another port");
+    assert_ne!(
+        refused.external_port,
+        PINNED + 1,
+        "the 48 h quarantine still runs past a shorter re-arm"
+    );
+}
