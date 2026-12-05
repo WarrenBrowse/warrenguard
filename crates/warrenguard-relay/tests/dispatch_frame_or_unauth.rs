@@ -288,3 +288,67 @@ async fn an_unfinished_request_stream_before_the_control_stream_is_still_http3()
         "the bytes read before classification travel with the stream"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_request_that_arrived_with_the_control_stream_is_http3() {
+    // A wrong classification here is a coin toss, so one connection proves
+    // nothing: every attempt must come out HTTP/3.
+    const ATTEMPTS: usize = 64;
+    let (ep, addr, pubkey) = server_endpoint();
+    let (delivered_tx, mut delivered_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let server = tokio::spawn(async move {
+        let mut misread = Vec::new();
+        for _ in 0..ATTEMPTS {
+            let conn = ep
+                .accept()
+                .await
+                .expect("incoming")
+                .await
+                .expect("server handshake");
+            delivered_rx
+                .recv()
+                .await
+                .expect("the client reports its streams delivered");
+            match read_dispatch_frame_or_unauth(&conn).await {
+                DispatchFrame::Http3(_) => {}
+                DispatchFrame::Routed { .. } => misread.push("Routed"),
+                DispatchFrame::Unauthenticated { .. } => misread.push("Unauthenticated"),
+                DispatchFrame::NoStream => misread.push("NoStream"),
+            }
+        }
+        misread
+    });
+
+    let mut held = Vec::with_capacity(ATTEMPTS);
+    for _ in 0..ATTEMPTS {
+        let conn = dial(addr, pubkey).await;
+        let mut ctrl = conn.open_uni().await.expect("open control uni");
+        ctrl.write_all(&h3_control_stream())
+            .await
+            .expect("write control prelude");
+        ctrl.finish().expect("finish control (test only)");
+        // A GET is finished at once, as a page fetch or a prober's request is.
+        let (mut send, recv) = conn.open_bi().await.expect("open request bidi");
+        send.write_all(&h3_request_frame())
+            .await
+            .expect("write request HEADERS");
+        send.finish().expect("finish request");
+        // Both streams acknowledged: both wait on the server, in full, when it
+        // classifies the peer.
+        ctrl.stopped().await.expect("control stream acknowledged");
+        send.stopped().await.expect("request stream acknowledged");
+        delivered_tx.send(()).await.expect("server listening");
+        held.push((conn, ctrl, send, recv));
+    }
+
+    let misread = tokio::time::timeout(Duration::from_secs(60), server)
+        .await
+        .expect("server completes")
+        .expect("server task ok");
+    assert!(
+        misread.is_empty(),
+        "{} of {ATTEMPTS} HTTP/3 peers were not classified HTTP/3, first: {:?}",
+        misread.len(),
+        misread.first()
+    );
+}

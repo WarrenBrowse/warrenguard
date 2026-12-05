@@ -293,8 +293,12 @@ pub async fn read_dispatch_frame_or_unauth(conn: &Connection) -> DispatchFrame {
     // request stream is never finished by the client until it has consumed the
     // response, so waiting for its end would stall a browser's CONNECT until
     // the setup deadline. The bidi stream is therefore read chunk by chunk,
-    // and the Warren decision is taken only at its finish.
+    // and the Warren decision is taken only at its finish. Both selects are
+    // biased toward the uni stream: a client's control stream and a finished
+    // GET often land in one packet, and an unbiased pick then read the GET's
+    // finish first one time in eight and served the peer as a non-HTTP/3 one.
     let (send, mut recv) = tokio::select! {
+        biased;
         uni = conn.accept_uni() => {
             return match uni {
                 Ok(uni) => DispatchFrame::Http3(Http3Peer { uni, request: None }),
@@ -312,6 +316,7 @@ pub async fn read_dispatch_frame_or_unauth(conn: &Connection) -> DispatchFrame {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         tokio::select! {
+            biased;
             uni = conn.accept_uni() => {
                 return match uni {
                     Ok(uni) => DispatchFrame::Http3(Http3Peer {
