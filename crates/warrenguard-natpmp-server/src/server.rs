@@ -3,8 +3,8 @@
 //! - Binds a `UdpSocket` on `bind_addr` (`0.0.0.0:5351` in prod,
 //!   random port in tests).
 //! - For every received datagram:
-//!   1. Verifies that `src_ip` is in the tunnel pool
-//!      (`10.66.0.0/16`). Otherwise → `NotAuthorized` response.
+//!   1. Verifies that `src_ip` is in one of the tunnel pools the deployer
+//!      bound the server for. Otherwise → `NotAuthorized` response.
 //!   2. Parses the `Request`. On parse error, responds with an
 //!      appropriate RFC error code (`UnsupportedVersion`,
 //!      `UnsupportedOpcode`).
@@ -67,10 +67,65 @@ pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 // request can refresh the same mapping and receive a port that cleanup removes.
 const MAX_BACKEND_OPERATIONS: usize = 1;
 
-/// Checks that `ip` is in the Warren tunnel pool (`10.66.0.0/16`).
-fn in_tunnel_pool(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 && o[1] == 66
+/// An IPv4 prefix a NAT-PMP request may come from: a pool the deployer hands
+/// tunnel clients their addresses from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePrefix {
+    network: u32,
+    prefix_len: u8,
+}
+
+/// Why a text is not an IPv4 prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SourcePrefixError {
+    /// Not of the form `A.B.C.D/len`.
+    #[error("not an IPv4 prefix of the form A.B.C.D/len")]
+    Malformed,
+    /// A prefix length past 32.
+    #[error("an IPv4 prefix length is at most 32")]
+    LengthTooLong,
+}
+
+impl SourcePrefix {
+    /// The prefix of `prefix_len` bits holding `addr`; host bits of `addr`
+    /// are ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`SourcePrefixError::LengthTooLong`] when `prefix_len` is past 32.
+    pub fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, SourcePrefixError> {
+        if prefix_len > 32 {
+            return Err(SourcePrefixError::LengthTooLong);
+        }
+        Ok(Self {
+            network: u32::from(addr) & Self::mask(prefix_len),
+            prefix_len,
+        })
+    }
+
+    /// Whether `ip` is inside the prefix.
+    #[must_use]
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        u32::from(ip) & Self::mask(self.prefix_len) == self.network
+    }
+
+    fn mask(prefix_len: u8) -> u32 {
+        u32::MAX
+            .checked_shl(32 - u32::from(prefix_len))
+            .unwrap_or(0)
+    }
+}
+
+impl std::str::FromStr for SourcePrefix {
+    type Err = SourcePrefixError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (addr, len) = s.split_once('/').ok_or(SourcePrefixError::Malformed)?;
+        let addr: Ipv4Addr = addr.parse().map_err(|_| SourcePrefixError::Malformed)?;
+        let len: u8 = len.parse().map_err(|_| SourcePrefixError::Malformed)?;
+        Self::new(addr, len)
+    }
 }
 
 /// Converts `MapProto` (wire) into `Proto` (allocator). Bijection.
@@ -204,15 +259,21 @@ pub struct Server<B> {
 }
 
 impl<B: PortForwardingBackend + 'static> Server<B> {
-    /// Binds a NAT-PMP server on `addr` with the Warren default
-    /// filter (source IP must be in the tunnel pool
-    /// `10.66.0.0/16`).
+    /// Binds a NAT-PMP server on `addr` that serves requests from the
+    /// tunnel `pools` only: a source outside every one of them is answered
+    /// `NotAuthorized`. An empty list serves no one.
     ///
     /// # Errors
     ///
     /// UDP bind error (port already in use, permission denied, ...).
-    pub async fn bind(addr: SocketAddr, backend: Arc<B>, public_ip: Ipv4Addr) -> Result<Self> {
-        Self::bind_with_filter(addr, backend, public_ip, Arc::new(in_tunnel_pool)).await
+    pub async fn bind(
+        addr: SocketAddr,
+        backend: Arc<B>,
+        public_ip: Ipv4Addr,
+        pools: Vec<SourcePrefix>,
+    ) -> Result<Self> {
+        let filter: SourceFilter = Arc::new(move |ip| pools.iter().any(|p| p.contains(ip)));
+        Self::bind_with_filter(addr, backend, public_ip, filter).await
     }
 
     /// Variant with a custom filter. Used by integration tests to

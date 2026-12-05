@@ -247,13 +247,14 @@ async fn server_deletes_mapping_on_lifetime_zero() {
 
 #[tokio::test]
 async fn server_rejects_source_outside_tunnel_pool() {
-    // Use the *default* `bind` (pool 10.66.0.0/16) so a request from
-    // 127.0.0.1 must be refused with NotAuthorized.
+    // Bound for 10.66.0.0/16, a request from 127.0.0.1 must be refused
+    // with NotAuthorized.
     let backend = Arc::new(StubBackend::new());
     let server = Server::bind(
         "127.0.0.1:0".parse().unwrap(),
         Arc::clone(&backend),
         FAKE_PUBLIC_IP,
+        vec!["10.66.0.0/16".parse().expect("prefix")],
     )
     .await
     .expect("bind server");
@@ -267,6 +268,33 @@ async fn server_rejects_source_outside_tunnel_pool() {
         "loopback source outside the 10.66.0.0/16 pool must be NotAuthorized"
     );
     assert_eq!(backend.allocator().active_count(), 0);
+}
+
+/// The pool is the deployer's: a server bound for the prefix the client
+/// comes from serves it, whatever that prefix is.
+#[tokio::test]
+async fn server_serves_a_source_inside_the_pool_it_was_bound_for() {
+    let backend = Arc::new(StubBackend::new());
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&backend),
+        FAKE_PUBLIC_IP,
+        vec![
+            "10.66.0.0/16".parse().expect("prefix"),
+            "127.0.0.0/8".parse().expect("prefix"),
+        ],
+    )
+    .await
+    .expect("bind server");
+    let server_addr = server.local_addr().expect("local_addr");
+    tokio::spawn(server.run());
+
+    let resp = roundtrip(server_addr, &[0x00, 0x00]).await;
+    assert_eq!(
+        u16::from_be_bytes([resp[2], resp[3]]),
+        0, // Success
+        "a source inside a configured pool is served"
+    );
 }
 
 // ---------------------------------------------------------------------------
