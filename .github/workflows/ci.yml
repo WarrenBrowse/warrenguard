@@ -80,6 +80,11 @@ jobs:
       # only there (an item a feature-gated facade re-exports is unreachable
       # without that feature), so it is linted too.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # warrenguard-tls's tests pull rustls's aws-lc-rs provider as an oracle,
+      # and feature unification turns it on for every --all-targets build. The
+      # library alone must still build ring-only (the exit and Android depend on
+      # it), so it is linted without its dev-dependencies too.
+      - run: cargo clippy --locked -p warrenguard-tls --lib -- -D warnings
 
   clippy-windows:
     # No runner builds for Windows, so this is where the Windows code paths

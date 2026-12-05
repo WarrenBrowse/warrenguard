@@ -27,6 +27,14 @@ webpki-root-certs = { workspace = true }
 quinn = { workspace = true }
 data-encoding = { workspace = true }
 thiserror = { workspace = true }
+# Pure-Rust X25519MLKEM768 TLS group (src/kx.rs), on the workspace pins the
+# X-Wing seal uses; its randomness comes from ring's system RNG.
+ml-kem = { workspace = true }
+kem = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+# ring is already rustls's backend here; named directly for its system RNG.
+ring = "0.17"
 
 [dev-dependencies]
 warrenguard-config = { path = "../warrenguard-config" }
@@ -36,9 +44,11 @@ rand = { workspace = true }
 # Mints cover-domain leaf + CA fixtures in-memory for the v6 X.509 cert-loader
 # and handshake tests, so no PEM blobs need to be checked in.
 rcgen = { workspace = true }
-# Used by the `signing_key_is_zeroize_on_drop_at_compile_time` test
-# (resolver.rs) to pin the `SigningKey: ZeroizeOnDrop` invariant.
-zeroize = { workspace = true }
+# The independent oracle for the pure-Rust hybrid group: rustls's aws-lc-rs
+# provider, in tests only (tests/hybrid_kx_group.rs). Feature unification turns
+# aws_lc_rs on for every --all-targets build, so CI also checks the library
+# alone (`--lib`) to prove it still builds ring-only.
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 # Pins the engine client's JA4 QUIC fingerprint by capturing a real Initial
 # over loopback and decrypting it (tests/ja4_fingerprint.rs).
 warrenguard-ja4 = { path = "../warrenguard-ja4" }

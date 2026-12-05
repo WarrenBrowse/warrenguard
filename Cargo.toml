@@ -77,6 +77,14 @@ aes = "0.8"
 aes-gcm = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 rand = "0.10"
+# ML-KEM-768 (FIPS 203), X25519 and the `kem` traits: one pin for the X-Wing seal
+# (warrenguard-multihop) and the TLS hybrid group (warrenguard-tls), so the two
+# can never drift onto different versions. `kem` is the exact pre-release
+# ml-kem 0.2.3 depends on, or its `Decapsulate` impl stops lining up.
+# `deterministic` exposes keygen and encapsulation from caller randomness.
+ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
+kem = { version = "=0.3.0-pre.0", default-features = false }
+x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 
 # Encoding (Setup / SetupAck frames, config)
 # No default features: the default `heapless-cas` pulls heapless 0.7 and the

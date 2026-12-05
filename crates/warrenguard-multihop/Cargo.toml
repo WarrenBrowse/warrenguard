@@ -53,18 +53,18 @@ ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["all
 # --- Post-quantum hybrid seal (X-Wing), all optional and gated by `pq-hpke`. ---
 # ML-KEM-768 (FIPS 203). RustCrypto pure-Rust implementation; the deterministic
 # keygen/encaps entry points let us replay the X-Wing draft known-answer tests.
-ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"], optional = true }
+ml-kem = { workspace = true, optional = true }
 # The `Decapsulate` trait ml-kem's decapsulation key implements. Pinned to the
 # exact pre-release ml-kem 0.2.3 depends on so there is a single `kem` version
 # and the trait impls line up (a mismatched `kem` would not satisfy the bound).
-kem = { version = "=0.3.0-pre.0", default-features = false, optional = true }
+kem = { workspace = true, optional = true }
 # X25519 (RFC 7748) half of the X-Wing hybrid. The free `x25519()` function is
 # the raw scalar mult used for the ephemeral DH; no `StaticSecret` feature
 # needed. `zeroize` scrubs the derived scalar/shared-secret material.
 # It is also the X25519 of the `hpke` crate: depending on it unconditionally
 # with `zeroize` makes every HPKE private key, the route KEM key included,
 # zeroized on drop in a classical-only build too.
-x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+x25519-dalek = { workspace = true }
 # SHA3-256 is the X-Wing combiner hash (draft-connolly-cfrg-xwing-kem).
 sha3 = { version = "0.10", default-features = false, optional = true }
 # HKDF-SHA256: the exporter deriving the per-packet keys from the X-Wing

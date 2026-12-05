@@ -3825,8 +3825,11 @@ dependencies = [
  "data-encoding",
  "ed25519-dalek",
  "hex",
+ "kem",
+ "ml-kem",
  "rand 0.10.4",
  "rcgen",
+ "ring",
  "rustls",
  "thiserror",
  "tokio",
@@ -3835,6 +3838,7 @@ dependencies = [
  "warrenguard-ja4",
  "warrenguard-wire",
  "webpki-root-certs",
+ "x25519-dalek",
  "zeroize",
 ]
 

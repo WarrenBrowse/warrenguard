@@ -36,6 +36,7 @@ pub use warrenguard_wire::WarrenPubkey;
 
 pub mod auth;
 pub mod certs;
+pub mod kx;
 pub mod name;
 pub(crate) mod resolver;
 mod verifier;
@@ -82,6 +83,43 @@ pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Key-exchange groups an exit accepts, in this order: the pure-Rust hybrid
+/// [`kx::X25519MLKEM768`], then the three classical groups of the rustls 0.23.46
+/// ring default (`X25519`, `secp256r1`, `secp384r1`).
+///
+/// Pinned rather than read from the provider default: rustls 0.23.48 moves
+/// `secp384r1` to the front of the ring list, and a bump must not be able to
+/// change what an exit accepts without a test noticing.
+pub static EXIT_SERVER_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
+    kx::X25519MLKEM768,
+    rustls::crypto::ring::kx_group::X25519,
+    rustls::crypto::ring::kx_group::SECP256R1,
+    rustls::crypto::ring::kx_group::SECP384R1,
+];
+
+/// The crypto provider an exit's TLS **servers** take (QUIC and the TCP
+/// carrier alike): the ring provider with [`EXIT_SERVER_KX_GROUPS`], so the
+/// exit accepts the post-quantum hybrid `X25519MLKEM768` (RFC 10024) from any
+/// client that offers it and still serves every classical client.
+///
+/// rustls 0.23 picks the first group in the CLIENT's `supported_groups` list
+/// that the server supports, and only sends a HelloRetryRequest when the client
+/// sent no key share for that group. Browsers (Chrome since 131, Firefox) list
+/// the hybrid first with a key share, so they get it in one round trip; a
+/// client listing `X25519` first gets `X25519`.
+///
+/// Server side only. A client built with this provider would offer the hybrid
+/// key share first and change its ClientHello (size and JA4 inputs); clients
+/// keep [`default_crypto_provider`] until that change is made deliberately.
+/// No C toolchain: the hybrid is pure Rust on top of ring.
+#[must_use]
+pub fn exit_server_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: EXIT_SERVER_KX_GROUPS.to_vec(),
+        ..rustls::crypto::ring::default_provider()
+    })
+}
+
 /// Post-quantum crypto provider (feature `pq`): aws-lc-rs backed, offering the
 /// hybrid key-exchange group `X25519MLKEM768` first and classical `X25519`
 /// second.
@@ -104,7 +142,8 @@ pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// aws-lc-rs pulls a C toolchain build dependency, so it lives behind `pq`; the
 /// default (ring) build is byte-identical. A target that cannot build aws-lc-rs
 /// keeps [`default_crypto_provider`] and negotiates classical only (fail-open to
-/// classical, never fail-closed).
+/// classical, never fail-closed). A server that only needs to ACCEPT the hybrid
+/// uses [`exit_server_crypto_provider`], which needs no C toolchain.
 #[cfg(feature = "pq")]
 #[must_use]
 pub fn pq_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
