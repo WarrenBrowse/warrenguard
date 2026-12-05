@@ -499,7 +499,30 @@ impl AllowlistHandle {
     ///
     /// Also bumps `last_success_unix_secs` to mark the control-plane
     /// reachability ack, even on a no-op apply.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "applied for its effect; the count is for tests and logs"
+    )]
     pub fn apply_snapshot(&self, snapshot: AllowlistSnapshot) -> usize {
+        self.apply_snapshot_gated(snapshot, true)
+    }
+
+    /// Replaces the whole state with `snapshot` whatever its generation, and
+    /// broadcasts the keys it drops as revocations. For a full state the
+    /// control plane sends as a replacement (it found this consumer ahead of
+    /// its own counter, after a store restore or reset), which
+    /// [`Self::apply_snapshot`]'s generation gate would discard together
+    /// with every change until the server's counter caught up. Returns how
+    /// many keys were removed.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "applied for its effect; the count is for tests and logs"
+    )]
+    pub fn replace_snapshot(&self, snapshot: AllowlistSnapshot) -> usize {
+        self.apply_snapshot_gated(snapshot, false)
+    }
+
+    fn apply_snapshot_gated(&self, snapshot: AllowlistSnapshot, gated: bool) -> usize {
         let prev_generation = self.inner.last_generation.load(Ordering::Acquire);
         // Capture first-apply BEFORE the reachability ack below, so the
         // very first poll still passes the generation gate even when
@@ -521,7 +544,7 @@ impl AllowlistHandle {
             .last_success_unix_secs
             .fetch_max(snapshot.fetched_at_unix_secs, Ordering::AcqRel);
 
-        if !first_apply && snapshot.generation <= prev_generation {
+        if gated && !first_apply && snapshot.generation <= prev_generation {
             return 0;
         }
 
@@ -1325,6 +1348,34 @@ mod tests {
         assert_eq!(removed, 0);
         assert!(!handle.is_allowed(&pk(2)));
         assert_eq!(handle.last_generation(), 10);
+    }
+
+    #[test]
+    fn a_replacement_snapshot_applies_whatever_its_generation_and_revokes_the_rest() {
+        // The control plane answers a consumer that is ahead of it (its
+        // store was restored, its counter reset) with a full state meant to
+        // replace the consumer's: the generation gate would drop it, and
+        // every later change, until the server's counter caught up.
+        let (handle, mut rx) = AllowlistHandle::new();
+        handle.apply_snapshot(snapshot(10, &[1, 2], 1_000));
+
+        let removed = handle.replace_snapshot(snapshot(3, &[2, 3], 1_010));
+
+        assert_eq!(removed, 1);
+        assert!(
+            !handle.is_allowed(&pk(1)),
+            "a key the replacement lacks is gone"
+        );
+        assert!(
+            handle.is_allowed(&pk(3)),
+            "a key only the replacement has is in"
+        );
+        assert_eq!(
+            handle.last_generation(),
+            3,
+            "the next poll asks from the server's own counter"
+        );
+        assert_eq!(collect_revocations(&mut rx), vec![set_of(&[1])]);
     }
 
     #[test]
