@@ -42,6 +42,7 @@ pub const SETTINGS_ENABLE_WEBTRANSPORT: u64 = 0x2b60_3742;
 
 /// Encodes one HTTP/3 frame: `type` (varint) then `length` (varint) then the
 /// payload (RFC 9114 section 7.1). The inverse of [`read_frame`].
+#[must_use]
 pub fn encode_frame(ty: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = varint::encode(ty);
     out.extend_from_slice(&varint::encode(payload.len() as u64));
@@ -61,6 +62,7 @@ pub struct Frame<'a> {
 /// Reads one HTTP/3 frame from the front of `input`, returning the frame and
 /// the number of bytes consumed. Returns `None` if `input` does not yet hold a
 /// complete frame (truncated type, length, or payload).
+#[must_use]
 pub fn read_frame(input: &[u8]) -> Option<(Frame<'_>, usize)> {
     let (ty, n1) = varint::decode(input)?;
     let (len, n2) = varint::decode(&input[n1..])?;
@@ -95,6 +97,7 @@ impl Settings {
     /// HTTP/3 endpoint sends: extended CONNECT, HTTP datagrams, and at least one
     /// WebTransport session. This is the check for a SERVER's own SETTINGS (the
     /// edge advertises all three).
+    #[must_use]
     pub fn supports_webtransport(&self) -> bool {
         self.enable_connect_protocol && self.h3_datagram && self.webtransport
     }
@@ -104,6 +107,7 @@ impl Settings {
     /// setting permitting extended CONNECT, RFC 9220), so the client signal is
     /// just HTTP datagrams plus a WebTransport-sessions advertisement. Requiring
     /// `enable_connect_protocol` here would wrongly reject every real browser.
+    #[must_use]
     pub fn client_advertises_webtransport(&self) -> bool {
         self.h3_datagram && self.webtransport
     }
@@ -115,6 +119,7 @@ impl Settings {
 /// Unknown identifiers are ignored (as a conformant peer must), and a
 /// truncated pair ends parsing at the last complete pair rather than erroring:
 /// the flags reflect what was unambiguously present.
+#[must_use]
 pub fn parse_settings(payload: &[u8]) -> Settings {
     let mut out = Settings::default();
     let mut rest = payload;
@@ -142,6 +147,7 @@ pub fn parse_settings(payload: &[u8]) -> Settings {
 
 /// Reads the leading uni-stream type varint (RFC 9114 section 6.2), returning
 /// the type and the remaining bytes. `None` on a truncated type.
+#[must_use]
 pub fn read_uni_stream_type(input: &[u8]) -> Option<(u64, &[u8])> {
     let (ty, n) = varint::decode(input)?;
     Some((ty, &input[n..]))

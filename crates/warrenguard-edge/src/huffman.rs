@@ -292,7 +292,7 @@ fn code_map() -> &'static HashMap<(u8, u32), u16> {
 /// [`EdgeError::InvalidHuffman`] if a code does not match the table, the
 /// trailing padding is longer than 7 bits or not all-ones, or the EOS symbol is
 /// decoded (all forbidden by RFC 7541 section 5.2).
-pub fn decode(input: &[u8]) -> Result<Vec<u8>, EdgeError> {
+pub(crate) fn decode(input: &[u8]) -> Result<Vec<u8>, EdgeError> {
     let map = code_map();
     let mut out = Vec::with_capacity(input.len() * 8 / 5);
     let mut code: u32 = 0;

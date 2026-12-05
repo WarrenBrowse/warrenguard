@@ -20,7 +20,9 @@ use crate::EdgeError;
 /// One decoded header field: name and value bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
+    /// The field name, lowercase as HTTP/3 requires.
     pub name: Vec<u8>,
+    /// The field value.
     pub value: Vec<u8>,
 }
 

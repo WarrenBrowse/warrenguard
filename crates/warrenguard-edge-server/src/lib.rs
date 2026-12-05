@@ -35,6 +35,7 @@
 //! and forwarding to the exit) is the next datapath increment and is not done
 //! here; this layer is validated end-to-end over real QUIC by the crate's
 //! integration test.
+#![forbid(unsafe_code)]
 
 mod pump;
 

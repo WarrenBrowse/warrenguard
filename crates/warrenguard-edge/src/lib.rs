@@ -25,6 +25,7 @@
 //! No-log discipline: errors are value-free (they never carry token bytes,
 //! header values, or peer data), so they are safe to log or cross an FFI
 //! boundary.
+#![forbid(unsafe_code)]
 
 mod http3;
 mod huffman;

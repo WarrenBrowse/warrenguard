@@ -7,6 +7,7 @@
 /// Returns the value and the number of bytes consumed, or `None` if `input` is
 /// empty or does not hold the full multi-byte encoding the 2-bit length prefix
 /// announces (a truncated integer).
+#[must_use]
 pub fn decode(input: &[u8]) -> Option<(u64, usize)> {
     let first = *input.first()?;
     // The top two bits of the first byte select 1/2/4/8 total bytes.
@@ -26,6 +27,7 @@ pub fn decode(input: &[u8]) -> Option<(u64, usize)> {
 /// # Panics
 /// Panics if `value` exceeds the 62-bit maximum (`2^62 - 1`), which cannot be
 /// represented by the encoding.
+#[must_use]
 pub fn encode(value: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(encoded_len(value));
     encode_into(&mut out, value);
