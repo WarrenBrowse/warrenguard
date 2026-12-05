@@ -8,7 +8,6 @@
 //! decoded EOS symbol) is a protocol error per RFC 7541 section 5.2.
 
 use crate::EdgeError;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// The canonical HPACK Huffman table (RFC 7541 Appendix B) as
@@ -276,14 +275,52 @@ const TABLE: &[(u16, u32, u8)] = &[
 /// The EOS symbol: never a decoded byte; its high bits form the trailing pad.
 const EOS: u16 = 256;
 
-fn code_map() -> &'static HashMap<(u8, u32), u16> {
-    static MAP: OnceLock<HashMap<(u8, u32), u16>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        TABLE
-            .iter()
-            .map(|&(sym, code, bits)| ((bits, code), sym))
-            .collect()
-    })
+/// The longest code of the table, in bits.
+const MAX_CODE_BITS: usize = 30;
+
+/// The table as a canonical prefix code: for each code length, the first
+/// code of that length, how many codes have it, and where their symbols
+/// start in `symbols`. The HPACK code is canonical (codes of one length are
+/// consecutive, in symbol order), so a code of length `len` is matched with
+/// two comparisons instead of a map lookup per input bit, which matters
+/// because the edge decodes before any credential is checked.
+struct Canonical {
+    first_code: [u32; MAX_CODE_BITS + 1],
+    count: [u32; MAX_CODE_BITS + 1],
+    offset: [usize; MAX_CODE_BITS + 1],
+    symbols: Vec<u16>,
+}
+
+impl Canonical {
+    fn get() -> &'static Self {
+        static CANONICAL: OnceLock<Canonical> = OnceLock::new();
+        CANONICAL.get_or_init(|| {
+            let mut sorted: Vec<(u16, u32, u8)> = TABLE.to_vec();
+            sorted.sort_by_key(|&(_, code, bits)| (bits, code));
+            let mut table = Self {
+                first_code: [0; MAX_CODE_BITS + 1],
+                count: [0; MAX_CODE_BITS + 1],
+                offset: [0; MAX_CODE_BITS + 1],
+                symbols: Vec::with_capacity(sorted.len()),
+            };
+            for (i, &(sym, code, bits)) in sorted.iter().enumerate() {
+                let len = usize::from(bits);
+                if table.count[len] == 0 {
+                    table.first_code[len] = code;
+                    table.offset[len] = i;
+                }
+                table.count[len] += 1;
+                table.symbols.push(sym);
+            }
+            table
+        })
+    }
+
+    /// The symbol whose code is the `len` low bits of `code`, if any.
+    fn symbol(&self, len: usize, code: u32) -> Option<u16> {
+        let index = code.checked_sub(self.first_code[len])?;
+        (index < self.count[len]).then(|| self.symbols[self.offset[len] + index as usize])
+    }
 }
 
 /// Decodes a Huffman-coded byte string (RFC 7541 section 5.2).
@@ -293,19 +330,19 @@ fn code_map() -> &'static HashMap<(u8, u32), u16> {
 /// trailing padding is longer than 7 bits or not all-ones, or the EOS symbol is
 /// decoded (all forbidden by RFC 7541 section 5.2).
 pub(crate) fn decode(input: &[u8]) -> Result<Vec<u8>, EdgeError> {
-    let map = code_map();
+    let table = Canonical::get();
     let mut out = Vec::with_capacity(input.len() * 8 / 5);
     let mut code: u32 = 0;
-    let mut len: u8 = 0;
+    let mut len: usize = 0;
     for &byte in input {
         for bit in (0..8).rev() {
             code = (code << 1) | u32::from((byte >> bit) & 1);
             len += 1;
             // The longest code is 30 bits; a run past it never matches.
-            if len > 30 {
+            if len > MAX_CODE_BITS {
                 return Err(EdgeError::InvalidHuffman);
             }
-            if let Some(&sym) = map.get(&(len, code)) {
+            if let Some(sym) = table.symbol(len, code) {
                 if sym == EOS {
                     return Err(EdgeError::InvalidHuffman);
                 }
@@ -387,6 +424,48 @@ mod tests {
         // '0'(5 bits, 0b00000) then 11 ones spread so the leftover exceeds 7.
         let bad = hex("07ff"); // 0000_0111 1111_1111: sym '0' then 11 pad bits
         assert_eq!(decode(&bad), Err(EdgeError::InvalidHuffman));
+    }
+
+    /// The bit-at-a-time map lookup the decoder is measured against.
+    fn decode_reference(input: &[u8]) -> Result<Vec<u8>, EdgeError> {
+        let map: std::collections::HashMap<(u8, u32), u16> = TABLE
+            .iter()
+            .map(|&(sym, code, bits)| ((bits, code), sym))
+            .collect();
+        let mut out = Vec::new();
+        let (mut code, mut len) = (0u32, 0u8);
+        for &byte in input {
+            for bit in (0..8).rev() {
+                code = (code << 1) | u32::from((byte >> bit) & 1);
+                len += 1;
+                if len > 30 {
+                    return Err(EdgeError::InvalidHuffman);
+                }
+                if let Some(&sym) = map.get(&(len, code)) {
+                    if sym == EOS {
+                        return Err(EdgeError::InvalidHuffman);
+                    }
+                    out.push(sym as u8);
+                    (code, len) = (0, 0);
+                }
+            }
+        }
+        if len > 7 || (len > 0 && code != (1u32 << len) - 1) {
+            return Err(EdgeError::InvalidHuffman);
+        }
+        Ok(out)
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn decoding_any_encoding_gives_back_its_input(input in proptest::collection::vec(proptest::num::u8::ANY, 0..512)) {
+            proptest::prop_assert_eq!(decode(&encode(&input)).unwrap(), input);
+        }
+
+        #[test]
+        fn any_input_decodes_as_the_reference_decodes_it(input in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            proptest::prop_assert_eq!(decode(&input), decode_reference(&input));
+        }
     }
 
     fn hex(s: &str) -> Vec<u8> {

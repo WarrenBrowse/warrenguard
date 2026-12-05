@@ -3473,6 +3473,7 @@ name = "warrenguard-edge"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "proptest",
  "thiserror",
  "warrenguard-token",
  "zeroize",

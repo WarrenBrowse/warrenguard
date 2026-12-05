@@ -82,10 +82,8 @@ impl FrameReader {
             }
             self.pending.advance(used);
             let len = len as usize;
-            while self.pending.len() < len {
-                if !self.fill().await? {
-                    return Err(FrameError::Malformed);
-                }
+            if !self.fill_to(len).await? {
+                return Err(FrameError::Malformed);
             }
             let payload = self.pending.split_to(len);
             if ty == wanted {
@@ -152,6 +150,34 @@ impl FrameReader {
                 };
             }
         }
+    }
+
+    /// Reads until `pending` holds at least `want` bytes. `Ok(false)` when the
+    /// stream ends first.
+    ///
+    /// The chunks are gathered into one buffer sized for the frame, so a frame
+    /// that arrives in many small chunks costs one copy of its bytes: joining
+    /// each chunk onto what came before would copy the frame once per chunk,
+    /// and a peer that sends its head a byte at a time pays nothing for that.
+    async fn fill_to(&mut self, want: usize) -> Result<bool, FrameError> {
+        if self.pending.len() >= want {
+            return Ok(true);
+        }
+        let mut gathered = BytesMut::with_capacity(want);
+        gathered.extend_from_slice(&self.pending);
+        while gathered.len() < want {
+            if self.finished {
+                self.pending = gathered.freeze();
+                return Ok(false);
+            }
+            match self.recv.read_chunk(CHUNK, true).await {
+                Ok(Some(chunk)) => gathered.extend_from_slice(&chunk.bytes),
+                Ok(None) => self.finished = true,
+                Err(_) => return Err(FrameError::Stream),
+            }
+        }
+        self.pending = gathered.freeze();
+        Ok(true)
     }
 
     /// Appends the next transport chunk to `pending`. `Ok(false)` at the end
