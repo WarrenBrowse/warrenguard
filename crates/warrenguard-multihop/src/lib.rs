@@ -79,8 +79,8 @@ pub use errors::MultihopError;
 pub use exit_descriptor::{
     ExitDescAttestation, ExitDescriptorSigned, ExitPkiError, MLKEM768_ENCAPS_KEY_LEN,
     exit_descriptor_signing_payload, exit_descriptor_signing_payload_pq,
-    exit_descriptor_signing_payload_v2, negotiate_seal_suite, verify_exit_descriptor,
-    verify_exit_descriptor_pq, verify_exit_descriptor_v2,
+    exit_descriptor_signing_payload_v2, negotiate_seal_suite, signed_exit_seal_key,
+    verify_exit_descriptor, verify_exit_descriptor_pq, verify_exit_descriptor_v2,
     verify_exit_descriptor_with_dns_attestation,
 };
 pub use freshness::{

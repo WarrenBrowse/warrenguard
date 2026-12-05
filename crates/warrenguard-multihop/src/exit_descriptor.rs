@@ -408,6 +408,20 @@ pub fn negotiate_seal_suite(
         .ok_or(ExitPkiError::PqDowngrade)
 }
 
+/// The exit's post-quantum seal key, when the operational signature covers
+/// it, else `None` for the classical seal: the key a dialler hands its
+/// supervisor, read from the signature alone, as [`negotiate_seal_suite`]
+/// reads it. A key placed beside a classical signature, or altered after
+/// signing, is left out.
+#[must_use]
+pub fn signed_exit_seal_key(
+    operational_pubkey: &VerifyingKey,
+    descriptor: &ExitDescriptorSigned,
+) -> Option<Vec<u8>> {
+    verify_exit_descriptor_pq(operational_pubkey, descriptor).ok()?;
+    descriptor.exit_mlkem768_pubkey.clone()
+}
+
 mod hex_vec_opt {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -826,6 +840,37 @@ mod tests {
             negotiate_seal_suite(&op.verifying_key(), &d, KemSuite::Dhkem)
                 .expect("negotiate at the dhkem floor"),
             KemSuite::XWing768
+        );
+    }
+
+    #[test]
+    fn the_seal_key_is_the_one_the_operational_signature_covers() {
+        let op = det_signing_key(0x42);
+        let exit_id = ExitId::from_bytes([0x11; 16]);
+        let signed = signed_pq(&op, exit_id, [0x22; 32], true, dummy_mlkem_ek());
+        assert_eq!(
+            signed_exit_seal_key(&op.verifying_key(), &signed),
+            Some(dummy_mlkem_ek())
+        );
+
+        let mut placed_beside_a_classical_signature = signed_v2(&op, exit_id, [0x22; 32], true);
+        placed_beside_a_classical_signature.exit_mlkem768_pubkey = Some(dummy_mlkem_ek());
+        assert_eq!(
+            signed_exit_seal_key(&op.verifying_key(), &placed_beside_a_classical_signature),
+            None
+        );
+
+        let mut altered = signed;
+        if let Some(key) = altered.exit_mlkem768_pubkey.as_mut() {
+            key[0] ^= 0x01;
+        }
+        assert_eq!(signed_exit_seal_key(&op.verifying_key(), &altered), None);
+
+        let other_operator = det_signing_key(0x43);
+        let classical = signed_v2(&op, exit_id, [0x22; 32], true);
+        assert_eq!(
+            signed_exit_seal_key(&other_operator.verifying_key(), &classical),
+            None
         );
     }
 
