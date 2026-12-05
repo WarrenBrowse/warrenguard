@@ -127,11 +127,14 @@ pub struct RevokedAllocation {
     ///
     /// Renewals and the second leg of a pair keep it, and so does a takeover
     /// of the port from a departed address of the same tenant (the port never
-    /// left that tenant). Anything that leaves the port unforwarded in between
-    /// starts a new holding: a release then a reclaim, a lapsed lease renewed
-    /// late, a move to another port. A mapping restored after a restart is
-    /// held since its restore, the earliest instant this process can vouch
-    /// for. RAM only; it is never logged.
+    /// left that tenant). So does the tenant taking the port back while its
+    /// release cooldown runs, after a release or a lapsed lease: nobody else
+    /// can hold the port in between, and a tenant must not restart its
+    /// holding by deleting and re-mapping. Anything else starts a new
+    /// holding: the port coming back after the cooldown, a move to another
+    /// port. A mapping restored after a restart is held since its restore, the
+    /// earliest instant this process can vouch for. RAM only; it is never
+    /// logged.
     pub held_since: Instant,
 }
 
@@ -330,9 +333,10 @@ struct Inner {
     /// [`Allocator::revoke_for_abuse`]).
     abuse_quarantine_until: HashMap<u16, Instant>,
     /// `external_port -> since when its current tenant has held it` (see
-    /// [`RevokedAllocation::held_since`]). An entry outlives its port by at
-    /// most one request: [`Inner::trim_side_maps`] drops the ports no longer
-    /// held.
+    /// [`RevokedAllocation::held_since`]). A released port keeps its entry for
+    /// as long as its `last_user_per_port` entry runs, so the tenant taking it
+    /// back carries it on; past that, [`Inner::trim_side_maps`] drops it
+    /// within one request.
     held_since: HashMap<u16, Instant>,
     last_user_per_port: HashMap<u16, (Ipv4Addr, Instant)>,
     rate_limit_log: HashMap<Ipv4Addr, VecDeque<Instant>>,
@@ -409,8 +413,11 @@ impl Inner {
         self.abuse_quarantine_until
             .retain(|_, expiry| *expiry > now);
         let active = &self.active;
+        let last_user = &self.last_user_per_port;
         self.held_since.retain(|port, _| {
-            active.contains_key(&(*port, Proto::Tcp)) || active.contains_key(&(*port, Proto::Udp))
+            active.contains_key(&(*port, Proto::Tcp))
+                || active.contains_key(&(*port, Proto::Udp))
+                || last_user.get(port).is_some_and(|(_, expiry)| *expiry > now)
         });
         self.last_user_per_port
             .retain(|_, (_, expiry)| *expiry > now);
@@ -1226,11 +1233,25 @@ impl Allocator {
 
         // The holding goes on when the port never left this tenant: the
         // request renews the mapping this call dropped, adds a leg next to one
-        // the client still holds, or takes the port over from a departed
-        // address of its own. Anything else starts one now.
+        // the client still holds, takes the port over from a departed address
+        // of its own, or takes back the port it released (or let lapse) while
+        // the cooldown kept it from everyone else. Anything else starts one
+        // now.
+        let back_to_its_tenant = g
+            .last_user_per_port
+            .get(&port)
+            .is_some_and(|(prev, expiry)| {
+                *expiry > now
+                    && (*prev == client_ip
+                        || answers
+                            .tenant
+                            .as_ref()
+                            .is_some_and(|tenant| tenant.contains(prev)))
+            });
         let holding_goes_on = previously_held == Some(port)
             || reclaim_from_departed_peer
-            || port_owner(g, port) == Some(client_ip);
+            || port_owner(g, port) == Some(client_ip)
+            || back_to_its_tenant;
         let since = match g.held_since.get(&port) {
             Some(since) if holding_goes_on => *since,
             _ => now,

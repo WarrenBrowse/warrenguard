@@ -540,9 +540,11 @@ fn a_takeover_from_the_tenant_departed_session_keeps_the_holding() {
 }
 
 #[test]
-fn a_reclaim_after_a_release_starts_a_new_holding() {
-    // Between the release and the reclaim nothing forwarded the port, so the
-    // holding the report can blame starts again at the reclaim.
+fn a_tenant_that_releases_and_remaps_its_port_keeps_its_holding_start() {
+    // Nobody else can take the port between the release and the tenant's
+    // reclaim (the cooldown keeps it for the tenant), so the holding never
+    // left it. Restarting it there would let a tenant delete and re-map its
+    // port every few minutes and close every late report as a holder change.
     let alloc = allocator();
     let t0 = Instant::now();
     let first = alloc
@@ -556,7 +558,67 @@ fn a_reclaim_after_a_release_starts_a_new_holding() {
 
     assert_eq!(
         held_since(&alloc, PINNED, t1 + Duration::from_secs(100)),
-        vec![t1]
+        vec![t0]
+    );
+}
+
+#[test]
+fn the_same_address_remapping_its_released_port_keeps_its_holding_start() {
+    let alloc = allocator();
+    let t0 = Instant::now();
+    pin_pair(&alloc, t0);
+    for proto in [Proto::Tcp, Proto::Udp] {
+        assert!(
+            alloc
+                .release_by_client_at(ALICE, 4242, proto, t0 + Duration::from_secs(600))
+                .is_some()
+        );
+    }
+    pin_pair(&alloc, t0 + Duration::from_secs(601));
+
+    assert_eq!(
+        held_since(&alloc, PINNED, t0 + Duration::from_secs(700)),
+        vec![t0, t0]
+    );
+}
+
+#[test]
+fn a_lease_the_tenant_let_lapse_and_renewed_late_keeps_its_holding_start() {
+    let alloc = allocator();
+    let t0 = Instant::now();
+    alloc
+        .allocate_at(ALICE, Proto::Udp, 4242, PINNED, 60, t0)
+        .expect("short lease");
+    let late = t0 + Duration::from_secs(90);
+    alloc
+        .allocate_at(ALICE, Proto::Udp, 4242, PINNED, 3600, late)
+        .expect("renewed after the lease lapsed, within the cooldown");
+
+    assert_eq!(
+        held_since(&alloc, PINNED, late + Duration::from_secs(10)),
+        vec![t0]
+    );
+}
+
+#[test]
+fn a_port_released_then_taken_by_another_tenant_reports_the_later_holder() {
+    // The holding carried across a release belongs to the tenant that
+    // released: once the cooldown let another client take the port, the
+    // carried start is gone.
+    let alloc = allocator();
+    let t0 = Instant::now();
+    let first = alloc
+        .allocate_at(ALICE, Proto::Tcp, 4242, PINNED, 3600, t0)
+        .expect("alice");
+    alloc.release_at(&first, t0 + Duration::from_secs(60));
+    let t_bob = t0 + Duration::from_secs(60 + 301);
+    alloc
+        .allocate_at(BOB, Proto::Tcp, 80, PINNED, 3600, t_bob)
+        .expect("bob after the cooldown");
+
+    assert_eq!(
+        held_since(&alloc, PINNED, t_bob + Duration::from_secs(10)),
+        vec![t_bob]
     );
 }
 
