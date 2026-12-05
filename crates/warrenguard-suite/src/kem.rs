@@ -51,6 +51,14 @@ impl KemSuite {
     /// The strongest implemented suite.
     pub const STRONGEST: Self = Self::XWing768;
 
+    /// The floor a client applies when it configures none, so a default
+    /// client never seals classically. Named, never [`Self::STRONGEST`]: the
+    /// day a stronger suite enters the registry, a default floor that follows
+    /// it would refuse every exit that does not offer that suite yet. The
+    /// registry has no `Default` for the same reason: a default is a policy
+    /// decision taken here, by name.
+    pub const DEFAULT_FLOOR: Self = Self::XWing768;
+
     /// Ids held for suites not implemented yet: refused by
     /// [`TryFrom<u16>`](KemSuite::try_from) and never reassigned.
     pub const RESERVED_IDS: [u16; 1] = [0x0003];
@@ -135,14 +143,6 @@ impl KemSuite {
     }
 }
 
-/// The floor a client applies when it configures none: the strongest
-/// implemented suite, so a default client never seals classically.
-impl Default for KemSuite {
-    fn default() -> Self {
-        Self::STRONGEST
-    }
-}
-
 impl From<KemSuite> for u16 {
     fn from(suite: KemSuite) -> Self {
         suite.id()
@@ -197,8 +197,8 @@ mod tests {
     }
 
     #[test]
-    fn the_default_floor_is_the_strongest_suite() {
-        assert_eq!(KemSuite::default(), KemSuite::XWing768);
+    fn the_default_floor_is_the_post_quantum_hybrid() {
+        assert_eq!(KemSuite::DEFAULT_FLOOR, KemSuite::XWing768);
     }
 
     #[test]

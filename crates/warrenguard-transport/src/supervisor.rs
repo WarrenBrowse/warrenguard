@@ -482,7 +482,7 @@ pub struct SupervisorConfig {
     /// [`KemSuite::XWing768`] floor, or a build without the `pq-hpke`
     /// feature) the dial fails with [`MultiHopError::PostQuantumUnavailable`],
     /// and a failed post-quantum negotiation is never retried below it.
-    /// [`KemSuite::default`] is [`KemSuite::XWing768`].
+    /// [`KemSuite::DEFAULT_FLOOR`] is the post-quantum hybrid.
     pub min_suite: KemSuite,
 }
 
