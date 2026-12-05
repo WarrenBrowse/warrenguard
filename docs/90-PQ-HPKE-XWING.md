@@ -121,8 +121,13 @@ rejection path: the sealed detail, then the single opaque close
 `WARREN_MH_REJECTED`, so the relay learns nothing new. A dated request gets
 `SetupRefused` with code 4 (`SetupRefusalCode::SealSuiteBelowFloor`, frozen
 by `vectors/kem_suite_v1.json`), which a client maps to
-`RejectionReason::SealSuiteBelowFloor` and the fatal
-`FatalCause::UpdateRequired`. A legacy undated request gets the plain refusal
+`RejectionReason::SealSuiteBelowFloor`: fatal with `FatalCause::UpdateRequired`
+in a build without `pq-hpke`, which can seal nothing stronger, and a reselect
+in a build with it, which sealed classically only because the descriptor it
+held for that exit carried no ML-KEM key. Under an `XWing768` floor, a build
+without `pq-hpke` fails every dial with `PostQuantumUnavailable`, which is
+fatal with `FatalCause::UpdateRequired` too, rather than a reselect loop.
+A legacy undated request gets the plain refusal
 it already reads (`Rejected`, `TokenRejected` or `RouteRejected`), never a
 variant it predates. A floor above `Dhkem` refuses every setup on an exit that
 does not terminate `/v2` (no `pq-hpke` feature, or no X-Wing secret attached).

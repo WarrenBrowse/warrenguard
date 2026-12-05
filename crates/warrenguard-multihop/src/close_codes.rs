@@ -136,9 +136,12 @@ pub enum RejectionReason {
     SetupReplayed,
     /// The exit refuses the suite the setup was sealed with: its seal floor
     /// is above it. Learned from the HPKE-sealed `SetupRefused` detail (code
-    /// `4`). Fatal ([`warrenguard_wire::FatalCause::UpdateRequired`]): an
-    /// operator raises the floor fleet-wide, so the client must seal with a
-    /// stronger suite, which a build without the post-quantum seal cannot.
+    /// `4`). A build without the post-quantum seal can seal nothing stronger,
+    /// so it is fatal there ([`warrenguard_wire::FatalCause::UpdateRequired`]).
+    /// A build with it sealed classically only because the descriptor it
+    /// holds for this exit carries no ML-KEM key (a stale list, or an exit
+    /// that raised its floor without publishing one): it reselects, since
+    /// another exit offers a key.
     SealSuiteBelowFloor,
     /// The exit closed with the opaque policy-rejection code but the
     /// sealed detail did not arrive (e.g. the reply stream was cut).
@@ -276,8 +279,18 @@ impl RejectionReason {
             // Not the account: a party on the path copied the setup frame.
             // Another entry is the way around it.
             Self::SetupReplayed => Retryability::RetryReselect,
-            Self::SealSuiteBelowFloor => Retryability::Fatal(FatalCause::UpdateRequired),
+            Self::SealSuiteBelowFloor => seal_suite_below_floor_verdict(),
         }
+    }
+}
+
+/// The verdict on [`RejectionReason::SealSuiteBelowFloor`], which depends on
+/// whether this build can seal with a stronger suite at all.
+pub(crate) const fn seal_suite_below_floor_verdict() -> warrenguard_wire::Retryability {
+    if cfg!(feature = "pq-hpke") {
+        warrenguard_wire::Retryability::RetryReselect
+    } else {
+        warrenguard_wire::Retryability::Fatal(warrenguard_wire::FatalCause::UpdateRequired)
     }
 }
 
@@ -647,9 +660,17 @@ mod tests {
                 reason_code: crate::SetupRefusalCode::SealSuiteBelowFloor.code(),
             });
         assert_eq!(reason, Some(RejectionReason::SealSuiteBelowFloor));
+        // A build that seals post-quantum was handed a descriptor without a
+        // key for this exit: another exit is the way around it. A build that
+        // cannot seal post-quantum needs an update.
+        let expected = if cfg!(feature = "pq-hpke") {
+            Retryability::RetryReselect
+        } else {
+            Retryability::Fatal(FatalCause::UpdateRequired)
+        };
         assert_eq!(
             RejectionReason::SealSuiteBelowFloor.retryability(),
-            Retryability::Fatal(FatalCause::UpdateRequired)
+            expected
         );
         assert_eq!(
             RejectionReason::SealSuiteBelowFloor.as_str(),

@@ -163,7 +163,7 @@ impl SetupError {
                 | crate::SetupRefusalCode::Replayed
                 | crate::SetupRefusalCode::Busy => Retryability::RetryReselect,
                 crate::SetupRefusalCode::SealSuiteBelowFloor => {
-                    Retryability::Fatal(FatalCause::UpdateRequired)
+                    crate::close_codes::seal_suite_below_floor_verdict()
                 }
                 _ => Retryability::Fatal(FatalCause::NotAuthorized),
             },
@@ -657,8 +657,8 @@ mod tests {
         );
         assert_eq!(
             SetupError::SetupRefused(4).retryability(),
-            Retryability::Fatal(FatalCause::UpdateRequired),
-            "a setup sealed below the exit's floor needs a client that seals stronger"
+            crate::RejectionReason::SealSuiteBelowFloor.retryability(),
+            "a setup sealed below the exit's floor has one verdict on either path"
         );
     }
 

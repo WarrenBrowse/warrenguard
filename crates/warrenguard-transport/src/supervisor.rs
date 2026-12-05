@@ -3395,9 +3395,16 @@ mod tests {
             Err(MultiHopError::PostQuantumUnavailable)
         ));
         assert!(matches!(dial_seal(&classical, KemSuite::Dhkem), Ok(None)));
+        // Another exit may offer a key; a build that cannot seal post-quantum
+        // meets the same refusal on every exit and must say so.
+        let expected = if cfg!(feature = "pq-hpke") {
+            warrenguard_wire::Retryability::RetryReselect
+        } else {
+            warrenguard_wire::Retryability::Fatal(warrenguard_wire::FatalCause::UpdateRequired)
+        };
         assert_eq!(
             MultiHopError::PostQuantumUnavailable.retryability(),
-            warrenguard_wire::Retryability::RetryReselect
+            expected
         );
     }
 

@@ -357,9 +357,19 @@ impl MultiHopError {
                 warrenguard_wire::FatalCause::NoReachableEntry,
             );
         }
+        // A build without the post-quantum seal meets this refusal on every
+        // exit under a post-quantum floor: only an update ends it. With the
+        // seal, another exit may offer a key.
+        if let MultiHopError::PostQuantumUnavailable = self {
+            return if cfg!(feature = "pq-hpke") {
+                warrenguard_wire::Retryability::RetryReselect
+            } else {
+                warrenguard_wire::Retryability::Fatal(warrenguard_wire::FatalCause::UpdateRequired)
+            };
+        }
         // The same route request meets the same refusal: the consumer moves
         // to another admission (a token route), never a fatal account state.
-        if let MultiHopError::RouteRefused(_) | MultiHopError::PostQuantumUnavailable = self {
+        if let MultiHopError::RouteRefused(_) = self {
             return warrenguard_wire::Retryability::RetryReselect;
         }
         if self.dial_refusal().is_some() {
@@ -1674,19 +1684,15 @@ impl MultiHopClient {
         min_suite: KemSuite,
         relay_auth_pubkey: Option<WarrenPubkey>,
     ) -> Result<Self, MultiHopError> {
-        match XWingRecipientPublicKey::from_descriptor_bytes(
-            mlkem768_ek,
-            exit_x25519_multihop_pubkey,
-        ) {
-            Ok(recipient) => Self::from_established_connection_v2(
+        match pq_recipient_or_classical(mlkem768_ek, exit_x25519_multihop_pubkey, min_suite)? {
+            Some(recipient) => Self::from_established_connection_v2(
                 endpoint,
                 conn,
                 exit_id,
                 recipient,
                 relay_auth_pubkey,
             ),
-            Err(e) if min_suite > KemSuite::Dhkem => Err(MultiHopError::Session(e)),
-            Err(_) => Self::from_established_connection(
+            None => Self::from_established_connection(
                 endpoint,
                 conn,
                 exit_id,
@@ -3502,6 +3508,24 @@ fn compose_setup_request(
 
 /// exposed crate-wide (not just to this file's own `mod tests`) so the
 /// shared loopback helper in `crate::test_support` can reach it.
+/// The X-Wing recipient to seal with, `None` for the classical `/v1`
+/// fallback, or the refusal: a key that does not parse (wrong length, or
+/// empty for an exit with no PQ key) falls back only when `min_suite` allows
+/// the classical suite, since a silent fallback under a post-quantum floor
+/// would let a middlebox strip PQ.
+#[cfg(feature = "pq-hpke")]
+fn pq_recipient_or_classical(
+    mlkem768_ek: &[u8],
+    exit_x25519_multihop_pubkey: &[u8; 32],
+    min_suite: KemSuite,
+) -> Result<Option<XWingRecipientPublicKey>, MultiHopError> {
+    match XWingRecipientPublicKey::from_descriptor_bytes(mlkem768_ek, exit_x25519_multihop_pubkey) {
+        Ok(recipient) => Ok(Some(recipient)),
+        Err(e) if min_suite > KemSuite::Dhkem => Err(MultiHopError::Session(e)),
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn client_encapsulated_key_for_test(
     client: &MultiHopClient,
@@ -3525,6 +3549,27 @@ pub(crate) fn client_pq_setup_material_for_test(client: &MultiHopClient) -> ([u8
 
 #[cfg(test)]
 mod tests {
+    /// A key that does not parse is a refusal under a post-quantum floor,
+    /// never a silent `/v1` session, and the classical fallback under a
+    /// classical one.
+    #[cfg(feature = "pq-hpke")]
+    #[test]
+    fn a_malformed_mlkem_key_falls_back_only_under_a_classical_floor() {
+        let x25519 = [0x09; 32];
+        let truncated = vec![7u8; warrenguard_multihop::MLKEM768_ENCAPS_KEY_LEN - 1];
+        assert!(matches!(
+            pq_recipient_or_classical(&truncated, &x25519, KemSuite::XWing768),
+            Err(MultiHopError::Session(_))
+        ));
+        assert!(matches!(
+            pq_recipient_or_classical(&truncated, &x25519, KemSuite::Dhkem),
+            Ok(None)
+        ));
+        assert!(matches!(
+            pq_recipient_or_classical(&[], &x25519, KemSuite::XWing768),
+            Err(MultiHopError::Session(_))
+        ));
+    }
 
     /// The peer chooses the reason bytes of a close: a hostile relay could
     /// write anything into the client's log through them.
