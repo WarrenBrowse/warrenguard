@@ -63,7 +63,12 @@ pub enum ExitPoolError {
 /// `exit_id`.
 #[must_use]
 pub struct ExitConnPool {
-    endpoint: Endpoint,
+    /// The client endpoint every dial goes out from. Replaced by a fresh one
+    /// bound to `bind_addr` when its driver has ended (see [`Self::dial`]).
+    /// With a generation, bumped on each replacement, so that concurrent
+    /// dials that saw the same stopped endpoint replace it once.
+    endpoint: Mutex<(u64, Endpoint)>,
+    bind_addr: SocketAddr,
     state: Arc<Mutex<HashMap<[u8; 16], Arc<Connection>>>>,
     /// WebPKI trust anchors for the X.509 relay->exit dial (when the
     /// target exit advertises a `cover_domain`). `None` = the bundled Mozilla
@@ -105,7 +110,8 @@ impl ExitConnPool {
     pub fn new(bind_addr: SocketAddr) -> Result<Self, ExitPoolError> {
         let endpoint = Endpoint::client(bind_addr)?;
         Ok(Self {
-            endpoint,
+            endpoint: Mutex::new((0, endpoint)),
+            bind_addr,
             state: Arc::new(Mutex::new(HashMap::new())),
             webpki_roots: None,
             enable_warren_obfuscation: false,
@@ -126,7 +132,8 @@ impl ExitConnPool {
     pub fn new_with_warren_obfuscation(bind_addr: SocketAddr) -> Result<Self, ExitPoolError> {
         let endpoint = Endpoint::client(bind_addr)?;
         Ok(Self {
-            endpoint,
+            endpoint: Mutex::new((0, endpoint)),
+            bind_addr,
             state: Arc::new(Mutex::new(HashMap::new())),
             webpki_roots: None,
             enable_warren_obfuscation: true,
@@ -167,7 +174,35 @@ impl ExitConnPool {
     /// # Errors
     /// Propagates the `quinn::Endpoint::local_addr` I/O error.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.endpoint.local_addr()
+        self.endpoint.lock().1.local_addr()
+    }
+
+    /// The endpoint the next dial goes out from, with its generation.
+    fn current_endpoint(&self) -> (u64, Endpoint) {
+        self.endpoint.lock().clone()
+    }
+
+    /// The endpoint the next dial goes out from, for tests that act on it.
+    #[cfg(test)]
+    fn endpoint(&self) -> Endpoint {
+        self.current_endpoint().1
+    }
+
+    /// Replaces an endpoint whose driver has ended with a fresh one on a new
+    /// socket. Quinn ends an endpoint driver for good on a receive error it
+    /// does not ignore, and every later connect on it fails with
+    /// `EndpointStopping`: without this the pool would refuse every dial for
+    /// the life of the process. Concurrent dials that both saw generation
+    /// `stopped` replace it only once.
+    fn replace_stopped_endpoint(&self, stopped: u64) -> Result<Endpoint, ExitPoolError> {
+        let mut current = self.endpoint.lock();
+        if current.0 != stopped {
+            return Ok(current.1.clone());
+        }
+        let fresh = Endpoint::client(self.bind_addr)?;
+        tracing::warn!("exit pool endpoint had stopped, dialling from a fresh one");
+        *current = (stopped.wrapping_add(1), fresh.clone());
+        Ok(fresh)
     }
 
     /// Dials a **fresh, un-pooled** connection to the exit, bypassing
@@ -286,9 +321,14 @@ impl ExitConnPool {
             None => tls_name::encode(WarrenPubkey::from_bytes(descriptor.exit_ed25519_pubkey)),
         };
         let endpoint = descriptor.endpoint.ok_or(ExitPoolError::MissingEndpoint)?;
-        let connecting = self
-            .endpoint
-            .connect_with(client_cfg, endpoint, &server_name)?;
+        let (generation, local) = self.current_endpoint();
+        let connecting = match local.connect_with(client_cfg.clone(), endpoint, &server_name) {
+            // One retry, from a fresh endpoint: a second refusal is returned.
+            Err(quinn::ConnectError::EndpointStopping) => self
+                .replace_stopped_endpoint(generation)?
+                .connect_with(client_cfg, endpoint, &server_name)?,
+            other => other?,
+        };
         let conn = connecting.await?;
         Ok(conn)
     }
@@ -383,4 +423,114 @@ pub struct ExitLegStats {
     pub lost_packets: u64,
     /// Congestion (loss/ECN) events on this connection so far.
     pub congestion_events: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ed25519_dalek::SigningKey;
+    use quinn::Endpoint;
+    use warrenguard_config::ALPN_H3;
+    use warrenguard_multihop::ExitId;
+    use warrenguard_tls::{default_crypto_provider, make_server_config};
+
+    use super::ExitConnPool;
+    use crate::config::ExitDescriptorSigned;
+
+    /// A UDP socket whose every receive fails, as one bound to an interface
+    /// that went away does: the quinn endpoint driver ends on it.
+    #[derive(Debug)]
+    struct FailingRecvSocket {
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+    }
+
+    impl quinn::AsyncUdpSocket for FailingRecvSocket {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            self.inner.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+            self.inner.try_send(transmit)
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            _bufs: &mut [std::io::IoSliceMut<'_>],
+            _meta: &mut [quinn::udp::RecvMeta],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "injected receive failure",
+            )))
+        }
+
+        fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+            self.inner.local_addr()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pool_whose_endpoint_driver_ended_dials_from_a_fresh_endpoint() {
+        let exit_key = SigningKey::from_bytes(&[0x37; 32]);
+        let server_cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
+            .expect("server config builds");
+        let exit =
+            Endpoint::server(server_cfg, (Ipv4Addr::LOCALHOST, 0).into()).expect("fake exit binds");
+        let exit_addr = exit.local_addr().expect("exit addr");
+        let accepting = exit.clone();
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(incoming) = accepting.accept().await {
+                if let Ok(conn) = incoming.await {
+                    held.push(conn);
+                }
+            }
+        });
+        let descriptor = ExitDescriptorSigned {
+            exit_id: ExitId::from_bytes([0x47; 16]),
+            exit_ed25519_pubkey: *exit_key.verifying_key().as_bytes(),
+            exit_x25519_multihop_pubkey: [0x11; 32],
+            endpoint: Some(exit_addr),
+            cover_domain: None,
+            signature: [0; 64],
+            dns_disabled: false,
+            exit_mlkem768_pubkey: None,
+        };
+        let pool = ExitConnPool::new((Ipv4Addr::LOCALHOST, 0).into()).expect("pool binds");
+        let first = pool.dial_fresh(&descriptor).await.expect("first dial");
+        let dead_addr = pool.local_addr().expect("pool addr");
+
+        // Every receive on the pool's socket fails from now on: its endpoint
+        // driver ends, and the connection it carried with it.
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket binds");
+        let inner = quinn::default_runtime()
+            .expect("a tokio runtime")
+            .wrap_udp_socket(socket)
+            .expect("socket wraps");
+        pool.endpoint()
+            .rebind_abstract(Arc::new(FailingRecvSocket { inner }))
+            .expect("the endpoint takes the socket");
+        tokio::time::timeout(Duration::from_secs(5), first.closed())
+            .await
+            .expect("the connection ends with its endpoint driver");
+
+        let second = tokio::time::timeout(Duration::from_secs(5), pool.dial_fresh(&descriptor))
+            .await
+            .expect("the dial does not hang")
+            .expect("the pool dials again from a fresh endpoint");
+        assert!(
+            second.close_reason().is_none(),
+            "the new connection is live"
+        );
+        assert_ne!(
+            pool.local_addr().expect("pool addr"),
+            dead_addr,
+            "the pool rebuilt its endpoint on a fresh socket"
+        );
+        accept.abort();
+    }
 }
