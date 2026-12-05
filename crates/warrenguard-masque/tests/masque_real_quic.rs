@@ -1188,3 +1188,63 @@ async fn the_client_pump_forwards_a_local_socket_through_the_tunnel() {
         .expect("read");
     assert_eq!(echoed, payload);
 }
+
+/// An upstream that accepts one connection, never writes, and reports when
+/// the ingress lets go of it (its read ends).
+async fn silent_upstream() -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (released_tx, released) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 1024];
+        while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+        let _ = released_tx.send(());
+    });
+    (addr, released)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_to_a_silent_upstream_is_released_when_its_client_connection_closes() {
+    let (upstream, released) = silent_upstream().await;
+    let config = MasqueConfig {
+        other_response: decoy_response(),
+        ..MasqueConfig::default()
+    };
+    let dialer = Arc::new(Dialer::to(upstream));
+    let (addr, root) = spawn_server(ingress(StubAdmitter::admitting(), true, dialer, config));
+    let conn = connect(addr, &root).await;
+    let _ctrl = open_control(&conn, true).await;
+    let x = request(&conn, &connect_head("example.com:443", Some(&credential()))).await;
+    assert_eq!(x.status, 200);
+
+    conn.close(VarInt::from_u32(0), b"");
+
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("a tunnel whose client is gone must not hold its upstream socket until the upstream speaks")
+        .expect("upstream task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_where_neither_side_speaks_is_released_at_the_idle_timeout() {
+    let (upstream, released) = silent_upstream().await;
+    let config = MasqueConfig {
+        other_response: decoy_response(),
+        tunnel_idle_timeout: Duration::from_millis(500),
+        ..MasqueConfig::default()
+    };
+    let dialer = Arc::new(Dialer::to(upstream));
+    let (addr, root) = spawn_server(ingress(StubAdmitter::admitting(), true, dialer, config));
+    let conn = connect(addr, &root).await;
+    let _ctrl = open_control(&conn, true).await;
+    let x = request(&conn, &connect_head("example.com:443", Some(&credential()))).await;
+    assert_eq!(x.status, 200);
+
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("an idle tunnel must be released at its idle timeout")
+        .expect("upstream task");
+    drop(x);
+}

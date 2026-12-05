@@ -1,6 +1,7 @@
 //! Serving one CONNECT request over an already-established byte stream.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use data_encoding::BASE64URL_NOPAD;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -11,6 +12,10 @@ use crate::head::{
     Authority, ConnectHead, HeadError, MAX_HEAD_BYTES, ProxyCredential, challenge_response,
     established_response, method_not_allowed_response, parse_connect_head, refused_response,
 };
+
+/// Bytes read per copy in either direction of a tunnel, as
+/// `tokio::io::copy_bidirectional` reads.
+const RELAY_CHUNK: usize = 8 * 1024;
 
 /// Opens the upstream connection a CONNECT asked for. Injected so the deployer
 /// owns the egress socket (its interface, its bind address, its policy).
@@ -87,12 +92,17 @@ pub struct ConnectProxyConfig {
     /// How long a peer may take to deliver a complete request head. A browser
     /// sends it immediately; this denies a stalled peer a cheap held slot.
     pub head_deadline: Duration,
+    /// How long an open tunnel may carry nothing in either direction before
+    /// it is closed. A client that went away without a word would otherwise
+    /// leave its upstream socket open until the destination speaks.
+    pub idle_timeout: Duration,
 }
 
 impl Default for ConnectProxyConfig {
     fn default() -> Self {
         Self {
             head_deadline: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -181,12 +191,94 @@ where
     stream.write_all(established_response()).await?;
     stream.flush().await?;
 
-    let (to_upstream, to_client) =
-        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    let (to_upstream, to_client) = relay(&mut stream, &mut upstream, config.idle_timeout).await?;
     Ok(ProxyOutcome::Tunnelled {
         to_upstream,
         to_client,
     })
+}
+
+/// Copies both ways until both directions have ended, as
+/// `tokio::io::copy_bidirectional` does (an end of stream on one side shuts
+/// the other side's write half), and also ends once nothing has crossed in
+/// either direction for `idle`. Returns the bytes copied client to upstream
+/// and upstream to client.
+async fn relay<C, U>(
+    client: &mut C,
+    upstream: &mut U,
+    idle: Duration,
+) -> std::io::Result<(u64, u64)>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    U: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let started = Instant::now();
+    let last_activity = AtomicU64::new(0);
+    let touch = || {
+        let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last_activity.store(now, Ordering::Relaxed);
+    };
+    let to_upstream = AtomicU64::new(0);
+    let to_client = AtomicU64::new(0);
+    let uplink = copy_half(&mut client_read, &mut upstream_write, &to_upstream, &touch);
+    let downlink = copy_half(&mut upstream_read, &mut client_write, &to_client, &touch);
+    let idle_watch = async {
+        loop {
+            let last = Duration::from_millis(last_activity.load(Ordering::Relaxed));
+            let quiet_until = started + last + idle;
+            if Instant::now() >= quiet_until {
+                return;
+            }
+            tokio::time::sleep_until(quiet_until.into()).await;
+        }
+    };
+    tokio::pin!(uplink, downlink, idle_watch);
+    let (mut uplink_done, mut downlink_done) = (false, false);
+    while !(uplink_done && downlink_done) {
+        tokio::select! {
+            ended = &mut uplink, if !uplink_done => {
+                ended?;
+                uplink_done = true;
+            }
+            ended = &mut downlink, if !downlink_done => {
+                ended?;
+                downlink_done = true;
+            }
+            () = &mut idle_watch => break,
+        }
+    }
+    Ok((
+        to_upstream.load(Ordering::Relaxed),
+        to_client.load(Ordering::Relaxed),
+    ))
+}
+
+/// One direction of [`relay`]: copies `from` into `to` until `from` ends,
+/// then shuts `to` down, counting into `copied` and calling `touch` on every
+/// read that carried bytes.
+async fn copy_half<R, W>(
+    from: &mut R,
+    to: &mut W,
+    copied: &AtomicU64,
+    touch: &impl Fn(),
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; RELAY_CHUNK];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            to.shutdown().await?;
+            return Ok(());
+        }
+        touch();
+        to.write_all(&buf[..n]).await?;
+        copied.fetch_add(n as u64, Ordering::Relaxed);
+    }
 }
 
 /// Hands the credential to the admitter under the engine's v7 token type.

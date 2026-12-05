@@ -327,7 +327,7 @@ impl TcpTunnel {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        pump_tcp(self.send, self.reader, io).await;
+        pump_tcp(self.send, self.reader, io, None).await;
     }
 }
 

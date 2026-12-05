@@ -113,6 +113,10 @@ pub struct MasqueConfig {
     /// so a client whose clock runs slightly behind still has its next
     /// credential by then.
     pub admission_grace: Duration,
+    /// How long a CONNECT tunnel may carry nothing in either direction before
+    /// it is closed. A client that went away without a word would otherwise
+    /// leave its upstream socket and task open until the destination speaks.
+    pub tunnel_idle_timeout: Duration,
     /// The complete HTTP/3 response (HEADERS frame, then DATA frames) written
     /// to a request that is not a proxy request, so the endpoint answers a
     /// plain GET like the web server it appears to be.
@@ -127,6 +131,7 @@ impl Default for MasqueConfig {
             unadmitted_deadline: Duration::from_secs(10),
             admission_period: Duration::from_secs(3600),
             admission_grace: Duration::from_secs(300),
+            tunnel_idle_timeout: Duration::from_secs(600),
             other_response: Bytes::from(encode_response_headers(404, &[])),
         }
     }
@@ -400,7 +405,13 @@ where
                     return;
                 }
                 tracing::trace!(conn = state.id(), "masque: tcp tunnel opened");
-                pump_tcp(send, reader, upstream).await;
+                pump_tcp(
+                    send,
+                    reader,
+                    upstream,
+                    Some(self.config.tunnel_idle_timeout),
+                )
+                .await;
             }
             ProxyRequest::ConnectUdp(connect) => {
                 // A peer that never advertised HTTP Datagrams cannot receive

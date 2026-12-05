@@ -475,6 +475,7 @@ async fn drops_a_peer_that_never_finishes_its_head() {
         &[],
         &ConnectProxyConfig {
             head_deadline: Duration::from_millis(50),
+            ..ConnectProxyConfig::default()
         },
         &AllowAll,
         &admitter,
@@ -577,4 +578,45 @@ async fn admit_credential_decodes_the_base64url_token_before_the_admitter_sees_i
         TokenAdmission::Reject
     ));
     assert_eq!(admitter.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_tunnel_where_neither_side_speaks_ends_at_the_idle_timeout() {
+    let (mut client, server) = duplex(4096);
+    let (dialer, destination) = StubDialer::ready();
+    let admitter = StubAdmitter::admitting();
+    let token = [7u8; SESSION_TOKEN_LEN];
+
+    client
+        .write_all(connect_request("example.com:443", Some(&credential_header(&token))).as_bytes())
+        .await
+        .expect("write");
+
+    let served = tokio::spawn(async move {
+        serve_connect(
+            server,
+            &[],
+            &ConnectProxyConfig {
+                idle_timeout: Duration::from_millis(200),
+                ..ConnectProxyConfig::default()
+            },
+            &AllowAll,
+            &admitter,
+            &dialer,
+        )
+        .await
+    });
+    let response = read_response(&mut client).await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), served)
+        .await
+        .expect("a tunnel nobody speaks on must not hold its upstream until the destination does")
+        .expect("join")
+        .expect("served");
+    assert!(
+        matches!(outcome, ProxyOutcome::Tunnelled { .. }),
+        "expected a tunnel, got {outcome:?}"
+    );
+    drop((client, destination));
 }

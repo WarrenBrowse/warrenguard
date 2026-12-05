@@ -2,6 +2,8 @@
 //! CONNECT-UDP stream plus its HTTP Datagrams to a UDP socket.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use quinn::{RecvStream, SendStream, VarInt};
@@ -37,25 +39,41 @@ const MAX_CAPSULE_BUFFER: usize = MAX_CONTROL_FRAME_BYTES as usize;
 /// upstream bytes become DATA frames. Each direction closes its own end (a
 /// client finish shuts the upstream write half, an upstream EOF finishes the
 /// stream), so a half-closed TCP connection keeps flowing the other way.
-pub(crate) async fn pump_tcp<U>(mut send: SendStream, reader: FrameReader, upstream: U)
-where
+///
+/// A direction that breaks (the client's stream or connection is gone, or the
+/// upstream fails) ends the whole tunnel, and so does `idle`, when set, with
+/// nothing carried either way: the upstream socket is dropped then, rather
+/// than held until the destination speaks.
+pub(crate) async fn pump_tcp<U>(
+    mut send: SendStream,
+    reader: FrameReader,
+    upstream: U,
+    idle: Option<Duration>,
+) where
     U: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (mut up_read, mut up_write) = tokio::io::split(upstream);
     let mut reader = reader;
+    let started = Instant::now();
+    let last_activity = AtomicU64::new(0);
+    let touch = || {
+        let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last_activity.store(now, Ordering::Relaxed);
+    };
     let client_to_upstream = async {
         loop {
             match reader.next_data().await {
                 Ok(Some(chunk)) => {
+                    touch();
                     if up_write.write_all(&chunk).await.is_err() {
-                        break;
+                        return Direction::Broken;
                     }
                 }
                 Ok(None) => {
                     let _ = up_write.shutdown().await;
-                    break;
+                    return Direction::Finished;
                 }
-                Err(_) => break,
+                Err(_) => return Direction::Broken,
             }
         }
     };
@@ -64,21 +82,62 @@ where
         loop {
             buf.reserve(UPSTREAM_READ);
             match up_read.read_buf(&mut buf).await {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     let _ = send.finish();
-                    break;
+                    return Direction::Finished;
                 }
+                Err(_) => return Direction::Broken,
                 Ok(n) => {
+                    touch();
                     let payload = buf.split().freeze();
                     let mut chunks = [data_frame_header(n), payload];
                     if send.write_all_chunks(&mut chunks).await.is_err() {
-                        break;
+                        return Direction::Broken;
                     }
                 }
             }
         }
     };
-    tokio::join!(client_to_upstream, upstream_to_client);
+    let idle_watch = async {
+        let Some(idle) = idle else {
+            return std::future::pending().await;
+        };
+        loop {
+            let last = Duration::from_millis(last_activity.load(Ordering::Relaxed));
+            let quiet_until = started + last + idle;
+            if Instant::now() >= quiet_until {
+                return;
+            }
+            tokio::time::sleep_until(quiet_until.into()).await;
+        }
+    };
+    tokio::pin!(client_to_upstream, upstream_to_client, idle_watch);
+    let (mut uplink_done, mut downlink_done) = (false, false);
+    while !(uplink_done && downlink_done) {
+        let ended = tokio::select! {
+            ended = &mut client_to_upstream, if !uplink_done => {
+                uplink_done = true;
+                ended
+            }
+            ended = &mut upstream_to_client, if !downlink_done => {
+                downlink_done = true;
+                ended
+            }
+            () = &mut idle_watch => Direction::Broken,
+        };
+        if ended == Direction::Broken {
+            break;
+        }
+    }
+}
+
+/// How one direction of a TCP tunnel ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    /// Its sender ended it cleanly; the other direction may still flow.
+    Finished,
+    /// It cannot carry anything more, so the tunnel is over.
+    Broken,
 }
 
 /// The HTTP Datagram route of one CONNECT-UDP stream: registered on
