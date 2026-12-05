@@ -5869,6 +5869,102 @@ mod run_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
 
+    /// A UDP socket whose every receive fails, as one bound to an interface
+    /// that went away does. The quinn fork's endpoint driver ends on such an
+    /// error instead of polling it again (fork.18, upstream `c2a47f6d`).
+    #[derive(Debug)]
+    struct FailingRecvSocket {
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+    }
+
+    impl quinn::AsyncUdpSocket for FailingRecvSocket {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            self.inner.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+            self.inner.try_send(transmit)
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            _bufs: &mut [std::io::IoSliceMut<'_>],
+            _meta: &mut [quinn::udp::RecvMeta],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "injected receive failure",
+            )))
+        }
+
+        fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+            self.inner.local_addr()
+        }
+    }
+
+    /// When a session's endpoint driver ends (a receive error the endpoint
+    /// cannot get past), the session dies with it and the supervisor dials
+    /// again from a fresh endpoint on a fresh socket. Every dial builds its
+    /// own endpoint, so a dead one is never dialled from again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_whose_endpoint_driver_ends_is_redialled_on_a_fresh_endpoint() {
+        let operational_key = SigningKey::from_bytes(&[0x4C; 32]);
+        let exit_id = ExitId::from_bytes([0x5C; 16]);
+        let exit = spawn_fake_multihop_exit(&operational_key, exit_id);
+        let config = config_with_fake_exit(&exit, &operational_key);
+        let (supervisor, mut rx) = MultiHopSupervisor::new(config);
+        let metrics = supervisor.metrics();
+        let task = tokio::spawn(supervisor.run());
+
+        wait_for_accepts(&exit, 1, Duration::from_secs(5)).await;
+        let first = rx
+            .borrow_and_update()
+            .clone()
+            .expect("the first session is published");
+        let first_primary = first.primary();
+        let dead = first_primary.endpoint_for_test().clone();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket binds");
+        let inner = quinn::default_runtime()
+            .expect("a tokio runtime")
+            .wrap_udp_socket(socket)
+            .expect("socket wraps");
+        dead.rebind_abstract(Arc::new(FailingRecvSocket { inner }))
+            .expect("the endpoint takes the socket");
+        drop(first);
+
+        // The driver ends on the first failed receive and the connection with
+        // it, at once: a redial within seconds, where a session that merely
+        // moved to another socket would take its idle timeout to die.
+        wait_for_accepts(&exit, 2, Duration::from_secs(5)).await;
+        let second = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(bundle) = rx.borrow_and_update().clone()
+                    && !Arc::ptr_eq(&bundle.primary(), &first_primary)
+                {
+                    return bundle;
+                }
+                rx.changed().await.expect("the supervisor keeps publishing");
+            }
+        })
+        .await
+        .expect("a new session is published once the endpoint died");
+        assert!(
+            metrics.snapshot().reconnect_count >= 1,
+            "the redial counts as a reconnect"
+        );
+        let fresh = second.primary().endpoint_for_test().local_addr();
+        let old = dead.local_addr();
+        assert!(
+            fresh.is_ok() && fresh.as_ref().ok() != old.as_ref().ok(),
+            "the new session dials from its own socket: {fresh:?} after {old:?}"
+        );
+
+        drop(second);
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
     /// A session that served for the healthy uptime clears the escalation its
     /// predecessors built up: its death is redialled at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

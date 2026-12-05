@@ -1972,6 +1972,13 @@ impl MultiHopClient {
         self.conn.max_datagram_size()
     }
 
+    /// The QUIC endpoint this session sends and receives through, for tests
+    /// that act on the endpoint itself rather than on the connection.
+    #[cfg(test)]
+    pub(crate) fn endpoint_for_test(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
     /// Rebind the underlying QUIC endpoint onto a caller-supplied UDP socket.
     ///
     /// The relay observes the new source 4-tuple on the next outgoing
