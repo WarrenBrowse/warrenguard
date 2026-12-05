@@ -1079,7 +1079,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2474,7 +2474,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2533,7 +2533,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2943,7 +2943,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3341,8 +3341,8 @@ dependencies = [
 
 [[package]]
 name = "warren-quinn"
-version = "0.11.12-fork.17"
-source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.17#b12aca9c6aed9e59906c601aeab5306cd4f40f37"
+version = "0.11.12-fork.18"
+source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.18#eeb20b0244f0ced09f017984998c865ed7401e72"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3360,8 +3360,8 @@ dependencies = [
 
 [[package]]
 name = "warren-quinn-proto"
-version = "0.11.19-fork.17"
-source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.17#b12aca9c6aed9e59906c601aeab5306cd4f40f37"
+version = "0.11.19-fork.18"
+source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.18#eeb20b0244f0ced09f017984998c865ed7401e72"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -3383,8 +3383,8 @@ dependencies = [
 
 [[package]]
 name = "warren-quinn-udp"
-version = "0.6.1-fork.17"
-source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.17#b12aca9c6aed9e59906c601aeab5306cd4f40f37"
+version = "0.6.1-fork.18"
+source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.18#eeb20b0244f0ced09f017984998c865ed7401e72"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -3392,7 +3392,7 @@ dependencies = [
  "parking_lot",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4077,7 +4077,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
