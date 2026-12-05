@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use warrenguard_multihop::{EncapsulatedKeyBytes, RECENT_SETUP_RETENTION_SECS, SetupRefusalCode};
+use warrenguard_multihop::{
+    EncapsulatedKeyBytes, KemSuite, RECENT_SETUP_RETENTION_SECS, SetupRefusalCode,
+};
 
 use crate::metrics::SetupFreshnessResult;
 
@@ -122,11 +124,16 @@ impl RecentSetupKeys {
     }
 }
 
-/// The exit-wide freshness state and policy every connection's setup reads.
+/// The exit-wide freshness state and the setup policies every connection's
+/// setup reads.
 #[derive(Clone)]
 pub(crate) struct SetupFreshness {
     pub(super) recent: std::sync::Arc<RecentSetupKeys>,
     pub(super) policy: SessionBindingPolicy,
+    /// The weakest suite a setup may be sealed with. [`KemSuite::Dhkem`]
+    /// until the deployer raises it: a client that predates the
+    /// post-quantum seal keeps working until then.
+    pub(super) min_seal_suite: KemSuite,
     /// This process's start, on the monotonic clock only. Its wall-clock
     /// time is derived at each check from the clock the skew check reads, so
     /// a step of the wall clock since the start (an exit started before NTP
@@ -143,6 +150,7 @@ impl SetupFreshness {
         Self {
             recent: std::sync::Arc::new(recent),
             policy: SessionBindingPolicy::default(),
+            min_seal_suite: KemSuite::Dhkem,
             started_at,
         }
     }

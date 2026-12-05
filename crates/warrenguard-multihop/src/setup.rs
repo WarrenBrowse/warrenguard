@@ -162,6 +162,9 @@ impl SetupError {
                 crate::SetupRefusalCode::ClockSkew
                 | crate::SetupRefusalCode::Replayed
                 | crate::SetupRefusalCode::Busy => Retryability::RetryReselect,
+                crate::SetupRefusalCode::SealSuiteBelowFloor => {
+                    Retryability::Fatal(FatalCause::UpdateRequired)
+                }
                 _ => Retryability::Fatal(FatalCause::NotAuthorized),
             },
             SetupError::IpExhausted | SetupError::RouteRejected(_) => Retryability::RetryReselect,
@@ -651,6 +654,11 @@ mod tests {
         assert_eq!(
             SetupError::SetupRefused(0).retryability(),
             Retryability::Fatal(FatalCause::NotAuthorized)
+        );
+        assert_eq!(
+            SetupError::SetupRefused(4).retryability(),
+            Retryability::Fatal(FatalCause::UpdateRequired),
+            "a setup sealed below the exit's floor needs a client that seals stronger"
         );
     }
 

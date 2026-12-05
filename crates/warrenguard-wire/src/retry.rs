@@ -71,6 +71,11 @@ pub enum FatalCause {
     /// a second exit refused the same way, which `ClockSkewTally` in
     /// `warrenguard-multihop` counts across redials.
     ClockSkew,
+    /// The exit refuses the suite this client sealed its setup with: it
+    /// requires a stronger one (the post-quantum seal) than this client
+    /// offered. The user is told to update the app; neither the account nor
+    /// the network is at fault.
+    UpdateRequired,
 }
 
 impl Retryability {

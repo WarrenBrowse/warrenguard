@@ -38,8 +38,8 @@ use thiserror::Error;
 use tokio::sync::watch;
 use warrenguard_daita::daita::{DaitaEvent, DaitaState};
 use warrenguard_multihop::{
-    EncapsulatedKeyBytes, ExitId, ExitSession, MULTIHOP_FRAME_MAX_OVERHEAD, MultihopError,
-    ReplayWindow, WARREN_MH_DRAINING, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED,
+    EncapsulatedKeyBytes, ExitId, ExitSession, KemSuite, MULTIHOP_FRAME_MAX_OVERHEAD,
+    MultihopError, ReplayWindow, WARREN_MH_DRAINING, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED,
     WarrenControlMessage, WarrenKemPrivateKey, WarrenKemPublicKey, WarrenMultihopFrame,
     decode_frame, encode_control, encode_frame, test_support::pubkey_to_bytes,
 };
@@ -620,6 +620,15 @@ impl SetupTermination {
         }
     }
 
+    /// The suite the setup frame was sealed with.
+    fn suite(&self) -> KemSuite {
+        match self {
+            Self::V1 { .. } => KemSuite::Dhkem,
+            #[cfg(feature = "pq-hpke")]
+            Self::V2 { .. } => KemSuite::XWing768,
+        }
+    }
+
     fn seq(&self) -> u64 {
         match self {
             Self::V1 { frame, .. } => frame.seq,
@@ -925,6 +934,32 @@ async fn process_setup_frame(
     let control_msg = warrenguard_multihop::try_decode_control(&plaintext)
         .ok()
         .flatten();
+
+    // Seal floor, before freshness and admission: a setup sealed with a suite
+    // below it is refused whoever sent it. A dated request learns why; a
+    // legacy one gets the refusal it already reads, never a variant it
+    // predates.
+    let suite = term.suite();
+    let seal_metrics = crate::metrics::setup_seal_metrics();
+    if suite < freshness.min_seal_suite {
+        seal_metrics.record(suite, crate::metrics::SetupSealResult::BelowFloor);
+        tracing::debug!(
+            suite = suite.text_id(),
+            "multihop: setup sealed below the seal floor; sealed detail + opaque close"
+        );
+        let detail = match control_msg.as_ref() {
+            Some(request) if request.setup_unix_secs().is_some() => {
+                WarrenControlMessage::SetupRefused {
+                    reason_code: warrenguard_multihop::SetupRefusalCode::SealSuiteBelowFloor.code(),
+                }
+            }
+            request => legacy_refusal_detail(request),
+        };
+        reply_sealed_detail_then_close(&mut send, &term, epoch, reverse_seq, conn, &detail).await;
+        return None;
+    }
+    seal_metrics.record(suite, crate::metrics::SetupSealResult::Accepted);
+
     let is_wallet_request = matches!(
         control_msg,
         Some(WarrenControlMessage::IpRequest { .. } | WarrenControlMessage::IpRequestDated { .. })
@@ -4631,6 +4666,32 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
     #[must_use]
     pub fn with_session_binding_policy(mut self, policy: SessionBindingPolicy) -> Self {
         self.freshness.policy = policy;
+        self
+    }
+
+    /// Set the weakest suite a setup may be sealed with (the exit's seal
+    /// floor). The default, [`KemSuite::Dhkem`], accepts the classical `/v1`
+    /// seal as every exit always has; [`KemSuite::XWing768`] refuses a `/v1`
+    /// setup before admission with the sealed `SetupRefused` seal-suite
+    /// detail (a legacy undated request gets the plain refusal it reads),
+    /// which a client reports as an update requirement. Every setup is counted
+    /// by suite in `warren_exit_setup_seal_total`
+    /// ([`crate::metrics::setup_seal_snapshot`]), the series that says when
+    /// the floor can be raised.
+    ///
+    /// A floor above [`KemSuite::Dhkem`] needs an exit that terminates `/v2`
+    /// (the `pq-hpke` feature and [`Self::with_xwing_secret`]); without both it
+    /// refuses every setup.
+    #[must_use]
+    pub fn with_min_seal_suite(mut self, min_seal_suite: KemSuite) -> Self {
+        #[cfg(not(feature = "pq-hpke"))]
+        if min_seal_suite > KemSuite::Dhkem {
+            tracing::warn!(
+                floor = min_seal_suite.text_id(),
+                "multihop: seal floor above the classical suite on a build without pq-hpke; every setup will be refused"
+            );
+        }
+        self.freshness.min_seal_suite = min_seal_suite;
         self
     }
 
@@ -10330,6 +10391,15 @@ mod tests {
         allowlist: Option<AllowlistHandle>,
         ip_allocator: Arc<Mutex<IpAllocator>>,
     ) -> TerminatingExitPq {
+        spawn_terminating_exit_pq_at_floor(allowlist, ip_allocator, KemSuite::Dhkem)
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    fn spawn_terminating_exit_pq_at_floor(
+        allowlist: Option<AllowlistHandle>,
+        ip_allocator: Arc<Mutex<IpAllocator>>,
+        min_seal_suite: KemSuite,
+    ) -> TerminatingExitPq {
         let exit_key = SigningKey::from_bytes(&[0x42; 32]);
         // Identity-bound: the published x25519 pubkey and the X-Wing secret's
         // x25519 half derive from the SAME identity, so the client sealing to the
@@ -10348,7 +10418,8 @@ mod tests {
             None,
             allowlist,
         )
-        .with_xwing_secret(Arc::new(xwing_secret));
+        .with_xwing_secret(Arc::new(xwing_secret))
+        .with_min_seal_suite(min_seal_suite);
         let ExitHarness {
             addr,
             sni,
@@ -11701,6 +11772,14 @@ mod tests {
     }
 
     fn spawn_exit_with_binding(policy: SessionBindingPolicy) -> TerminatingExit {
+        spawn_exit_with_ctx(|ctx| ctx.with_session_binding_policy(policy))
+    }
+
+    fn spawn_exit_with_ctx(
+        configure: impl FnOnce(
+            ExitTerminateCtx<warrenguard_transport_core::FakeTun>,
+        ) -> ExitTerminateCtx<warrenguard_transport_core::FakeTun>,
+    ) -> TerminatingExit {
         let exit_key = SigningKey::from_bytes(&[0x42; 32]);
         let (privkey, exit_pub) =
             derive_x25519_keypair(&ANTI_ORACLE_EXIT_IKM).expect("x25519 keypair derives");
@@ -11713,8 +11792,8 @@ mod tests {
             v4_alloc(),
             None,
             None,
-        )
-        .with_session_binding_policy(policy);
+        );
+        let ctx = configure(ctx);
         let ExitHarness {
             addr,
             sni,
@@ -12413,5 +12492,92 @@ mod tests {
 
         let accepting = spawn_exit_with_binding(SessionBindingPolicy::AcceptLegacy);
         let (_legacy, _) = client_setup_admitted(&accepting, legacy_wallet).await;
+    }
+
+    // ---- seal floor (the suite a setup was sealed with) ----
+
+    fn seal_count(suite: KemSuite, result: crate::metrics::SetupSealResult) -> u64 {
+        crate::metrics::setup_seal_snapshot().count(suite, result)
+    }
+
+    /// At a post-quantum floor a classical `/v1` setup is refused before
+    /// admission, through the sealed detail and the opaque close: a dated
+    /// request learns the seal-suite reason, a legacy one the plain refusal it
+    /// already reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pq_seal_floor_refuses_classical_setups_with_the_answer_they_read() {
+        let exit = spawn_exit_with_ctx(|ctx| ctx.with_min_seal_suite(KemSuite::XWing768));
+        let below_before = seal_count(KemSuite::Dhkem, crate::metrics::SetupSealResult::BelowFloor);
+
+        let (detail, close) =
+            client_setup_roundtrip(&exit, |_| dated_wallet(warrenguard_config::unix_now())).await;
+        assert_eq!(
+            detail,
+            Some(setup_refused(
+                warrenguard_multihop::SetupRefusalCode::SealSuiteBelowFloor
+            ))
+        );
+        assert_opaque_close(close);
+
+        let legacy_wallet = WarrenControlMessage::IpRequest {
+            prefer_ipv4: None,
+            client_pubkey: Some([0x5D; 32]),
+            wants_ipv6: false,
+            pop_sig: None,
+            wants_daita: false,
+        };
+        let (detail, close) = client_setup_roundtrip(&exit, |_| legacy_wallet.clone()).await;
+        assert_eq!(detail, Some(WarrenControlMessage::Rejected));
+        assert_opaque_close(close);
+
+        assert!(
+            seal_count(KemSuite::Dhkem, crate::metrics::SetupSealResult::BelowFloor)
+                >= below_before + 2,
+            "every refused classical setup is counted"
+        );
+    }
+
+    /// The default floor accepts the classical seal, so nothing changes until
+    /// an operator raises it, and each accepted setup is counted by suite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_default_seal_floor_admits_a_classical_setup_and_counts_it() {
+        let exit = spawn_exit_with_binding(SessionBindingPolicy::AcceptLegacy);
+        let accepted_before =
+            seal_count(KemSuite::Dhkem, crate::metrics::SetupSealResult::Accepted);
+        let (_live, _) =
+            client_setup_admitted(&exit, dated_wallet(warrenguard_config::unix_now())).await;
+        assert!(
+            seal_count(KemSuite::Dhkem, crate::metrics::SetupSealResult::Accepted)
+                > accepted_before
+        );
+    }
+
+    /// At a post-quantum floor an X-Wing `/v2` setup is admitted and counted.
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pq_seal_floor_admits_an_xwing_setup_and_counts_it() {
+        let exit = spawn_terminating_exit_pq_at_floor(None, v4_alloc(), KemSuite::XWing768);
+        let accepted_before = seal_count(
+            KemSuite::XWing768,
+            crate::metrics::SetupSealResult::Accepted,
+        );
+        let request = WarrenControlMessage::IpRequest {
+            prefer_ipv4: None,
+            client_pubkey: None,
+            wants_ipv6: false,
+            pop_sig: None,
+            wants_daita: false,
+        };
+        let detail = client_setup_roundtrip_pq(&exit, request).await;
+        assert!(
+            matches!(detail, Some(WarrenControlMessage::IpAssign { .. })),
+            "expected a sealed IpAssign reply, got {detail:?}"
+        );
+        assert!(
+            seal_count(
+                KemSuite::XWing768,
+                crate::metrics::SetupSealResult::Accepted
+            ) > accepted_before
+        );
     }
 }

@@ -134,6 +134,12 @@ pub enum RejectionReason {
     /// never presents a key twice, so only a party that copied the setup
     /// frame on the way (the entry relay) can cause it: reselect.
     SetupReplayed,
+    /// The exit refuses the suite the setup was sealed with: its seal floor
+    /// is above it. Learned from the HPKE-sealed `SetupRefused` detail (code
+    /// `4`). Fatal ([`warrenguard_wire::FatalCause::UpdateRequired`]): an
+    /// operator raises the floor fleet-wide, so the client must seal with a
+    /// stronger suite, which a build without the post-quantum seal cannot.
+    SealSuiteBelowFloor,
     /// The exit closed with the opaque policy-rejection code but the
     /// sealed detail did not arrive (e.g. the reply stream was cut).
     /// Definitive all the same: an immediate redial would hit the same
@@ -187,6 +193,7 @@ impl RejectionReason {
                 Some(match crate::SetupRefusalCode::from_code(*reason_code) {
                     crate::SetupRefusalCode::ClockSkew => Self::ClockSkew,
                     crate::SetupRefusalCode::Replayed => Self::SetupReplayed,
+                    crate::SetupRefusalCode::SealSuiteBelowFloor => Self::SealSuiteBelowFloor,
                     // A capacity refusal of this exit, like a full pool.
                     crate::SetupRefusalCode::Busy => Self::IpExhausted,
                     _ => Self::NotAllowlisted,
@@ -233,6 +240,7 @@ impl RejectionReason {
             Self::TokensRefusedWithoutReason => "tokens-refused-without-reason",
             Self::ClockSkew => "clock-skew",
             Self::SetupReplayed => "setup-replayed",
+            Self::SealSuiteBelowFloor => "seal-suite-below-floor",
             Self::PolicyRefused => "policy-refused",
         }
     }
@@ -268,6 +276,7 @@ impl RejectionReason {
             // Not the account: a party on the path copied the setup frame.
             // Another entry is the way around it.
             Self::SetupReplayed => Retryability::RetryReselect,
+            Self::SealSuiteBelowFloor => Retryability::Fatal(FatalCause::UpdateRequired),
         }
     }
 }
@@ -371,6 +380,7 @@ mod tests {
             RejectionReason::TokensRefusedWithoutReason,
             RejectionReason::ClockSkew,
             RejectionReason::SetupReplayed,
+            RejectionReason::SealSuiteBelowFloor,
             RejectionReason::PolicyRefused,
         ] {
             assert_eq!(
@@ -626,6 +636,24 @@ mod tests {
                 reason_code: 1
             }),
             None
+        );
+    }
+
+    #[test]
+    fn a_seal_suite_refusal_reads_as_an_update_requirement() {
+        use warrenguard_wire::{FatalCause, Retryability};
+        let reason =
+            RejectionReason::from_sealed_detail(&crate::WarrenControlMessage::SetupRefused {
+                reason_code: crate::SetupRefusalCode::SealSuiteBelowFloor.code(),
+            });
+        assert_eq!(reason, Some(RejectionReason::SealSuiteBelowFloor));
+        assert_eq!(
+            RejectionReason::SealSuiteBelowFloor.retryability(),
+            Retryability::Fatal(FatalCause::UpdateRequired)
+        );
+        assert_eq!(
+            RejectionReason::SealSuiteBelowFloor.as_str(),
+            "seal-suite-below-floor"
         );
     }
 }

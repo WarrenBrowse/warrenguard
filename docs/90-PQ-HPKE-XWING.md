@@ -28,7 +28,8 @@ lines below name each client's setting under either spelling):
 
 The per-client lines above are a snapshot; the authority for client
 convergence is warren-core `docs/48-MIGRATION-STATUS.md`. The classical X25519
-`/v1` seal is unchanged and every exit still accepts it.
+`/v1` seal is unchanged and every exit accepts it until its operator raises
+the exit's seal floor (next section).
 The TLS layer under the seal has its own post-quantum key exchange:
 `91-PQ-TLS-KEY-EXCHANGE.md`.
 
@@ -109,6 +110,30 @@ the strongest suite the exit offers at or above its floor `min_suite`
   `MultiHopError::PostQuantumUnavailable`, which a build without `pq-hpke`
   also returns under an `XWing768` floor.
 - No valid signed ML-KEM key and a `Dhkem` floor -> `Dhkem`.
+
+## The exit's seal floor and its counter
+
+`ExitTerminateCtx::with_min_seal_suite(KemSuite)` sets the weakest suite a
+setup may be sealed with. The default, `KemSuite::Dhkem`, accepts `/v1` as
+every exit always has. At `KemSuite::XWing768` a `/v1` setup is refused right
+after its frame opens, before freshness and admission, through the sealed
+rejection path: the sealed detail, then the single opaque close
+`WARREN_MH_REJECTED`, so the relay learns nothing new. A dated request gets
+`SetupRefused` with code 4 (`SetupRefusalCode::SealSuiteBelowFloor`, frozen
+by `vectors/kem_suite_v1.json`), which a client maps to
+`RejectionReason::SealSuiteBelowFloor` and the fatal
+`FatalCause::UpdateRequired`. A legacy undated request gets the plain refusal
+it already reads (`Rejected`, `TokenRejected` or `RouteRejected`), never a
+variant it predates. A floor above `Dhkem` refuses every setup on an exit that
+does not terminate `/v2` (no `pq-hpke` feature, or no X-Wing secret attached).
+
+Every opened setup is counted, node-wide and with no client label, in
+`warren_exit_setup_seal_total{suite, result}`
+(`metrics::setup_seal_snapshot().by_suite_and_result()`), `suite` the registry
+text id and `result` `accepted` or `below_floor`. The series
+`{suite="hpke_x25519_sha256_chacha20poly1305", result="accepted"}` is the
+number of classical setups the floor would refuse: it says when the floor can
+be raised.
 
 ## No new steady-state tell
 

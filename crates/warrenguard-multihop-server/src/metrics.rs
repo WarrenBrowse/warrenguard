@@ -32,6 +32,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use warrenguard_multihop::KemSuite;
+
 use crate::datapath::RxCounters;
 
 /// The process-wide block. One exit process serves one listener, so a
@@ -966,6 +968,145 @@ impl SetupFreshnessSnapshot {
     }
 }
 
+/// What the exit did with a setup by the suite it was sealed with, the
+/// `result` label of `warren_exit_setup_seal_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetupSealResult {
+    /// The suite is at or above the exit's seal floor: the setup goes on to
+    /// freshness and admission.
+    Accepted,
+    /// The suite is below the exit's seal floor: the setup was refused with
+    /// the sealed `SetupRefused` seal-suite detail (or the refusal a legacy
+    /// request reads).
+    BelowFloor,
+}
+
+impl SetupSealResult {
+    const ALL: [Self; 2] = [Self::Accepted, Self::BelowFloor];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::BelowFloor => "below_floor",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Accepted => 0,
+            Self::BelowFloor => 1,
+        }
+    }
+}
+
+const SEAL_SUITES: usize = KemSuite::ALL.len();
+const SEAL_SERIES: usize = SEAL_SUITES * SetupSealResult::ALL.len();
+
+/// The series index of `(suite, result)`, suites in registry order. Every
+/// suite a setup can be sealed with is in [`KemSuite::ALL`].
+fn seal_series(suite: KemSuite, result: SetupSealResult) -> usize {
+    let suite_index = KemSuite::ALL
+        .iter()
+        .position(|s| *s == suite)
+        .unwrap_or(SEAL_SUITES - 1);
+    suite_index * SetupSealResult::ALL.len() + result.index()
+}
+
+/// Node-wide count of setups by the suite they were sealed with and what the
+/// seal floor made of them: `warren_exit_setup_seal_total{suite, result}`.
+/// The series an operator watches before raising the floor is
+/// `{suite="hpke_x25519_sha256_chacha20poly1305", result="accepted"}`: the classical
+/// `/v1` setups the floor would refuse.
+///
+/// Same privacy contract as every block here: counters only, never a key or a
+/// label naming a client.
+#[derive(Debug)]
+pub struct SetupSealMetrics {
+    counts: [AtomicU64; SEAL_SERIES],
+}
+
+static SETUP_SEAL: SetupSealMetrics = SetupSealMetrics::new();
+
+/// The process-wide setup seal block.
+#[must_use]
+pub fn setup_seal_metrics() -> &'static SetupSealMetrics {
+    &SETUP_SEAL
+}
+
+/// Point-in-time read of the process-wide setup seal block.
+#[must_use]
+pub fn setup_seal_snapshot() -> SetupSealSnapshot {
+    SETUP_SEAL.snapshot()
+}
+
+impl Default for SetupSealMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SetupSealMetrics {
+    /// A zeroed block.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            counts: [const { AtomicU64::new(0) }; SEAL_SERIES],
+        }
+    }
+
+    /// Counts one setup. Public so a deployer's exposition can be tested
+    /// against a block it filled itself.
+    pub fn record(&self, suite: KemSuite, result: SetupSealResult) {
+        self.counts[seal_series(suite, result)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reads every counter.
+    #[must_use]
+    pub fn snapshot(&self) -> SetupSealSnapshot {
+        SetupSealSnapshot {
+            counts: self.counts.each_ref().map(|a| a.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// A point-in-time view of [`SetupSealMetrics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupSealSnapshot {
+    counts: [u64; SEAL_SERIES],
+}
+
+impl Default for SetupSealSnapshot {
+    fn default() -> Self {
+        Self {
+            counts: [0; SEAL_SERIES],
+        }
+    }
+}
+
+impl SetupSealSnapshot {
+    /// `(suite, result, count)` for every series of
+    /// `warren_exit_setup_seal_total`, suites in registry order (weakest
+    /// first), `suite` the registry text id.
+    #[must_use]
+    pub fn by_suite_and_result(&self) -> [(&'static str, &'static str, u64); SEAL_SERIES] {
+        let mut out = [("", "", 0); SEAL_SERIES];
+        for suite in KemSuite::ALL {
+            for result in SetupSealResult::ALL {
+                let i = seal_series(suite, result);
+                out[i] = (suite.text_id(), result.label(), self.counts[i]);
+            }
+        }
+        out
+    }
+
+    /// One counter.
+    #[must_use]
+    pub fn count(&self, suite: KemSuite, result: SetupSealResult) -> u64 {
+        self.counts[seal_series(suite, result)]
+    }
+}
+
 /// How one setup was admitted or refused, by the kind of admission the client
 /// asked for: wallet-signed (`IpRequest`) or anonymous token (`IpRequestV7`).
 /// Route setups have their own block ([`RouteAdmissionMetrics`]).
@@ -1245,6 +1386,44 @@ mod tests {
                 "rekey_bound",
                 "rekey_ignored",
                 "restart_floor"
+            ]
+        );
+    }
+
+    #[test]
+    fn each_seal_suite_and_result_counts_under_its_own_labels() {
+        use warrenguard_multihop::KemSuite;
+        let block = SetupSealMetrics::new();
+        block.record(KemSuite::Dhkem, SetupSealResult::Accepted);
+        block.record(KemSuite::Dhkem, SetupSealResult::BelowFloor);
+        block.record(KemSuite::Dhkem, SetupSealResult::BelowFloor);
+        for _ in 0..3 {
+            block.record(KemSuite::XWing768, SetupSealResult::Accepted);
+        }
+        let snapshot = block.snapshot();
+        assert_eq!(
+            snapshot.count(KemSuite::Dhkem, SetupSealResult::Accepted),
+            1
+        );
+        assert_eq!(
+            snapshot.count(KemSuite::Dhkem, SetupSealResult::BelowFloor),
+            2
+        );
+        assert_eq!(
+            snapshot.count(KemSuite::XWing768, SetupSealResult::Accepted),
+            3
+        );
+        assert_eq!(
+            snapshot.count(KemSuite::XWing768, SetupSealResult::BelowFloor),
+            0
+        );
+        assert_eq!(
+            snapshot.by_suite_and_result(),
+            [
+                ("hpke_x25519_sha256_chacha20poly1305", "accepted", 1),
+                ("hpke_x25519_sha256_chacha20poly1305", "below_floor", 2),
+                ("xwing_sha256_chacha20poly1305", "accepted", 3),
+                ("xwing_sha256_chacha20poly1305", "below_floor", 0),
             ]
         );
     }

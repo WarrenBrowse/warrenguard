@@ -45,6 +45,10 @@ pub enum SetupRefusalCode {
     /// retention window and the request predates the restart). Not the
     /// account: another exit.
     Busy,
+    /// `4`: the setup was sealed with a suite below the exit's seal floor
+    /// (a classical `/v1` setup on an exit that requires the post-quantum
+    /// seal). The client must seal with a stronger suite: an update.
+    SealSuiteBelowFloor,
     /// A code this build does not know. Read as [`Self::Unspecified`].
     Other(u8),
 }
@@ -58,6 +62,7 @@ impl SetupRefusalCode {
             1 => Self::ClockSkew,
             2 => Self::Replayed,
             3 => Self::Busy,
+            4 => Self::SealSuiteBelowFloor,
             other => Self::Other(other),
         }
     }
@@ -70,6 +75,7 @@ impl SetupRefusalCode {
             Self::ClockSkew => 1,
             Self::Replayed => 2,
             Self::Busy => 3,
+            Self::SealSuiteBelowFloor => 4,
             Self::Other(code) => code,
         }
     }
@@ -82,6 +88,7 @@ impl SetupRefusalCode {
             Self::ClockSkew => "clock_skew",
             Self::Replayed => "replayed",
             Self::Busy => "busy",
+            Self::SealSuiteBelowFloor => "seal_suite",
             Self::Other(_) => "other",
         }
     }
@@ -110,10 +117,13 @@ mod tests {
             SetupRefusalCode::ClockSkew,
             SetupRefusalCode::Replayed,
             SetupRefusalCode::Busy,
+            SetupRefusalCode::SealSuiteBelowFloor,
         ] {
             assert_eq!(SetupRefusalCode::from_code(code.code()), code);
         }
         assert_eq!(SetupRefusalCode::Busy.code(), 3);
+        assert_eq!(SetupRefusalCode::SealSuiteBelowFloor.code(), 4);
+        assert_eq!(SetupRefusalCode::SealSuiteBelowFloor.as_str(), "seal_suite");
         assert_eq!(SetupRefusalCode::from_code(9), SetupRefusalCode::Other(9));
         assert_eq!(SetupRefusalCode::Other(9).code(), 9);
         assert_eq!(SetupRefusalCode::ClockSkew.as_str(), "clock_skew");
