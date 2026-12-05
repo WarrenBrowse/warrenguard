@@ -5,12 +5,16 @@
 //! and every implementation (this engine, the sibling-language SDKs) agrees on
 //! the numbers through the frozen `vectors/kem_suite_v1.json`.
 //!
-//! One module per registry family. Today it holds the key-encapsulation
-//! suites ([`kem`]); the signature registries take a sibling module of the
-//! same shape when they land, re-exported here the same way.
+//! One module per registry. Today it holds the key-encapsulation suites
+//! ([`kem`]) and the primitive families they rest on ([`family`]); the
+//! signature registries take a sibling module of the same shape when they
+//! land, re-exported here the same way. A consumer reads every length from
+//! the registry and never writes one as a constant.
 
 #![forbid(unsafe_code)]
 
+pub mod family;
 pub mod kem;
 
+pub use family::Family;
 pub use kem::{KemSuite, KemSuiteError};

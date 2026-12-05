@@ -14,16 +14,21 @@
 
 use thiserror::Error;
 
+use crate::Family;
+
 /// A key-encapsulation suite of the registry, ordered by strength (weakest
 /// first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 #[repr(u16)]
 pub enum KemSuite {
-    /// `0x0001`: DHKEM(X25519, HKDF-SHA256), the classical `/v1` seal.
+    /// `0x0001`, `hpke_x25519_sha256_chacha20poly1305`: the classical `/v1`
+    /// seal, HPKE with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and
+    /// ChaCha20-Poly1305.
     Dhkem = 0x0001,
-    /// `0x0002`: X-Wing (X25519 + ML-KEM-768), the post-quantum hybrid `/v2`
-    /// seal.
+    /// `0x0002`, `xwing_sha256_chacha20poly1305`: the post-quantum hybrid
+    /// `/v2` seal, X-Wing (X25519 + ML-KEM-768), HKDF-SHA256 over the shared
+    /// secret and ChaCha20-Poly1305.
     XWing768 = 0x0002,
 }
 
@@ -56,13 +61,44 @@ impl KemSuite {
         self as u16
     }
 
-    /// The stable text id, also the label value of any metric that counts by
+    /// The stable text id (lowercase with underscores), carried by JSON
+    /// documents and files, and the label value of any metric that counts by
     /// suite.
     #[must_use]
     pub const fn text_id(self) -> &'static str {
         match self {
-            Self::Dhkem => "dhkem-x25519-hkdf-sha256",
-            Self::XWing768 => "xwing-mlkem768-x25519",
+            Self::Dhkem => "hpke_x25519_sha256_chacha20poly1305",
+            Self::XWing768 => "xwing_sha256_chacha20poly1305",
+        }
+    }
+
+    /// The primitive families the suite rests on, the post-quantum one first.
+    #[must_use]
+    pub const fn families(self) -> &'static [Family] {
+        match self {
+            Self::Dhkem => &[Family::Curve25519],
+            Self::XWing768 => &[Family::ModuleLattices, Family::Curve25519],
+        }
+    }
+
+    /// Length in bytes of a recipient public key of the suite (for X-Wing,
+    /// the ML-KEM-768 encapsulation key and the X25519 key together).
+    #[must_use]
+    pub const fn public_key_len(self) -> usize {
+        match self {
+            Self::Dhkem => 32,
+            Self::XWing768 => 1184 + 32,
+        }
+    }
+
+    /// Length in bytes of the ciphertext that establishes a session (for
+    /// X-Wing, the ML-KEM-768 ciphertext and the X25519 encapsulated key
+    /// together).
+    #[must_use]
+    pub const fn ciphertext_len(self) -> usize {
+        match self {
+            Self::Dhkem => 32,
+            Self::XWing768 => 1088 + 32,
         }
     }
 

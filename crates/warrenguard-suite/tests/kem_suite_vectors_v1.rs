@@ -3,7 +3,7 @@
 //! a failure means a registry entry moved.
 
 use serde::Deserialize;
-use warrenguard_suite::{KemSuite, KemSuiteError};
+use warrenguard_suite::{Family, KemSuite, KemSuiteError};
 
 #[derive(Deserialize)]
 struct File {
@@ -18,6 +18,9 @@ struct Entry {
     id: u16,
     text_id: Option<String>,
     status: String,
+    families: Option<Vec<String>>,
+    public_key_len: Option<usize>,
+    ciphertext_len: Option<usize>,
     frame_version: Option<u8>,
 }
 
@@ -44,6 +47,20 @@ fn every_registry_entry_matches_the_corpus() {
                 assert_eq!(suite.id(), entry.id);
                 assert_eq!(Some(suite.text_id()), entry.text_id.as_deref());
                 assert_eq!(Some(suite.frame_version()), entry.frame_version);
+                assert_eq!(Some(suite.public_key_len()), entry.public_key_len);
+                assert_eq!(Some(suite.ciphertext_len()), entry.ciphertext_len);
+                let families: Vec<&str> = suite.families().iter().map(|f| f.text_id()).collect();
+                let expected: Vec<&str> = entry
+                    .families
+                    .as_deref()
+                    .expect("an implemented suite names its families")
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(families, expected, "families of {}", entry.id);
+                for family in suite.families() {
+                    assert_eq!(Family::from_text_id(family.text_id()), Some(*family));
+                }
                 implemented.push(suite);
             }
             "reserved" => {
