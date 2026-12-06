@@ -38,7 +38,8 @@ pub struct FallbackPolicy {
     /// retried over TCP and the TCP dial is never constructed.
     pub tcp_fallback_enabled: bool,
     /// Overall deadline for the UDP handshake before it is abandoned (when
-    /// armed, the TCP carrier may already be racing alongside it).
+    /// armed, the TCP carrier may already be racing alongside it). The carrier
+    /// arm is abandoned after the same time, counted from its own start.
     pub udp_handshake_timeout: Duration,
     /// Head start the UDP handshake gets before the armed TCP carrier is dialled
     /// in parallel. A UDP success or failure inside this window is handled
@@ -91,7 +92,8 @@ pub enum FallbackError {
     /// fallback is disabled.
     #[error("UDP handshake timed out and the TCP fallback is disabled")]
     UdpTimedOutFallbackDisabled,
-    /// The carrier was armed, UDP failed, and the TCP path also failed.
+    /// The carrier was armed, UDP failed, and the TCP path also failed or did
+    /// not answer inside its deadline.
     #[error("UDP failed and the TCP fallback also failed")]
     TcpFallbackFailed(#[source] io::Error),
 }
@@ -106,12 +108,14 @@ pub enum FallbackError {
 /// race, the first successful handshake is returned and the loser's future is
 /// dropped, cancelling its in-flight dial. A UDP success at any point wins over a
 /// still-pending TCP dial. The UDP arm keeps the overall
-/// [`FallbackPolicy::udp_handshake_timeout`] deadline.
+/// [`FallbackPolicy::udp_handshake_timeout`] deadline, and the carrier arm the
+/// same one counted from the moment it is dialled, so the race ends within
+/// the race delay plus that deadline whatever the node answers.
 ///
 /// # Errors
 /// [`FallbackError`], distinguishing UDP-timeout vs UDP-error when disarmed, and
 /// [`FallbackError::TcpFallbackFailed`] when the armed carrier (and any UDP
-/// attempt) failed.
+/// attempt) failed or did not answer inside its deadline.
 pub async fn connect_with_fallback<C, U, T, TFut>(
     policy: &FallbackPolicy,
     udp: U,
@@ -130,6 +134,20 @@ where
             Err(_elapsed) => Err(FallbackError::UdpTimedOutFallbackDisabled),
         };
     }
+
+    // The carrier arm keeps the UDP arm's deadline, counted from the moment it
+    // is dialled. A TCP connect to an address that answers nothing otherwise
+    // waits out the kernel's own timeout (over a minute), and the caller's
+    // failover stays on this node for as long.
+    let carrier_deadline = policy.udp_handshake_timeout;
+    let tcp = move || {
+        let dial = tcp();
+        async move {
+            tokio::time::timeout(carrier_deadline, dial)
+                .await
+                .unwrap_or_else(|_elapsed| Err(io::Error::from(io::ErrorKind::TimedOut)))
+        }
+    };
 
     let udp = tokio::time::timeout(policy.udp_handshake_timeout, udp);
     tokio::pin!(udp);
@@ -462,6 +480,69 @@ mod tests {
         })
         .await;
         assert!(matches!(result, Err(FallbackError::TcpFallbackFailed(_))));
+    }
+
+    /// Armed, and the node answers on neither carrier (a firewall that drops
+    /// both in silence): the carrier arm ends at the UDP arm's deadline,
+    /// counted from the moment it was dialled, so the race is over and the
+    /// caller can dial another node. A TCP connect to a silent address
+    /// otherwise waits out the kernel's own timeout, over a minute, and a
+    /// failover stays on that node for as long.
+    #[tokio::test(start_paused = true)]
+    async fn armed_a_carrier_that_never_answers_ends_the_race_at_its_deadline() {
+        let policy = FallbackPolicy::enabled();
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(600),
+            connect_with_fallback(&policy, udp_never(), pending::<io::Result<u8>>),
+        )
+        .await
+        .expect("the race ends on its own");
+        let elapsed = start.elapsed();
+        let Err(FallbackError::TcpFallbackFailed(error)) = result else {
+            panic!("no arm answered, so the race fails");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let bound = policy.tcp_race_delay + policy.udp_handshake_timeout;
+        assert!(
+            elapsed >= bound && elapsed < bound + Duration::from_millis(100),
+            "the carrier gets the UDP deadline from its own start (got {elapsed:?})"
+        );
+    }
+
+    /// Armed: the UDP dial fails inside the head start, so the carrier runs
+    /// alone. It is bounded there too.
+    #[tokio::test(start_paused = true)]
+    async fn armed_a_carrier_dialled_after_an_early_udp_error_is_bounded_too() {
+        let policy = FallbackPolicy::enabled();
+        let udp = async { Err::<u8, _>(io::Error::from(io::ErrorKind::ConnectionRefused)) };
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(600),
+            connect_with_fallback(&policy, udp, pending::<io::Result<u8>>),
+        )
+        .await
+        .expect("the race ends on its own");
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(FallbackError::TcpFallbackFailed(_))));
+        assert!(
+            elapsed >= policy.udp_handshake_timeout
+                && elapsed < policy.udp_handshake_timeout + Duration::from_millis(100),
+            "got {elapsed:?}"
+        );
+    }
+
+    /// A carrier that answers inside its deadline is untouched by it: slower
+    /// than the UDP deadline's remainder, faster than its own.
+    #[tokio::test(start_paused = true)]
+    async fn armed_a_slow_carrier_inside_its_deadline_still_wins() {
+        let policy = FallbackPolicy::enabled();
+        let result = connect_with_fallback(&policy, udp_never(), || async {
+            tokio::time::sleep(Duration::from_millis(4900)).await;
+            Ok::<u8, io::Error>(42)
+        })
+        .await;
+        assert_eq!(result.expect("the carrier answered in time"), 42);
     }
 
     #[tokio::test(start_paused = true)]
