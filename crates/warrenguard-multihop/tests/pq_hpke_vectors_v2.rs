@@ -16,8 +16,8 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use warrenguard_multihop::{
     ExitDescriptorSigned, ExitId, KemSuite, PqClientSession, PqExitSession,
-    XWingRecipientSecretKey, encode_frame_v2, exit_descriptor_signing_payload_pq,
-    negotiate_seal_suite, verify_exit_descriptor_pq,
+    XWingRecipientSecretKey, encode_frame_v2, exit_descriptor_signing_payload_pq, exit_seal_offer,
+    negotiate_seal_suite, signed_exit_seal_key, verify_exit_descriptor_pq,
 };
 
 #[derive(Deserialize)]
@@ -219,4 +219,47 @@ fn pq_descriptor_signing_payload_and_signature_are_frozen() {
         negotiate_seal_suite(&op_pub, &descriptor, KemSuite::XWing768).expect("negotiate"),
         KemSuite::XWing768
     );
+}
+
+/// One rule reads an exit's seal offer: for the frozen descriptor and each way
+/// it can lose its key (stripped, truncated, altered after signing, read under
+/// another operator), the offer read from the key the signature covers picks
+/// the suite the negotiation picks, at every floor.
+#[test]
+fn the_offer_read_from_verified_keys_agrees_with_the_negotiation_on_every_descriptor_vector() {
+    let v = load();
+    let descriptor: ExitDescriptorSigned =
+        serde_json::from_str(&v.exit_descriptor_pq.descriptor_json).expect("descriptor json");
+    let operator = VerifyingKey::from_bytes(&h32(&v.exit_descriptor_pq.operational_pubkey_hex))
+        .expect("op pubkey");
+    let other_operator = SigningKey::from_bytes(&[0x43; 32]).verifying_key();
+
+    let mut stripped = descriptor.clone();
+    stripped.exit_mlkem768_pubkey = None;
+    let mut truncated = descriptor.clone();
+    if let Some(key) = truncated.exit_mlkem768_pubkey.as_mut() {
+        key.pop();
+    }
+    let mut altered = descriptor.clone();
+    if let Some(key) = altered.exit_mlkem768_pubkey.as_mut() {
+        key[0] ^= 0x01;
+    }
+    let cases = [
+        (operator, descriptor.clone()),
+        (operator, stripped),
+        (operator, truncated),
+        (operator, altered),
+        (other_operator, descriptor),
+    ];
+
+    for (case, (operator, descriptor)) in cases.iter().enumerate() {
+        let offer = exit_seal_offer(signed_exit_seal_key(operator, descriptor).as_deref());
+        for floor in KemSuite::ALL {
+            assert_eq!(
+                KemSuite::strongest_offered_at_or_above(floor, offer.iter().copied()),
+                negotiate_seal_suite(operator, descriptor, floor).ok(),
+                "case {case} at the {floor:?} floor"
+            );
+        }
+    }
 }

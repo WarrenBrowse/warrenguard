@@ -166,7 +166,7 @@ async fn connect(
             &exit.relay,
             exit.exit_id,
             &exit.x25519_pub,
-            &exit.mlkem_ek,
+            Some(&exit.mlkem_ek),
             warrenguard_multihop::KemSuite::XWing768,
             &op,
             &client_key,

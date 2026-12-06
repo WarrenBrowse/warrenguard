@@ -1890,7 +1890,7 @@ impl MultiHopSupervisor {
                 &target.relay,
                 target.exit_id,
                 &target.exit_x25519_multihop_pubkey,
-                mlkem768_ek,
+                Some(mlkem768_ek),
                 config.min_suite,
                 &config.operational_pubkey,
                 &config.client_signing,
@@ -3190,35 +3190,20 @@ fn secondary_bind_addr(primary: std::net::SocketAddr) -> std::net::SocketAddr {
 }
 
 /// The ML-KEM key to seal the session with, `None` for the classical seal,
-/// or the refusal when no suite the target offers reaches `min_suite`. The
-/// target offers the classical suite through its X25519 key, and X-Wing when
-/// it carries an ML-KEM key and this build has the `pq-hpke` feature.
+/// or the refusal when no suite the target offers, among those this build
+/// seals, reaches `min_suite`. The offer is the engine's single reading of
+/// the target's key ([`warrenguard_multihop::exit_seal_offer`]), so a key
+/// that does not decode is refused under every floor.
 fn dial_seal(target: &CircuitTarget, min_suite: KemSuite) -> Result<Option<&[u8]>, MultiHopError> {
-    let pq_key = pq_dial_key(target);
-    let offered = [Some(KemSuite::Dhkem), pq_key.map(|_| KemSuite::XWing768)];
-    match KemSuite::strongest_offered_at_or_above(min_suite, offered.into_iter().flatten()) {
+    let key = target.exit_mlkem768_pubkey.as_deref();
+    let sealable = warrenguard_multihop::exit_seal_offer(key)
+        .into_iter()
+        .filter(|suite| cfg!(feature = "pq-hpke") || *suite == KemSuite::Dhkem);
+    match KemSuite::strongest_offered_at_or_above(min_suite, sealable) {
         None => Err(MultiHopError::PostQuantumUnavailable),
         Some(KemSuite::Dhkem) => Ok(None),
-        Some(_) => Ok(pq_key),
+        Some(_) => Ok(key),
     }
-}
-
-/// The exit ML-KEM key to seal a dial with, or `None` for the classical seal.
-/// Empty key material counts as absent so an exit that publishes no PQ
-/// descriptor keeps the classical `/v1` session (inert on the wire until a
-/// fleet PQ flip).
-#[cfg(feature = "pq-hpke")]
-fn pq_dial_key(target: &CircuitTarget) -> Option<&[u8]> {
-    target
-        .exit_mlkem768_pubkey
-        .as_deref()
-        .filter(|key| !key.is_empty())
-}
-
-/// A build without the post-quantum seal offers no ML-KEM key to dial with.
-#[cfg(not(feature = "pq-hpke"))]
-fn pq_dial_key(_target: &CircuitTarget) -> Option<&[u8]> {
-    None
 }
 
 /// Sampling cadence of the dead-path watch.
@@ -3521,29 +3506,24 @@ mod tests {
         assert!(!pre_swap_allows(Some(&hung), ()).await);
     }
 
-    #[cfg(feature = "pq-hpke")]
+    /// A key that is present and does not decode, empty included, is never
+    /// read as an absent one: the classical floor refuses it as well, and the
+    /// consumer reselects another exit.
     #[test]
-    fn supervisor_prefers_pq_seal_only_with_a_non_empty_exit_mlkem_key() {
+    fn a_malformed_post_quantum_key_is_refused_under_a_classical_floor() {
         use warrenguard_multihop::MLKEM768_ENCAPS_KEY_LEN;
 
-        // No PQ descriptor: the target carries no key and the dial stays
-        // classical, byte-identical to today (the de-risk property).
-        let classical = CircuitTarget::from_config(&dummy_config());
-        assert!(classical.exit_mlkem768_pubkey.is_none());
-        assert!(pq_dial_key(&classical).is_none());
-
-        // An advertised-but-empty key must NOT force the PQ seal.
-        let mut empty = classical.clone();
-        empty.exit_mlkem768_pubkey = Some(Vec::new());
-        assert!(pq_dial_key(&empty).is_none());
-
-        // A real ML-KEM key threads through `from_config` and selects PQ.
-        let mut cfg = dummy_config();
-        let key = vec![7u8; MLKEM768_ENCAPS_KEY_LEN];
-        cfg.exit_mlkem768_pubkey = Some(key.clone());
-        let pq = CircuitTarget::from_config(&cfg);
-        assert_eq!(pq.exit_mlkem768_pubkey.as_deref(), Some(key.as_slice()));
-        assert_eq!(pq_dial_key(&pq), Some(key.as_slice()));
+        for key in [Vec::new(), vec![7u8; MLKEM768_ENCAPS_KEY_LEN - 1]] {
+            let mut cfg = dummy_config();
+            cfg.exit_mlkem768_pubkey = Some(key);
+            let target = CircuitTarget::from_config(&cfg);
+            for floor in KemSuite::ALL {
+                assert!(matches!(
+                    dial_seal(&target, floor),
+                    Err(MultiHopError::PostQuantumUnavailable)
+                ));
+            }
+        }
     }
 
     /// With an X-Wing floor, an exit that offers no ML-KEM key is never dialled

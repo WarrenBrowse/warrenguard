@@ -363,7 +363,7 @@ pub(crate) async fn spawn_loopback_multihop_pq(exit_id: ExitId) -> LoopbackMulti
             client_conn,
             exit_id,
             &exit_x25519_pubkey,
-            &mlkem_ek,
+            Some(&mlkem_ek),
             warrenguard_multihop::KemSuite::XWing768,
             None,
         )

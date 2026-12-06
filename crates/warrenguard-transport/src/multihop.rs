@@ -1048,10 +1048,7 @@ impl MultiHopClient {
     /// ([`warren_transport_config_client_with_gso`]) so the QUIC/TLS
     /// fingerprint is unchanged, then dials the PQ hybrid HPKE session.
     /// `mlkem768_ek` and `min_suite` carry the same meaning as in
-    /// [`Self::connect_with_transport_config_pq`]: a bad ML-KEM key fails
-    /// closed under a [`KemSuite::XWing768`] floor, and falls back to the
-    /// classical `/v1` session over the same `exit_x25519_multihop_pubkey`
-    /// under a [`KemSuite::Dhkem`] one.
+    /// [`Self::connect_with_transport_config_pq`].
     ///
     /// # Errors
     ///
@@ -1062,7 +1059,7 @@ impl MultiHopClient {
         relay: &RelayDescriptorSigned,
         exit_id: ExitId,
         exit_x25519_multihop_pubkey: &[u8; 32],
-        mlkem768_ek: &[u8],
+        mlkem768_ek: Option<&[u8]>,
         min_suite: KemSuite,
         operational_pubkey: &VerifyingKey,
         client_signing_key: &SigningKey,
@@ -1143,28 +1140,23 @@ impl MultiHopClient {
 
     /// PQ (`/v2` X-Wing) twin of [`Self::connect_with_transport_config`].
     ///
-    /// `mlkem768_ek` is the exit's raw ML-KEM-768 encapsulation key material
-    /// (`warrenguard_multihop::MLKEM768_ENCAPS_KEY_LEN` bytes) read from its
-    /// PQ-signed descriptor, typically via
-    /// [`warrenguard_multihop::negotiate_seal_suite`]. `min_suite` decides
-    /// the failure mode when `mlkem768_ek` does not parse: above
-    /// [`KemSuite::Dhkem`] it fails closed (anti-downgrade); at
-    /// [`KemSuite::Dhkem`] it falls back to the classical `/v1` session over
-    /// the same `exit_x25519_multihop_pubkey`. See
-    /// [`Self::from_established_connection_pq`] for the exact rule.
+    /// `mlkem768_ek` is the exit's ML-KEM-768 encapsulation key read from its
+    /// PQ-signed descriptor (typically through
+    /// [`warrenguard_multihop::signed_exit_seal_key`]), `None` when it
+    /// publishes none. See [`Self::from_established_connection_pq`] for how
+    /// it and `min_suite` pick the seal.
     ///
     /// # Errors
     ///
-    /// Same as [`Self::connect_with_transport_config`], plus
-    /// [`MultiHopError::Session`] wrapping the ML-KEM key-length failure
-    /// when `min_suite` is above [`KemSuite::Dhkem`].
+    /// Same as [`Self::connect_with_transport_config`], plus those of
+    /// [`Self::from_established_connection_pq`].
     #[cfg(feature = "pq-hpke")]
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_with_transport_config_pq(
         relay: &RelayDescriptorSigned,
         exit_id: ExitId,
         exit_x25519_multihop_pubkey: &[u8; 32],
-        mlkem768_ek: &[u8],
+        mlkem768_ek: Option<&[u8]>,
         min_suite: KemSuite,
         operational_pubkey: &VerifyingKey,
         _client_signing_key: &SigningKey,
@@ -1666,30 +1658,29 @@ impl MultiHopClient {
 
     /// PQ (`/v2` X-Wing) twin of [`Self::from_established_connection`].
     ///
-    /// `mlkem768_ek` is the exit's raw ML-KEM-768 encapsulation key material;
-    /// `exit_x25519_multihop_pubkey` doubles as the X-Wing recipient's X25519
-    /// half (the same key `/v1` uses as its HPKE recipient). Building the
-    /// X-Wing recipient from `mlkem768_ek` can fail (wrong length, or an
-    /// empty slice for an exit with no PQ key at all):
-    /// - a `min_suite` above [`KemSuite::Dhkem`] propagates that failure
-    ///   (anti-downgrade: falling back silently would let a middlebox strip
-    ///   PQ from a client whose floor is post-quantum).
-    /// - a [`KemSuite::Dhkem`] floor falls back to the classical `/v1`
-    ///   session over `exit_x25519_multihop_pubkey`, exactly as
-    ///   [`Self::from_established_connection`] would have built it.
+    /// `mlkem768_ek` is the exit's ML-KEM-768 encapsulation key, `None` when
+    /// it publishes none; `exit_x25519_multihop_pubkey` doubles as the X-Wing
+    /// recipient's X25519 half (the same key `/v1` uses as its HPKE
+    /// recipient). The seal is the strongest suite the exit offers
+    /// ([`warrenguard_multihop::exit_seal_offer`]) at or above `min_suite`:
+    /// X-Wing when the key decodes, the classical `/v1` session (as
+    /// [`Self::from_established_connection`] builds it) only when the key is
+    /// absent and the floor is [`KemSuite::Dhkem`]. A key that is present and
+    /// does not decode, empty included, offers nothing and is refused under
+    /// every floor.
     ///
     /// # Errors
     ///
-    /// [`MultiHopError::Session`] if `min_suite` is above
-    /// [`KemSuite::Dhkem`] and `mlkem768_ek` fails to parse, or if building
-    /// the selected HPKE session fails.
+    /// [`MultiHopError::PostQuantumUnavailable`] when no suite the exit
+    /// offers reaches `min_suite`, and [`MultiHopError::Session`] when
+    /// building the selected HPKE session fails.
     #[cfg(feature = "pq-hpke")]
     pub fn from_established_connection_pq(
         endpoint: Endpoint,
         conn: Connection,
         exit_id: ExitId,
         exit_x25519_multihop_pubkey: &[u8; 32],
-        mlkem768_ek: &[u8],
+        mlkem768_ek: Option<&[u8]>,
         min_suite: KemSuite,
         relay_auth_pubkey: Option<WarrenPubkey>,
     ) -> Result<Self, MultiHopError> {
@@ -3525,20 +3516,26 @@ fn compose_setup_request(
 /// exposed crate-wide (not just to this file's own `mod tests`) so the
 /// shared loopback helper in `crate::test_support` can reach it.
 /// The X-Wing recipient to seal with, `None` for the classical `/v1`
-/// fallback, or the refusal: a key that does not parse (wrong length, or
-/// empty for an exit with no PQ key) falls back only when `min_suite` allows
-/// the classical suite, since a silent fallback under a post-quantum floor
-/// would let a middlebox strip PQ.
+/// session, or the refusal when no suite the exit offers reaches
+/// `min_suite`. The offer is the engine's single reading of the key
+/// ([`warrenguard_multihop::exit_seal_offer`]): only an absent key leaves the
+/// classical suite alone, and a key that does not decode offers nothing.
 #[cfg(feature = "pq-hpke")]
 fn pq_recipient_or_classical(
-    mlkem768_ek: &[u8],
+    mlkem768_ek: Option<&[u8]>,
     exit_x25519_multihop_pubkey: &[u8; 32],
     min_suite: KemSuite,
 ) -> Result<Option<XWingRecipientPublicKey>, MultiHopError> {
-    match XWingRecipientPublicKey::from_descriptor_bytes(mlkem768_ek, exit_x25519_multihop_pubkey) {
-        Ok(recipient) => Ok(Some(recipient)),
-        Err(e) if min_suite > KemSuite::Dhkem => Err(MultiHopError::Session(e)),
-        Err(_) => Ok(None),
+    let offer = warrenguard_multihop::exit_seal_offer(mlkem768_ek);
+    match KemSuite::strongest_offered_at_or_above(min_suite, offer) {
+        None => Err(MultiHopError::PostQuantumUnavailable),
+        Some(KemSuite::Dhkem) => Ok(None),
+        Some(_) => mlkem768_ek
+            .map(|key| {
+                XWingRecipientPublicKey::from_descriptor_bytes(key, exit_x25519_multihop_pubkey)
+            })
+            .transpose()
+            .map_err(MultiHopError::Session),
     }
 }
 
@@ -3565,25 +3562,29 @@ pub(crate) fn client_pq_setup_material_for_test(client: &MultiHopClient) -> ([u8
 
 #[cfg(test)]
 mod tests {
-    /// A key that does not parse is a refusal under a post-quantum floor,
-    /// never a silent `/v1` session, and the classical fallback under a
-    /// classical one.
+    /// Only an absent key seals classically, and only under a classical
+    /// floor. A key that is present and does not decode, empty included, is
+    /// refused under every floor, never read as an absent one.
     #[cfg(feature = "pq-hpke")]
     #[test]
-    fn a_malformed_mlkem_key_falls_back_only_under_a_classical_floor() {
+    fn a_malformed_post_quantum_key_is_refused_under_a_classical_floor() {
         let x25519 = [0x09; 32];
         let truncated = vec![7u8; warrenguard_multihop::MLKEM768_ENCAPS_KEY_LEN - 1];
+        for key in [truncated.as_slice(), &[]] {
+            for floor in KemSuite::ALL {
+                assert!(matches!(
+                    pq_recipient_or_classical(Some(key), &x25519, floor),
+                    Err(MultiHopError::PostQuantumUnavailable)
+                ));
+            }
+        }
         assert!(matches!(
-            pq_recipient_or_classical(&truncated, &x25519, KemSuite::XWing768),
-            Err(MultiHopError::Session(_))
-        ));
-        assert!(matches!(
-            pq_recipient_or_classical(&truncated, &x25519, KemSuite::Dhkem),
+            pq_recipient_or_classical(None, &x25519, KemSuite::Dhkem),
             Ok(None)
         ));
         assert!(matches!(
-            pq_recipient_or_classical(&[], &x25519, KemSuite::XWing768),
-            Err(MultiHopError::Session(_))
+            pq_recipient_or_classical(None, &x25519, KemSuite::XWing768),
+            Err(MultiHopError::PostQuantumUnavailable)
         ));
     }
 

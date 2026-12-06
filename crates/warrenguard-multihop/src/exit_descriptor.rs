@@ -399,13 +399,28 @@ pub fn negotiate_seal_suite(
     descriptor: &ExitDescriptorSigned,
     min_suite: KemSuite,
 ) -> Result<KemSuite, ExitPkiError> {
-    let pq_offered = verify_exit_descriptor_pq(operational_pubkey, descriptor).is_ok();
-    let offered = [
-        Some(KemSuite::Dhkem),
-        pq_offered.then_some(KemSuite::XWing768),
-    ];
-    KemSuite::strongest_offered_at_or_above(min_suite, offered.into_iter().flatten())
-        .ok_or(ExitPkiError::PqDowngrade)
+    let offer = exit_seal_offer(signed_exit_seal_key(operational_pubkey, descriptor).as_deref());
+    KemSuite::strongest_offered_at_or_above(min_suite, offer).ok_or(ExitPkiError::PqDowngrade)
+}
+
+/// The seal suites an exit offers, strongest first, read from its verified
+/// ML-KEM key (`None` when it publishes none).
+///
+/// Every exit offers [`KemSuite::Dhkem`] through its signed X25519 key, and
+/// [`KemSuite::XWing768`] before it when it carries an ML-KEM key. A key that
+/// is present and fails its decoder, empty included, is never read as an
+/// absent one: the exit then offers nothing, so no floor seals to it, the
+/// classical floor included. Whether this build can seal a suite is the
+/// dialler's concern.
+#[must_use]
+pub fn exit_seal_offer(exit_mlkem768_pubkey: Option<&[u8]>) -> Vec<KemSuite> {
+    match exit_mlkem768_pubkey {
+        None => vec![KemSuite::Dhkem],
+        Some(key) if key.len() == MLKEM768_ENCAPS_KEY_LEN => {
+            vec![KemSuite::XWing768, KemSuite::Dhkem]
+        }
+        Some(_) => Vec::new(),
+    }
 }
 
 /// The exit's post-quantum seal key, when the operational signature covers
@@ -872,6 +887,33 @@ mod tests {
             signed_exit_seal_key(&other_operator.verifying_key(), &classical),
             None
         );
+    }
+
+    #[test]
+    fn an_exit_offers_xwing_with_a_decodable_key_and_the_classical_seal_alone_without_one() {
+        assert_eq!(
+            exit_seal_offer(Some(&dummy_mlkem_ek())),
+            vec![KemSuite::XWing768, KemSuite::Dhkem]
+        );
+        assert_eq!(exit_seal_offer(None), vec![KemSuite::Dhkem]);
+    }
+
+    /// A key that is present and fails its decoder is never read as an absent
+    /// key: the exit offers nothing, so even a classical floor refuses it.
+    #[test]
+    fn a_malformed_post_quantum_key_is_no_offer_and_no_fallback() {
+        for key in [
+            Vec::new(),
+            vec![7u8; MLKEM768_ENCAPS_KEY_LEN - 1],
+            vec![7u8; MLKEM768_ENCAPS_KEY_LEN + 1],
+        ] {
+            let offer = exit_seal_offer(Some(&key));
+            assert_eq!(offer, Vec::new(), "a {}-byte key", key.len());
+            assert_eq!(
+                KemSuite::strongest_offered_at_or_above(KemSuite::Dhkem, offer),
+                None
+            );
+        }
     }
 
     /// Anti-downgrade: a client whose floor is X-Wing against an exit with no
