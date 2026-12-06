@@ -52,7 +52,7 @@ use warrenguard_socket_bypass::SocketBypass;
 use warrenguard_tcp_fallback::tls::connect_cover_tls;
 use warrenguard_tcp_fallback::{
     CarrierFirstAttempt, FallbackPolicy, TcpCarrierSocket, build_carrier_client_endpoint,
-    connect_carrier_first, connect_with_fallback,
+    connect_carrier_first, connect_with_fallback_then_udp_again,
 };
 use warrenguard_tls::{
     WarrenTlsError, channel_binding, default_crypto_provider, make_client_config,
@@ -1564,6 +1564,10 @@ impl MultiHopClient {
         // dial, `true` for the TLS-over-TCP carrier, so the caller can cap the
         // carrier session's inner MTU (its DPLPMTUD is off, see `over_carrier`).
         let udp_server_name = server_name.clone();
+        // The same bound socket serves the one extra UDP handshake that follows
+        // a late carrier win (see `connect_with_fallback_then_udp_again`).
+        let again_endpoint = endpoint.clone();
+        let again_server_name = server_name.clone();
         let udp = async {
             let conn = endpoint
                 .connect(target, &udp_server_name)
@@ -1571,6 +1575,14 @@ impl MultiHopClient {
                 .await
                 .map_err(|_| std::io::Error::other("udp quic handshake failed"))?;
             Ok::<(Endpoint, Connection, bool), std::io::Error>((endpoint, conn, false))
+        };
+        let udp_again = || async move {
+            let conn = again_endpoint
+                .connect(target, &again_server_name)
+                .map_err(|_| std::io::Error::other("udp quic connect setup failed"))?
+                .await
+                .map_err(|_| std::io::Error::other("udp quic handshake failed"))?;
+            Ok::<(Endpoint, Connection, bool), std::io::Error>((again_endpoint, conn, false))
         };
         let tcp = || async move {
             let (carrier_ep, conn) = Self::dial_carrier_once(
@@ -1590,12 +1602,14 @@ impl MultiHopClient {
         // UDP handshake against the TCP carrier, with the parallel-dial head
         // start taken from `WARREN_TCP_FALLBACK_RACE_MS`. A UDP-hostile network
         // then connects in ~race-delay + one TCP RTT instead of stalling out the
-        // full UDP deadline first.
+        // full UDP deadline first. A carrier that wins only after the UDP
+        // deadline is a network that was silent, not one hostile to UDP, and
+        // UDP is asked once more before the session is left on the carrier.
         let policy = FallbackPolicy {
             tcp_race_delay: warrenguard_config::knobs::tcp_fallback_race_delay(),
             ..FallbackPolicy::enabled()
         };
-        connect_with_fallback(&policy, udp, tcp)
+        connect_with_fallback_then_udp_again(&policy, udp, tcp, udp_again, |dialed| dialed.2)
             .await
             .map_err(|source| MultiHopError::TcpFallback(std::io::Error::other(source)))
     }
@@ -4660,6 +4674,176 @@ mod tests {
         );
 
         drop(client);
+        relay_accept.abort();
+        term_task.abort();
+    }
+
+    /// A network silent past the UDP deadline (a laptop that slept, an outage)
+    /// that then answers both transports again: the carrier's connect, still in
+    /// flight, lands first, as a retried SYN does at the end of a real gap. The
+    /// session must ride UDP all the same, since nothing blocks UDP; on the
+    /// carrier it would keep the fixed start MTU for its whole life.
+    #[tokio::test]
+    async fn a_relay_silent_past_the_udp_deadline_is_dialled_back_on_udp_once_it_answers() {
+        use std::net::Ipv4Addr;
+
+        use ed25519_dalek::Signer;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::net::{TcpListener, UdpSocket};
+        use warrenguard_multihop::relay_descriptor_signing_payload;
+        use warrenguard_multihop::test_support::{derive_exit_keypair, pubkey_to_bytes};
+        use warrenguard_tcp_fallback::tls::cover_tls_acceptor;
+        use warrenguard_tcp_fallback::{DialPreference, terminate_carrier};
+        use warrenguard_transport_core::warren_transport_config_client_multihop_with_gso;
+
+        // Past the race's UDP deadline (5 s), so the UDP arm has given up, and
+        // inside the carrier's own (the UDP deadline counted from the carrier's
+        // dial, 400 ms in), so the carrier still wins.
+        let gap = Duration::from_millis(5_200);
+
+        let cover_domain = "cover.warrenguard.test";
+        let (ca_der, leaf_der, leaf_key_der) = mint_cover_ca_and_leaf(cover_domain);
+        let transport = warren_transport_config_client_multihop_with_gso(false);
+
+        let inner_chain = vec![CertificateDer::from(leaf_der.clone())];
+        let inner_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der.clone()));
+        let mut relay_server_cfg = warrenguard_tls::make_server_config_x509(
+            inner_chain,
+            inner_key,
+            default_crypto_provider(),
+            &[ALPN_H3],
+        )
+        .expect("inner relay x509 server config");
+        relay_server_cfg.transport_config(transport.clone());
+        let relay_ep = Endpoint::server(relay_server_cfg, (Ipv4Addr::LOCALHOST, 0).into())
+            .expect("inner relay quinn server binds");
+        let dispatcher = relay_ep.local_addr().expect("inner relay addr");
+        let accept_ep = relay_ep.clone();
+        let relay_accept = tokio::spawn(async move {
+            while let Some(incoming) = accept_ep.accept().await {
+                if let Ok(conn) = incoming.await {
+                    tokio::spawn(async move { conn.closed().await });
+                }
+            }
+        });
+
+        let opens_at = tokio::time::Instant::now() + gap;
+
+        // The descriptor's UDP endpoint: drops every datagram until the gap
+        // ends, then forwards both ways between the client and the relay.
+        let front = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("gap front binds"),
+        );
+        let front_addr = front.local_addr().expect("gap front addr");
+        let back = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("gap back binds"),
+        );
+        let client_addr: Arc<std::sync::Mutex<Option<SocketAddr>>> = Arc::default();
+        let (up_front, up_back, up_client) = (
+            Arc::clone(&front),
+            Arc::clone(&back),
+            Arc::clone(&client_addr),
+        );
+        let upstream = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_535];
+            while let Ok((n, from)) = up_front.recv_from(&mut buf).await {
+                if tokio::time::Instant::now() < opens_at {
+                    continue;
+                }
+                *up_client.lock().expect("client addr lock") = Some(from);
+                let _ = up_back.send_to(&buf[..n], dispatcher).await;
+            }
+        });
+        let (down_front, down_back, down_client) = (
+            Arc::clone(&front),
+            Arc::clone(&back),
+            Arc::clone(&client_addr),
+        );
+        let downstream = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_535];
+            while let Ok(n) = down_back.recv(&mut buf).await {
+                let to = *down_client.lock().expect("client addr lock");
+                if let Some(to) = to {
+                    let _ = down_front.send_to(&buf[..n], to).await;
+                }
+            }
+        });
+
+        // The carrier: its TCP connect is in flight during the gap and its
+        // handshake completes the moment the gap ends.
+        let cover_chain = vec![CertificateDer::from(leaf_der)];
+        let cover_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der));
+        let cover_server_cfg = Arc::new(
+            warrenguard_tls::build_server_rustls_config_x509(
+                cover_chain,
+                cover_key,
+                default_crypto_provider(),
+                crate::tcp_fallback::COVER_TCP_ALPN,
+            )
+            .expect("cover-TLS server config"),
+        );
+        let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("carrier TCP listener binds");
+        let carrier_addr = tcp_listener.local_addr().expect("carrier TCP addr");
+        let term_task = tokio::spawn(async move {
+            tokio::time::sleep_until(opens_at).await;
+            if let Ok((tcp, _peer)) = tcp_listener.accept().await
+                && let Ok(tls) = cover_tls_acceptor(cover_server_cfg).accept(tcp).await
+            {
+                let _ = terminate_carrier(tls, dispatcher).await;
+            }
+        });
+
+        arm_test_carrier(vec![ca_der], carrier_addr);
+        crate::udp_hostility::tests::force_preference(Some(DialPreference::Race));
+
+        let operational = SigningKey::from_bytes(&[0x42; 32]);
+        let relay_id = [0xAD; 16];
+        let relay_pubkey = [0x13u8; 32];
+        let signature = operational
+            .sign(&relay_descriptor_signing_payload(&relay_id, &relay_pubkey))
+            .to_bytes();
+        let relay = RelayDescriptorSigned {
+            relay_id,
+            relay_ed25519_pubkey: relay_pubkey,
+            endpoint: front_addr,
+            endpoint_v6: None,
+            cover_domain: Some(cover_domain.to_owned()),
+            tcp_fallback: true,
+            signature,
+        };
+
+        let (_exit_priv, exit_pub) = derive_exit_keypair(&[0x99; 32]);
+        let exit_x25519 = pubkey_to_bytes(&exit_pub);
+        let client_signing = SigningKey::from_bytes(&[0x88; 32]);
+
+        let client = MultiHopClient::connect_with_transport_config(
+            &relay,
+            ExitId::from_bytes([0u8; 16]),
+            &exit_x25519,
+            &operational.verifying_key(),
+            &client_signing,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            transport,
+            None,
+        )
+        .await
+        .expect("the dial completes once the gap ends");
+        crate::udp_hostility::tests::force_preference(None);
+
+        assert!(
+            !client.is_over_carrier(),
+            "the network answers UDP again after the gap: the session must not stay on the carrier"
+        );
+
+        drop(client);
+        upstream.abort();
+        downstream.abort();
         relay_accept.abort();
         term_task.abort();
     }

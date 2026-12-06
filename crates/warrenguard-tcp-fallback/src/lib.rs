@@ -62,6 +62,7 @@ pub mod hostility;
 mod policy;
 mod terminator;
 pub mod tls;
+mod udp_again;
 
 pub use activation::{
     CarrierFirstAttempt, DEFAULT_TCP_FALLBACK_RACE, DEFAULT_UDP_HANDSHAKE_TIMEOUT, FallbackError,
@@ -71,6 +72,7 @@ pub use client::{TcpCarrierSocket, build_carrier_client_endpoint};
 pub use hostility::{Carrier, DialPreference, SessionEnd, UdpHostilityTracker};
 pub use policy::{COVER_TCP_ALPN, COVER_TCP_PORT, CoverTls, resolve_fallback_policy};
 pub use terminator::{TerminatorConfig, serve_carrier, terminate_carrier};
+pub use udp_again::{UDP_AGAIN_BUDGET, connect_with_fallback_then_udp_again};
 
 use thiserror::Error;
 
