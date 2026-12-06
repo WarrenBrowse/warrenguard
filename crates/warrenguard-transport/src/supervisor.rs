@@ -102,7 +102,10 @@ pub type PathRttObserver = Arc<dyn Fn([u8; 32], u32) + Send + Sync>;
 /// session establishment to obtain the session's token stack, once more when
 /// the exit asks the session to refresh its lease at an epoch change (at most
 /// once per ask, which the exit repeats every renewal round while the lease
-/// stays stale), and once when an anchor registration needs a token. Each setup
+/// stays stale), and once when an anchor registration needs a token. Under
+/// [`SessionAdmission::TokensOnly`] it is asked before the dial, so a session
+/// with no token never dials, and asked again only when a dial cycle that kept
+/// failing outlived the stack's re-presentation window. Each setup
 /// request presents ONE token of it, under either [`SessionAdmission`]: an exit
 /// shown several serials of one holder could link every other session
 /// presenting one of them. The primary and all its bonded secondaries present
@@ -149,9 +152,10 @@ pub enum SessionAdmission {
     /// every token the exit refuses, is never set up:
     /// [`MultiHopSupervisor::run`] returns
     /// [`MultiHopError::NoSessionToken`], and no request naming the wallet is
-    /// ever built, for the primary or any bonded secondary. For a session that
-    /// must not be linkable to the account at the exit it lands on. The
-    /// default.
+    /// ever built, for the primary or any bonded secondary. A session with no
+    /// token is not even dialled: the provider is asked before the dial. For a
+    /// session that must not be linkable to the account at the exit it lands
+    /// on. The default.
     #[default]
     TokensOnly,
     /// A route session admitted against the main session's anchor: every
@@ -1181,7 +1185,8 @@ impl MultiHopSupervisor {
         let mut dead_path_escalation = DeadPathEscalation::default();
         let mut redial = self.config.backoff.forever();
         // A token stack part-way through its refusal retries, re-presented by
-        // the next dial instead of a fresh stack from the provider.
+        // the next dial instead of a fresh stack from the provider; for a
+        // tokens-only session, also the stack taken before the dial.
         let mut retrying_tokens: Option<TokenStack> = None;
         // Consecutive `anchor unknown` refusals of a route session, reset by
         // every published session.
@@ -1223,7 +1228,7 @@ impl MultiHopSupervisor {
                     );
                     return Ok(());
                 }
-                result = self.connect_with_unbounded_retry(&mut redial) => result?,
+                result = self.connect_with_unbounded_retry(&mut redial, &mut retrying_tokens) => result?,
             };
             let primary = Arc::new(client);
 
@@ -1909,17 +1914,16 @@ impl MultiHopSupervisor {
     }
 
     /// The anonymous v7 token stack for ONE session. With no provider wired,
-    /// or an empty stack from it (no token available this epoch), the default
-    /// admission falls back to v6 (`Ok(None)`) rather than fail closed, and
-    /// [`SessionAdmission::TokensOnly`] fails with
-    /// [`NoSessionTokenCause::Empty`]. Called once per session establishment;
-    /// the token the primary is admitted with also admits every bonded
-    /// secondary, so they share one serial and one sticky IP.
+    /// or an empty stack from it (no token available this epoch),
+    /// [`SessionAdmission::TokensOrWallet`] falls back to v6 (`Ok(None)`)
+    /// rather than fail closed, and [`SessionAdmission::TokensOnly`] fails
+    /// with [`NoSessionTokenCause::Empty`]. Called once per session
+    /// establishment; the token the primary is admitted with also admits every
+    /// bonded secondary, so they share one serial and one sticky IP.
     ///
-    /// Selection happens after the dial on purpose: the provider POPS tokens,
-    /// so asking before a dial that then fails or is torn down would lose them.
-    /// A tokens-only session with an empty provider therefore still completes
-    /// one handshake before giving up, and sends no setup request.
+    /// A tokens-only session asks before its dial
+    /// ([`Self::take_tokens_before_dial`]), so one with no token never dials;
+    /// the other admissions ask after it.
     fn select_session_tokens(&self) -> Result<Option<TokenStack>, MultiHopError> {
         // A route session presents no token: never pop one for it.
         if self.admission.route().is_some() {
@@ -1949,6 +1953,25 @@ impl MultiHopSupervisor {
             Some(stack) => Ok(Some(stack)),
             None => self.select_session_tokens(),
         }
+    }
+
+    /// Under [`SessionAdmission::TokensOnly`], takes into `stack` the stack
+    /// the next dial will present, before that dial: a session that holds no
+    /// token cannot be set up, so it must not show the exit, nor anyone on
+    /// the path, the client's address for nothing. A stack already in `stack`
+    /// is kept while recent ([`Self::tokens_for_attempt`]), so a dial that
+    /// fails leaves the next one the same lead and asks the provider nothing.
+    /// The other admissions dial first and take their stack after, unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`MultiHopError::NoSessionToken`] ([`NoSessionTokenCause::Empty`])
+    /// when the provider has no token, or none is wired.
+    fn take_tokens_before_dial(&self, stack: &mut Option<TokenStack>) -> Result<(), MultiHopError> {
+        if self.admission == SessionAdmission::TokensOnly {
+            *stack = self.tokens_for_attempt(stack.take())?;
+        }
+        Ok(())
     }
 
     /// Run the primary's reliable setup-stream round-trip, bounded by
@@ -2505,6 +2528,11 @@ impl MultiHopSupervisor {
         // stack's next token instead of popping a fresh stack.
         let mut retrying_tokens: Option<TokenStack> = None;
         loop {
+            let fresh_stack = retrying_tokens.is_none();
+            if let Err(error) = self.take_tokens_before_dial(&mut retrying_tokens) {
+                tracing::warn!(%error, "overlap has no session token; keeping the current session without dialling");
+                return None;
+            }
             let primary = match self.connect_once(&target).await {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
@@ -2517,7 +2545,6 @@ impl MultiHopSupervisor {
             };
             // One token stack for this whole session; the admitted token also
             // admits the secondaries.
-            let fresh_stack = retrying_tokens.is_none();
             let mut session_tokens = match self.tokens_for_attempt(retrying_tokens.take()) {
                 Ok(stack) => stack,
                 Err(error) => {
@@ -2895,9 +2922,15 @@ impl MultiHopSupervisor {
     /// retarget comes back to an exit already found below the floor. A build
     /// without the `pq-hpke` feature is below the floor on every exit, so
     /// there the error ends the cycle at once, with nothing reported.
+    ///
+    /// A tokens-only session takes the stack each attempt will present into
+    /// `tokens` before it dials ([`Self::take_tokens_before_dial`]), after the
+    /// backoff delay, and ends the cycle with
+    /// [`MultiHopError::NoSessionToken`] instead of dialling when it has none.
     async fn connect_with_unbounded_retry(
         &self,
         redial: &mut JitterBackoff,
+        tokens: &mut Option<TokenStack>,
     ) -> Result<(MultiHopClient, CircuitTarget), MultiHopError> {
         let mut attempt_count = 0u64;
         let mut unroutable: Vec<[u8; 16]> = Vec::new();
@@ -2915,6 +2948,14 @@ impl MultiHopSupervisor {
                 }
             }
             attempt_count = attempt_count.saturating_add(1);
+            if let Err(error) = self.take_tokens_before_dial(tokens) {
+                tracing::warn!(
+                    %error,
+                    attempt = attempt_count,
+                    "tokens-only session has no token; not dialling"
+                );
+                return Err(error);
+            }
             let target = self.current_target();
             match self.connect_once(&target).await {
                 Ok(client) => return Ok((client, target)),
@@ -6572,11 +6613,56 @@ mod run_tests {
         .expect("a session is published")
     }
 
+    /// A UDP forwarder in front of `upstream` that counts every datagram the
+    /// client sends it, so a test sees a dial whether or not its handshake
+    /// completes.
+    async fn spawn_counting_forwarder(
+        upstream: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("forwarder binds"),
+        );
+        let addr = socket.local_addr().expect("forwarder addr");
+        let from_client = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn({
+            let from_client = from_client.clone();
+            async move {
+                let mut buf = vec![0u8; 65_535];
+                let mut client: Option<std::net::SocketAddr> = None;
+                loop {
+                    let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                        return;
+                    };
+                    if from == upstream {
+                        if let Some(client) = client {
+                            let _ = socket.send_to(&buf[..n], client).await;
+                        }
+                    } else {
+                        from_client.fetch_add(1, Ordering::Relaxed);
+                        client = Some(from);
+                        let _ = socket.send_to(&buf[..n], upstream).await;
+                    }
+                }
+            }
+        });
+        (addr, from_client)
+    }
+
     #[tokio::test]
-    async fn tokens_only_with_no_token_fails_typed_and_never_sends_a_setup_request() {
+    async fn tokens_only_with_no_token_fails_typed_and_never_dials() {
         let operational_key = SigningKey::from_bytes(&[0x61; 32]);
         let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x71; 16]));
+        let (forwarder, datagrams) = spawn_counting_forwarder(exit.relay.endpoint).await;
         let mut config = config_with_fake_exit(&exit, &operational_key);
+        // The descriptor signature covers the relay id and key, never the
+        // endpoint, so a dial would go through the forwarder verbatim.
+        config.relay = Arc::new(RelayDescriptorSigned {
+            endpoint: forwarder,
+            endpoint_v6: None,
+            ..(*exit.relay).clone()
+        });
         let (provider, calls) = provider_of(Vec::new());
         config.session_token_provider = Some(provider);
         let (supervisor, _rx) = wallet_admitted(config);
@@ -6595,6 +6681,12 @@ mod run_tests {
             "got {result:?}"
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            datagrams.load(Ordering::Relaxed),
+            0,
+            "a session with no token must not send the relay a single datagram"
+        );
+        assert_eq!(exit.accepted.load(Ordering::Relaxed), 0);
         assert!(
             exit.setup_requests.lock().is_empty(),
             "no setup request of any kind may leave: {:?}",
@@ -7431,7 +7523,7 @@ mod run_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_tokens_only_overlap_without_a_token_keeps_the_current_session() {
+    async fn a_tokens_only_overlap_without_a_token_dials_nothing_and_keeps_the_current_session() {
         let operational_key = SigningKey::from_bytes(&[0x6A; 32]);
         let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x7A; 16]));
         let mut config = config_with_fake_exit(&exit, &operational_key);
@@ -7454,6 +7546,11 @@ mod run_tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         assert_eq!(*exit.setup_requests.lock(), vec![presented(&[1])]);
+        assert_eq!(
+            exit.accepted.load(Ordering::Relaxed),
+            1,
+            "only the serving session's connection: an overlap with no token never dials"
+        );
         let published = rx.borrow().clone().expect("a session is still published");
         assert!(
             Arc::ptr_eq(&published, &serving),
@@ -7463,6 +7560,99 @@ mod run_tests {
         drop(serving);
         drop(rx);
         drop(handle);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tokens_only_stack_taken_before_refused_dials_leads_the_dial_that_gets_through() {
+        // The stack is taken before the first dial; the refused dials keep it
+        // and keep the backoff between them, and the one that gets through
+        // presents its lead, with no second stack asked of the provider.
+        let operational_key = SigningKey::from_bytes(&[0x6B; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x7B; 16]));
+        refuse_handshakes(&exit);
+        let refused_at = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        config.backoff = TEST_BACKOFF;
+        let observer: DialRefusedObserver = Arc::new({
+            let refused_at = refused_at.clone();
+            move |_: multihop::DialRefusedHop, _: [u8; 16], _: [u8; 16]| {
+                refused_at
+                    .lock()
+                    .expect("refusals lock")
+                    .push(Instant::now());
+            }
+        });
+        config.on_dial_refused = Some(observer);
+        let (provider, calls) = provider_of(vec![vec![v7_token(1)], vec![v7_token(2)]]);
+        config.session_token_provider = Some(provider);
+        let (supervisor, mut rx) = wallet_admitted(config);
+        let supervisor = supervisor.with_session_admission(SessionAdmission::TokensOnly);
+        let task = tokio::spawn(supervisor.run());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while refused_at.lock().expect("refusals lock").len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the supervisor keeps redialling a refusing relay");
+        exit.refuse_handshake.store(false, Ordering::Relaxed);
+        let bundle = first_session(&mut rx).await;
+
+        assert_eq!(*exit.setup_requests.lock(), vec![presented(&[1])]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let gaps: Vec<Duration> = refused_at
+            .lock()
+            .expect("refusals lock")
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect();
+        assert!(
+            gaps.iter().all(|gap| *gap >= TEST_BACKOFF_FLOOR),
+            "every redial waits for the backoff, got {gaps:?}"
+        );
+        drop(bundle);
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn a_token_that_arrives_after_a_tokenless_run_lets_the_next_run_dial() {
+        let operational_key = SigningKey::from_bytes(&[0x6C; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x7C; 16]));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        let (provider, calls) = provider_of(vec![Vec::new(), vec![v7_token(1)]]);
+        config.session_token_provider = Some(provider);
+        let tokens_only = |config: SupervisorConfig| {
+            let (supervisor, rx) = wallet_admitted(config);
+            (
+                supervisor.with_session_admission(SessionAdmission::TokensOnly),
+                rx,
+            )
+        };
+
+        let (tokenless, _rx) = tokens_only(config.clone());
+        let result = tokio::time::timeout(Duration::from_secs(5), tokenless.run())
+            .await
+            .expect("a run with no token stops");
+        assert!(
+            matches!(
+                result,
+                Err(MultiHopError::NoSessionToken(NoSessionTokenCause::Empty))
+            ),
+            "got {result:?}"
+        );
+        assert_eq!(exit.accepted.load(Ordering::Relaxed), 0);
+
+        let (refilled, mut rx) = tokens_only(config);
+        let task = tokio::spawn(refilled.run());
+        let bundle = first_session(&mut rx).await;
+
+        assert_eq!(*exit.setup_requests.lock(), vec![presented(&[1])]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        drop(bundle);
+        drop(rx);
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
 }
