@@ -88,7 +88,7 @@ pub fn seed_from_mnemonic(mnemonic: &str) -> Result<Zeroizing<[u8; 32]>, Mnemoni
 /// phrase of any valid BIP39 length, so a wallet keeps the phrase it was
 /// created with; only what a new wallet draws follows this value.
 #[cfg(feature = "bip39")]
-pub const NEW_WALLET_PHRASE_WORDS: usize = 12;
+pub const NEW_WALLET_PHRASE_WORDS: usize = 24;
 
 // The app's restore screens open at 12 and 24 words only, so a wallet drawn
 // at 15, 18 or 21 could not be typed back into them.
@@ -440,6 +440,25 @@ mod tests {
             m.split_whitespace().count(),
             NEW_WALLET_PHRASE_WORDS,
             "a missing file gets the phrase a new wallet draws"
+        );
+    }
+
+    #[test]
+    fn a_new_wallet_draws_twenty_four_words() {
+        assert_eq!(new_wallet_mnemonic().split_whitespace().count(), 24);
+    }
+
+    #[test]
+    fn a_twelve_word_phrase_still_opens_its_wallet() {
+        // A wallet created at 12 words, here or on another network, keeps
+        // its phrase: the reader takes it whatever a new wallet draws.
+        let twelve = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+        let seed = seed_from_mnemonic(twelve).expect("a 12-word phrase reads");
+
+        assert_eq!(
+            hex::encode(*seed),
+            "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1"
         );
     }
 
