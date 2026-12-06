@@ -33,7 +33,7 @@ use warrenguard_transport_core::PacketDevice;
 use warrenguard_transport_core::ip_parse::{
     PoolRefusal, SpoofRefusal, TunnelPool, classify_destination, classify_source,
 };
-use warrenguard_transport_core::{build_frag_needed, clamp_syn_mss, is_tcp_syn};
+use warrenguard_transport_core::{clamp_syn_mss, downlink_frag_needed, is_tcp_syn};
 
 /// Bound on each connection's downlink channel. Full ⇒ the router drops
 /// (TCP retransmits); sized for a burst without unbounded memory growth.
@@ -280,12 +280,7 @@ pub fn adapt_inner_for_budget(packet: &mut [u8], budget: u16) -> Option<Vec<u8>>
     if packet.len() <= usize::from(budget) {
         return None;
     }
-    build_frag_needed(
-        packet,
-        budget,
-        warrenguard_config::TUNNEL_GATEWAY_IP,
-        warrenguard_config::TUNNEL_GATEWAY_IPV6,
-    )
+    downlink_frag_needed(packet, budget)
 }
 
 /// Counter whose rate-limited log fires on the first hit and then every
@@ -1806,6 +1801,7 @@ pub(crate) mod tests {
         pkt[0] = 0x45;
         pkt[9] = 17; // UDP: irrelevant to the too-large path
         pkt[12..16].copy_from_slice(&[93, 184, 216, 34]);
+        pkt[16..20].copy_from_slice(&[10, 66, 12, 34]);
         let icmp =
             adapt_inner_for_budget(&mut pkt, 1200).expect("oversized packet must be reflected");
         assert_eq!(icmp[0] >> 4, 4);
@@ -1816,6 +1812,62 @@ pub(crate) mod tests {
             u16::from_be_bytes([icmp[26], icmp[27]]),
             1200,
             "next-hop MTU echoes the live budget"
+        );
+    }
+
+    #[test]
+    fn adapt_inner_for_budget_reflects_from_the_address_the_packet_was_going_to() {
+        // The exit writes the reflection into its TUN for the kernel to
+        // forward, and the tunnel gateway is the exit's own address on that
+        // device: a packet arriving there from it is a martian the kernel
+        // drops. The client's tunnel address is a peer on the device.
+        let mut pkt = vec![0u8; 1300];
+        pkt[0] = 0x45;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[93, 184, 216, 34]);
+        pkt[16..20].copy_from_slice(&[10, 66, 12, 34]);
+        let icmp =
+            adapt_inner_for_budget(&mut pkt, 1200).expect("oversized packet must be reflected");
+        assert_eq!(
+            &icmp[12..16],
+            &[10, 66, 12, 34],
+            "sourced from the dropped packet's destination"
+        );
+        assert_eq!(
+            &icmp[16..20],
+            &[93, 184, 216, 34],
+            "sent to the dropped packet's source"
+        );
+        assert_eq!(
+            warrenguard_transport_core::internet_checksum(0, &icmp[..20]),
+            0,
+            "IP checksum valid"
+        );
+    }
+
+    #[test]
+    fn adapt_inner_for_budget_reflects_packet_too_big_from_the_v6_address_the_packet_was_going_to()
+    {
+        let server = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x34);
+        let client = std::net::Ipv6Addr::new(0xfdcc, 0xf, 1, 0, 0, 0, 0x12, 0x34);
+        let mut pkt = vec![0u8; 1300];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&1260u16.to_be_bytes());
+        pkt[6] = 17;
+        pkt[8..24].copy_from_slice(&server.octets());
+        pkt[24..40].copy_from_slice(&client.octets());
+        let icmp =
+            adapt_inner_for_budget(&mut pkt, 1200).expect("oversized packet must be reflected");
+        assert_eq!(icmp[40], 2, "packet too big");
+        assert_eq!(
+            &icmp[8..24],
+            &client.octets(),
+            "sourced from the dropped packet's destination"
+        );
+        assert_eq!(
+            &icmp[24..40],
+            &server.octets(),
+            "sent to the dropped packet's source"
         );
     }
 

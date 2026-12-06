@@ -7,8 +7,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use proptest::prelude::*;
 use warrenguard_transport_core::flow_hash_5tuple;
 use warrenguard_transport_core::inner_mtu::{
-    build_frag_needed, clamp_downlink_syn, clamp_syn_mss, clamp_uplink_syn, is_tcp_syn,
-    uplink_frag_needed,
+    build_frag_needed, clamp_downlink_syn, clamp_syn_mss, clamp_uplink_syn, downlink_frag_needed,
+    is_tcp_syn, uplink_frag_needed,
 };
 use warrenguard_transport_core::ip_parse::{
     TunnelPool, classify_destination, classify_source, extract_dst_ipv4, extract_dst_ipv6,
@@ -46,6 +46,7 @@ proptest! {
         let _ = clamp_uplink_syn(&mut pkt.clone(), budget);
         let _ = clamp_downlink_syn(&mut pkt.clone(), budget);
         let _ = uplink_frag_needed(&pkt, budget);
+        let _ = downlink_frag_needed(&pkt, budget);
         let _ = build_frag_needed(&pkt, budget, GATEWAY_V4, GATEWAY_V6);
     }
 

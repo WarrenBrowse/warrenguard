@@ -312,6 +312,41 @@ pub fn uplink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
     )
 }
 
+/// [`build_frag_needed`] preconfigured for the exit downlink: the reflected
+/// ICMP error is sourced from the address the dropped packet was going to,
+/// the client's tunnel address, and carries the live transmit `budget` as the
+/// next-hop MTU. Returns `None` as [`build_frag_needed`] does, and for a
+/// packet whose destination is not a unicast address.
+///
+/// The exit writes the reflection into its TUN for the kernel to forward to
+/// the origin server, and the tunnel gateway is the exit's own address on
+/// that device: Linux drops an IPv4 packet that arrives on a device from an
+/// address the host owns (a "martian source"), so a gateway-sourced
+/// reflection never left an exit. The address the packet was going to is a
+/// peer on the device.
+#[must_use]
+pub fn downlink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    match dropped.first().map(|b| b >> 4) {
+        Some(4) => {
+            let dst = Ipv4Addr::from(<[u8; 4]>::try_from(dropped.get(16..20)?).ok()?);
+            if dst.is_multicast() || dst.is_broadcast() || dst.is_unspecified() || dst.is_loopback()
+            {
+                return None;
+            }
+            build_frag_needed(dropped, budget, dst, Ipv6Addr::UNSPECIFIED)
+        }
+        Some(6) => {
+            let dst = Ipv6Addr::from(<[u8; 16]>::try_from(dropped.get(24..40)?).ok()?);
+            if dst.is_multicast() || dst.is_unspecified() || dst.is_loopback() {
+                return None;
+            }
+            build_frag_needed(dropped, budget, Ipv4Addr::UNSPECIFIED, dst)
+        }
+        _ => None,
+    }
+}
+
 /// True when the packet is an ICMP/ICMPv6 *error* message, about which no
 /// further ICMP error may be generated (RFC 1122 / RFC 4443 loop guard).
 pub(crate) fn is_icmp_error(pkt: &[u8]) -> bool {
@@ -337,7 +372,9 @@ pub(crate) fn is_icmp_error(pkt: &[u8]) -> bool {
 /// The caller writes the result into its TUN: on the client the local
 /// stack lowers its per-destination PMTU; on the exit the packet traverses
 /// the kernel forward+NAT path (conntrack marks it `related` and rewrites
-/// the embedded quote) toward the origin server.
+/// the embedded quote) toward the origin server, which is why the exit
+/// goes through [`downlink_frag_needed`] and never sources it from an
+/// address of its own.
 #[must_use]
 pub fn build_frag_needed(
     dropped: &[u8],
@@ -858,6 +895,43 @@ mod tests {
         seed += (ptb.len() - 40) as u32;
         seed += 58;
         assert_eq!(internet_checksum(seed, &ptb[40..]), 0);
+    }
+
+    #[test]
+    fn downlink_ptb_comes_from_the_address_the_dropped_packet_was_going_to() {
+        let dropped = v4_syn(&linux_syn_options(1460), 0x02);
+        let ptb = downlink_frag_needed(&dropped, 1076).expect("ptb");
+        assert_eq!(&ptb[12..16], &dropped[16..20], "src = dropped dst");
+        assert_eq!(&ptb[16..20], &dropped[12..16], "dst = dropped src");
+        assert_eq!(u16::from_be_bytes([ptb[26], ptb[27]]), 1076, "next-hop MTU");
+        assert_eq!(&ptb[28..48], &dropped[..20], "quotes the dropped header");
+        assert_eq!(internet_checksum(0, &ptb[..20]), 0, "IP checksum valid");
+        assert_eq!(internet_checksum(0, &ptb[20..]), 0, "ICMP checksum valid");
+
+        let dropped6 = v6_syn(&linux_syn_options(1440), 0x02);
+        let ptb6 = downlink_frag_needed(&dropped6, 1076).expect("ptb v6");
+        assert_eq!(&ptb6[8..24], &dropped6[24..40], "src = dropped dst");
+        assert_eq!(&ptb6[24..40], &dropped6[8..24], "dst = dropped src");
+        assert_eq!(ptb6[40], 2, "packet too big");
+        let mut seed: u32 = 0;
+        for w in ptb6[8..40].chunks_exact(2) {
+            seed += u32::from(u16::from_be_bytes([w[0], w[1]]));
+        }
+        seed += (ptb6.len() - 40) as u32;
+        seed += 58;
+        assert_eq!(internet_checksum(seed, &ptb6[40..]), 0, "ICMPv6 checksum");
+    }
+
+    #[test]
+    fn downlink_ptb_is_never_sourced_from_a_non_unicast_destination() {
+        let mut mcast = v4_syn(&linux_syn_options(1460), 0x02);
+        mcast[16..20].copy_from_slice(&[224, 0, 0, 1]);
+        assert!(downlink_frag_needed(&mcast, 1076).is_none());
+        let mut mcast6 = v6_syn(&linux_syn_options(1440), 0x02);
+        mcast6[24] = 0xff;
+        assert!(downlink_frag_needed(&mcast6, 1076).is_none());
+        assert!(downlink_frag_needed(&[0x45; 12], 1076).is_none());
+        assert!(downlink_frag_needed(&[], 1076).is_none());
     }
 
     #[test]
