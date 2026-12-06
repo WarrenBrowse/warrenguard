@@ -308,6 +308,90 @@ impl RateLimited {
     }
 }
 
+/// How long the exit stays silent about a flow after reflecting an error
+/// about it. One error is all a sender needs, and the packets of that flow
+/// already in flight when the budget dropped follow the first within
+/// milliseconds. A sender the error never reached sends its packet again no
+/// sooner than its retransmission timer (200 ms at the least on Linux), and
+/// is answered again.
+const REFLECTION_REPEAT: Duration = Duration::from_millis(100);
+
+/// Errors one session's downlink may reflect in a second, all flows together.
+const REFLECTIONS_PER_SECOND: u32 = 64;
+
+/// Bounds the frag-needed errors one session's downlink reflects toward the
+/// origin servers: one per flow and [`REFLECTION_REPEAT`], under
+/// [`REFLECTIONS_PER_SECOND`] for the session. When the budget drops under a
+/// bulk download every packet in flight is over it at once, several hundred
+/// of them, and an error for each would be a burst of ICMP at one server that
+/// tells it nothing after the first.
+pub(crate) struct ReflectionGate {
+    /// Flows answered within the last [`REFLECTION_REPEAT`], and when. The
+    /// session's ceiling bounds its length to two seconds' worth.
+    recent: Vec<(u64, Instant)>,
+    second_started: Option<Instant>,
+    in_this_second: u32,
+    sent: u64,
+}
+
+impl ReflectionGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            recent: Vec::new(),
+            second_started: None,
+            in_this_second: 0,
+            sent: 0,
+        }
+    }
+
+    /// Whether an error about `dropped` may leave at `now`, counting it as
+    /// sent when it may.
+    pub(crate) fn admits(&mut self, dropped: &[u8], now: Instant) -> bool {
+        let flow = reflection_flow(dropped);
+        self.recent
+            .retain(|(_, at)| now.saturating_duration_since(*at) < REFLECTION_REPEAT);
+        if self.recent.iter().any(|(answered, _)| *answered == flow) {
+            return false;
+        }
+        if self
+            .second_started
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1))
+        {
+            self.second_started = Some(now);
+            self.in_this_second = 0;
+        }
+        if self.in_this_second >= REFLECTIONS_PER_SECOND {
+            return false;
+        }
+        self.in_this_second += 1;
+        self.sent += 1;
+        self.recent.push((flow, now));
+        true
+    }
+
+    /// Errors reflected so far.
+    pub(crate) const fn sent(&self) -> u64 {
+        self.sent
+    }
+}
+
+/// The flow an error about `dropped` is counted against: its ports when it
+/// carries some, else its two addresses, so that two port-less exchanges
+/// (ICMP echo, ESP, GRE) with different servers do not wait on each other.
+fn reflection_flow(dropped: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    canonical_flow_key(dropped).unwrap_or_else(|| {
+        let addresses = match dropped.first().map(|b| b >> 4) {
+            Some(4) => dropped.get(12..20),
+            Some(6) => dropped.get(8..40),
+            _ => None,
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        addresses.hash(&mut hasher);
+        hasher.finish()
+    })
+}
+
 /// The anchor registration a main session sent as an uplink datagram.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AnchorRequestFrame {
@@ -1013,7 +1097,8 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
     conn: &Connection,
     tun: &T,
     frame_overhead: usize,
-    reflected: &mut RateLimited,
+    over_budget: &mut RateLimited,
+    reflections: &mut ReflectionGate,
     label: &'static str,
 ) -> ControlFlow<(), Option<Vec<u8>>> {
     let Some(mut packet) = down_rx.recv().await else {
@@ -1029,15 +1114,17 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
     // Reject/clamp before sealing: see `adapt_inner_for_budget`.
     let budget = inner_budget(conn.max_datagram_size(), frame_overhead);
     if let Some(ptb) = adapt_inner_for_budget(&mut packet, budget) {
-        if reflected.hit() {
+        let reflect = reflections.admits(&packet, Instant::now());
+        if over_budget.hit() {
             tracing::warn!(
-                mtu_reflected = reflected.count(),
+                over_budget = over_budget.count(),
+                mtu_reflected = reflections.sent(),
                 budget,
                 pump = label,
                 "tx_task: packet exceeds downlink budget, reflecting frag-needed instead of sealing"
             );
         }
-        if let Err(e) = tun.send(&ptb).await {
+        if reflect && let Err(e) = tun.send(&ptb).await {
             tracing::trace!(error = %e, pump = label, "tx_task: frag-needed reflection tun write failed");
         }
         return ControlFlow::Continue(None);
@@ -1868,6 +1955,99 @@ pub(crate) mod tests {
             &icmp[24..40],
             &server.octets(),
             "sent to the dropped packet's source"
+        );
+    }
+
+    /// A downlink packet of one TCP flow from an origin server to a client.
+    fn downlink_of_flow(client_port: u16) -> Vec<u8> {
+        ipv4_tcp_full(
+            Ipv4Addr::new(93, 184, 216, 34),
+            Ipv4Addr::new(10, 66, 12, 34),
+            443,
+            client_port,
+        )
+    }
+
+    /// A downlink packet without ports (protocol 50, ESP) from `server`.
+    fn downlink_without_ports(server: Ipv4Addr) -> Vec<u8> {
+        let mut p = ipv4_tcp_full(server, Ipv4Addr::new(10, 66, 12, 34), 0, 0);
+        p[9] = 50;
+        p
+    }
+
+    #[test]
+    fn reflection_gate_answers_a_burst_on_one_flow_once() {
+        // What a bulk download looks like when the budget drops under it:
+        // every packet in flight is over it, within a few milliseconds.
+        let mut gate = ReflectionGate::new();
+        let start = Instant::now();
+        let packet = downlink_of_flow(51_000);
+        assert!(gate.admits(&packet, start), "the first packet is answered");
+        for i in 1..640 {
+            assert!(
+                !gate.admits(&packet, start + Duration::from_micros(i * 30)),
+                "packet {i} of the same flow must not be answered again"
+            );
+        }
+        assert_eq!(gate.sent(), 1);
+    }
+
+    #[test]
+    fn reflection_gate_answers_a_second_flow_of_the_session_at_once() {
+        let mut gate = ReflectionGate::new();
+        let now = Instant::now();
+        assert!(gate.admits(&downlink_of_flow(51_000), now));
+        assert!(
+            gate.admits(&downlink_of_flow(51_001), now),
+            "another flow has not had its error yet"
+        );
+        assert_eq!(gate.sent(), 2);
+    }
+
+    #[test]
+    fn reflection_gate_tells_port_less_flows_apart_by_their_addresses() {
+        let mut gate = ReflectionGate::new();
+        let now = Instant::now();
+        let one = downlink_without_ports(Ipv4Addr::new(93, 184, 216, 34));
+        let other = downlink_without_ports(Ipv4Addr::new(198, 51, 100, 7));
+        assert!(gate.admits(&one, now));
+        assert!(!gate.admits(&one, now), "the same exchange waits");
+        assert!(gate.admits(&other, now), "another server is answered");
+    }
+
+    #[test]
+    fn reflection_gate_answers_a_flow_again_once_its_interval_has_passed() {
+        // The sender's retransmission, should the first error have been lost.
+        let mut gate = ReflectionGate::new();
+        let start = Instant::now();
+        let packet = downlink_of_flow(51_000);
+        assert!(gate.admits(&packet, start));
+        assert!(!gate.admits(
+            &packet,
+            start + REFLECTION_REPEAT - Duration::from_millis(1)
+        ));
+        assert!(gate.admits(&packet, start + REFLECTION_REPEAT));
+    }
+
+    #[test]
+    fn reflection_gate_caps_a_session_whatever_the_number_of_its_flows() {
+        let mut gate = ReflectionGate::new();
+        let start = Instant::now();
+        let flows = u16::try_from(REFLECTIONS_PER_SECOND).expect("fits") + 40;
+        let answered = (0..flows)
+            .filter(|flow| gate.admits(&downlink_of_flow(40_000 + flow), start))
+            .count();
+        assert_eq!(answered, REFLECTIONS_PER_SECOND as usize);
+        assert!(
+            !gate.admits(
+                &downlink_of_flow(39_999),
+                start + Duration::from_millis(999)
+            ),
+            "the ceiling holds to the end of its second"
+        );
+        assert!(
+            gate.admits(&downlink_of_flow(39_999), start + Duration::from_secs(1)),
+            "the next second opens again"
         );
     }
 

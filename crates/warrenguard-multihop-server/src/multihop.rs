@@ -60,8 +60,9 @@ use warrenguard_wire::WarrenPubkey;
 
 use crate::datapath::{
     DOWNLINK_CHANNEL_BOUND, DaitaSink, FLOW_TABLE_CAP_PER_IP, FlowNoter, PoolGate, RateLimited,
-    RxReport, SpoofGate, TunWrite, TunWriter, TxReport, UplinkKind, canonical_flow_key,
-    clamp_uplink_syn, classify_uplink, dst_ipv4, next_sealable, send_sealed, src_ipv4,
+    ReflectionGate, RxReport, SpoofGate, TunWrite, TunWriter, TxReport, UplinkKind,
+    canonical_flow_key, clamp_uplink_syn, classify_uplink, dst_ipv4, next_sealable, send_sealed,
+    src_ipv4,
 };
 use crate::ip_pool::{ConnId, IpAllocator, IpAllocatorV6, SessionIntent, SessionIntentV6};
 use crate::metrics::{EvictReason, SetupAdmission};
@@ -5707,7 +5708,8 @@ async fn serve_terminating_connection<T>(
     let rate_tx = rate;
     let tx_task = tokio::spawn(async move {
         let mut report = TxReport::new(LABEL);
-        let mut reflected = RateLimited::new(64);
+        let mut over_budget = RateLimited::new(64);
+        let mut reflections = ReflectionGate::new();
         let mut too_large = RateLimited::new(5_000);
         loop {
             let packet = match next_sealable(
@@ -5715,7 +5717,8 @@ async fn serve_terminating_connection<T>(
                 &conn_tx,
                 &tun_tx,
                 MULTIHOP_FRAME_MAX_OVERHEAD,
-                &mut reflected,
+                &mut over_budget,
+                &mut reflections,
                 LABEL,
             )
             .await
@@ -5733,7 +5736,7 @@ async fn serve_terminating_connection<T>(
                 && !policy.admits_downlink(key, packet.len())
             {
                 report.rate_drops += 1;
-                report.maybe_emit(too_large.count(), reflected.count());
+                report.maybe_emit(too_large.count(), reflections.sent());
                 continue;
             }
             let (session, epoch) = current_tx.lock().clone();
@@ -5761,7 +5764,7 @@ async fn serve_terminating_connection<T>(
                 return;
             }
             report.sent += 1;
-            report.maybe_emit(too_large.count(), reflected.count());
+            report.maybe_emit(too_large.count(), reflections.sent());
         }
     });
 
@@ -6146,7 +6149,8 @@ async fn serve_pq_datagram_pump<T>(
     let rate_tx = rate;
     let tx_task = tokio::spawn(async move {
         let mut report = TxReport::new(LABEL);
-        let mut reflected = RateLimited::new(64);
+        let mut over_budget = RateLimited::new(64);
+        let mut reflections = ReflectionGate::new();
         let mut too_large = RateLimited::new(5_000);
         loop {
             let packet = match next_sealable(
@@ -6154,7 +6158,8 @@ async fn serve_pq_datagram_pump<T>(
                 &conn_tx,
                 &tun_tx,
                 MULTIHOP_FRAME_V2_DATA_MAX_OVERHEAD,
-                &mut reflected,
+                &mut over_budget,
+                &mut reflections,
                 LABEL,
             )
             .await
@@ -6170,7 +6175,7 @@ async fn serve_pq_datagram_pump<T>(
                 && !policy.admits_downlink(key, packet.len())
             {
                 report.rate_drops += 1;
-                report.maybe_emit(too_large.count(), reflected.count());
+                report.maybe_emit(too_large.count(), reflections.sent());
                 continue;
             }
             let (session, epoch) = current_tx.lock().clone();
@@ -6195,7 +6200,7 @@ async fn serve_pq_datagram_pump<T>(
                 return;
             }
             report.sent += 1;
-            report.maybe_emit(too_large.count(), reflected.count());
+            report.maybe_emit(too_large.count(), reflections.sent());
         }
     });
 
