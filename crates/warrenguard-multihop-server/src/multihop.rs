@@ -2519,6 +2519,20 @@ const MAX_SENDERS_PER_IP: usize = 16;
 /// takeover re-check.
 const TAKEOVER_STALE_RECHECK: Duration = Duration::from_millis(2000);
 
+/// When the re-check takes its first look, before the rounds of
+/// [`TAKEOVER_STALE_RECHECK`]. A two-hop client whose relay was killed
+/// rebuilds its bond through the relay's next process within a fraction of a
+/// second and keeps its address, while the exit still holds the dead legs:
+/// no close reaches it through a dead relay. Until a look marks them
+/// replaced, every flow the exit has not learned (ICMP, a new connection) is
+/// spread over the dead legs too, and lost. This look only marks: a
+/// predecessor its QUIC peer has not spoken through since the takeover takes
+/// no new flow until it is heard again, keeps the flows it owns, and is
+/// never evicted here. 300 ms covers a predecessor that acknowledges the
+/// exit's packets within a round trip of up to about 250 ms; a slower live
+/// one is out of the share of new flows until the next look, 2 s later.
+const TAKEOVER_FIRST_LOOK: Duration = Duration::from_millis(300);
+
 /// How many looks the re-check takes before it is allowed to convict a
 /// predecessor on silence alone. The window must outlast the longest silence
 /// a live client connection can hold, which is the client's idle timeout:
@@ -5163,7 +5177,15 @@ fn arm_takeover_recheck(
     let router = router.clone();
     tokio::spawn(async move {
         let mut evicted = Evictions::default();
+        tokio::time::sleep(TAKEOVER_FIRST_LOOK).await;
+        evicted.merge(router.evict_stale_predecessors(assigned_ip, &mut predecessors_v4, false));
+        if let Some(ip6) = assigned_ip_v6 {
+            evicted.merge(router.evict_stale_predecessors_v6(ip6, &mut predecessors_v6, false));
+        }
         for round in 1..=TAKEOVER_STALE_ROUNDS {
+            if predecessors_v4.is_empty() && predecessors_v6.is_empty() {
+                break;
+            }
             tokio::time::sleep(TAKEOVER_STALE_RECHECK).await;
             let last = round == TAKEOVER_STALE_ROUNDS;
             evicted.merge(router.evict_stale_predecessors(assigned_ip, &mut predecessors_v4, last));
@@ -8602,6 +8624,103 @@ mod tests {
         );
     }
 
+    /// The relay of a two-hop client is killed: the client rebuilds its bond
+    /// through the relay's next process within a fraction of a second and
+    /// keeps its address, while the exit still holds the dead legs, which no
+    /// close reaches. Until a look marks them replaced, every flow the exit
+    /// has not learned (ICMP, a new TCP flow) is spread over the dead legs
+    /// too and lost. The look must come within a round trip or two of the
+    /// takeover, not after the 2 s of the silence re-check (measured on the
+    /// third Hetzner bench: about 2.2 s of tunnel pings lost after each kill
+    /// of the entry, doc 107 section 23.17 of warren-core).
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_predecessor_takes_no_new_flow_well_before_the_silence_recheck() {
+        let router = Arc::new(MultihopTunRouter::default());
+        let ip = Ipv4Addr::new(10, 66, 0, 181);
+        let (dead_tx, mut dead_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        router.register(ip, dead_tx.clone());
+        router.attach_liveness(
+            ip,
+            &dead_tx,
+            Arc::new(AtomicU64::new(9)),
+            Some(FakePeer::new()),
+        );
+        router.register(ip, new_tx.clone());
+        arm_takeover_recheck(
+            &router,
+            &new_tx,
+            ip,
+            None,
+            &Arc::new(AtomicU64::new(0)),
+            Some(FakePeer::new()),
+        );
+        tokio::task::yield_now().await;
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        for port in 0..64 {
+            router.dispatch(&ipv4_tcp_full(REMOTE, ip, 443, 50000 + port));
+        }
+
+        assert_eq!(
+            Takeover::received(&mut dead_rx),
+            0,
+            "half a second after the takeover a dead leg must take no new flow"
+        );
+        assert_eq!(Takeover::received(&mut new_rx), 64);
+    }
+
+    /// The early look never convicts: a predecessor that answers after it is
+    /// back in the share at the next look, and nothing is evicted before the
+    /// end of the silence window.
+    #[tokio::test(start_paused = true)]
+    async fn the_early_look_evicts_nothing_and_a_predecessor_heard_later_takes_its_share_back() {
+        let router = Arc::new(MultihopTunRouter::default());
+        let ip = Ipv4Addr::new(10, 66, 0, 182);
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let (new_tx, _new_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let old_activity = Arc::new(AtomicU64::new(9));
+        let old_quic = FakePeer::new();
+        router.register(ip, old_tx.clone());
+        router.attach_liveness(ip, &old_tx, old_activity.clone(), Some(old_quic.clone()));
+        router.register(ip, new_tx.clone());
+        arm_takeover_recheck(
+            &router,
+            &new_tx,
+            ip,
+            None,
+            &Arc::new(AtomicU64::new(0)),
+            Some(FakePeer::new()),
+        );
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+
+        old_quic.packets.fetch_add(1, Ordering::Relaxed);
+        old_activity.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(TAKEOVER_STALE_RECHECK).await;
+        tokio::task::yield_now().await;
+        for port in 0..64 {
+            router.dispatch(&ipv4_tcp_full(REMOTE, ip, 443, 50000 + port));
+        }
+
+        assert!(
+            Takeover::received(&mut old_rx) > 0,
+            "a predecessor heard after the early look takes new flows again"
+        );
+        assert_eq!(
+            router
+                .routes
+                .0
+                .lock()
+                .get(&ip)
+                .map(|slot| slot.senders.len()),
+            Some(2),
+            "the early look evicts nothing"
+        );
+    }
+
     /// Test double for a downlink owner's QUIC connection.
     struct FakePeer {
         packets: AtomicU64,
@@ -9480,6 +9599,17 @@ mod tests {
             "still owned by predecessor pre-window"
         );
         assert!(rx_succ.try_recv().is_err());
+
+        // The early first look only marks: nobody is evicted by it.
+        tokio::time::advance(TAKEOVER_FIRST_LOOK + Duration::from_millis(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            router.routes.0.lock().get(&ip).unwrap().senders.len(),
+            2,
+            "the early look must not evict anybody"
+        );
 
         // One round is deliberately not enough: silence only convicts on the
         // final look, which is what stops an app-idle live owner losing its
