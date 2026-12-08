@@ -3,18 +3,28 @@
 //! Every format that names an algorithm names it by a `u16` id from one of the
 //! registries here, so a new algorithm is a new id rather than a new format,
 //! and every implementation (this engine, the sibling-language SDKs) agrees on
-//! the numbers through the frozen `vectors/kem_suite_v1.json`.
+//! the numbers through the frozen vectors `vectors/kem_suite_v1.json` and
+//! `vectors/sig_suite_v1.json`.
 //!
-//! One module per registry. Today it holds the key-encapsulation suites
-//! ([`kem`]) and the primitive families they rest on ([`family`]); the
-//! signature registries take a sibling module of the same shape when they
-//! land, re-exported here the same way. A consumer reads every length from
-//! the registry and never writes one as a constant.
+//! One module per registry: the key-encapsulation suites ([`kem`]), the
+//! signature suites ([`sig`]) and the policies over them ([`policy`]), and the
+//! primitive families they rest on ([`family`]). A consumer reads every length
+//! from the registry and never writes one as a constant.
+//!
+//! The registries carry no cryptographic code. The `signatures` feature adds
+//! [`signature`]: the backends, the RFC 10073 composites, key derivation,
+//! signature sets and succession statements. A datapath crate leaves it off.
 
 #![forbid(unsafe_code)]
 
 pub mod family;
 pub mod kem;
+pub mod policy;
+pub mod sig;
+#[cfg(feature = "signatures")]
+pub mod signature;
 
-pub use family::Family;
+pub use family::{Family, FamilyClass};
 pub use kem::{KemSuite, KemSuiteError};
+pub use policy::{Narrowing, PolicyError, PolicyRow, Requirement, SigPolicy};
+pub use sig::{SigAlg, SigAlgError};

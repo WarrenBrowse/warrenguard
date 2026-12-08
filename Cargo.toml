@@ -85,6 +85,19 @@ rand = "0.10"
 ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
 kem = { version = "=0.3.0-pre.0", default-features = false }
 x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+# Signature backends of warrenguard-suite (its `signatures` feature), all pure
+# Rust so every client target builds them with no C toolchain: ML-DSA (FIPS
+# 204, seed key generation and context strings), SLH-DSA (FIPS 205), ECDSA on
+# P-384 (the classical half of the anchor composite) and the Edwards point
+# arithmetic the strict Ed25519 rule of the wallet composite needs.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "alloc"] }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
+# A second, independent ML-DSA and SLH-DSA, compiled in tests only: the
+# differential test of the suite crate requires both backends' verdicts agree.
+fips204 = { version = "0.5.0", default-features = false, features = ["ml-dsa-65", "ml-dsa-87"] }
+fips205 = { version = "0.5.0", default-features = false, features = ["slh-dsa-sha2-192s", "slh-dsa-sha2-256s"] }
 
 # Encoding (Setup / SetupAck frames, config)
 # No default features: the default `heapless-cas` pulls heapless 0.7 and the

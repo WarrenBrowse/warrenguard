@@ -2,7 +2,7 @@
 # Warren-specific logic, reusable by any deployer.
 [package]
 name = "warrenguard-suite"
-description = "Cryptographic suite registries: the numeric ids every implementation agrees on (WarrenGuard engine)"
+description = "Cryptographic suite registries and the signature suites built on them: the numeric ids every implementation agrees on (WarrenGuard engine)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,12 +11,73 @@ authors.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# The signature half: backends, composites, signature sets, succession. Off by
+# default, so a datapath crate that reads the KEM registry links no signature
+# backend; a consumer that signs or verifies a document turns it on.
+signatures = [
+    "dep:ml-dsa",
+    "dep:slh-dsa",
+    "dep:p384",
+    "dep:ed25519-dalek",
+    "dep:curve25519-dalek",
+    "dep:sha2",
+    "dep:hkdf",
+    "dep:hex",
+    "dep:postcard",
+    "dep:serde",
+    "dep:zeroize",
+]
+
 [dependencies]
 thiserror = { workspace = true }
+ml-dsa = { workspace = true, optional = true }
+slh-dsa = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+curve25519-dalek = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hkdf = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true, features = ["use-std"] }
+serde = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+hex = { workspace = true }
+fips204 = { workspace = true }
+fips205 = { workspace = true }
+base64 = "0.22"
+
+[[test]]
+name = "sig_suite_vectors_v1"
+required-features = ["signatures"]
+
+[[test]]
+name = "composite_vectors_v1"
+required-features = ["signatures"]
+
+[[test]]
+name = "sigset_vectors_v1"
+required-features = ["signatures"]
+
+[[test]]
+name = "succession_vectors_v1"
+required-features = ["signatures"]
+
+[[test]]
+name = "key_derivation_draft"
+required-features = ["signatures"]
+
+[[test]]
+name = "differential_backends"
+required-features = ["signatures"]
+
+[[test]]
+name = "malformed_input"
+required-features = ["signatures"]
 
 [lints]
 workspace = true
