@@ -1,9 +1,9 @@
-//! Replays the DRAFT account-key vectors `vectors/drafts/key_derivation_v1.draft.json`.
+//! Replays the frozen account-key vectors `vectors/key_derivation_v1.json`.
 //!
-//! The file is not frozen: decision D15 of the crypto plan freezes it once an
-//! implementation independent of Warren's code reproduces it. This test keeps
-//! the crate and the draft in step meanwhile, and fails the day the file
-//! leaves draft status, so whoever freezes it renames this replay with it.
+//! Every wallet derives its account keys this way for good (decision D15 of
+//! the crypto plan): a phrase written down today must open the same account
+//! keys in every later build, so a mismatch here is a broken wallet, never a
+//! vector to update.
 
 mod common;
 
@@ -13,10 +13,9 @@ use warrenguard_suite::signature::keys::derivation_labels;
 use warrenguard_suite::signature::{HolderSeed, KeyClass, KeyPurpose, SigningKey};
 
 #[test]
-fn the_account_keys_match_the_draft() {
-    let file = load("drafts/key_derivation_v1.draft.json");
-    assert_eq!(text(&file["schema"]), "key_derivation/draft");
-    assert_eq!(text(&file["status"]), "draft");
+fn a_phrase_derives_the_frozen_account_keys() {
+    let file = load("key_derivation_v1.json");
+    assert_eq!(text(&file["schema"]), "key_derivation/v1");
     for vector in file["vectors"].as_array().expect("vectors") {
         let name = text(&vector["name"]);
         let wallet: [u8; 32] = bytes(&vector["wallet_seed_hex"])
@@ -57,8 +56,8 @@ fn the_account_keys_match_the_draft() {
 }
 
 #[test]
-fn the_boundary_functions_match_the_draft() {
-    let file = load("drafts/key_derivation_v1.draft.json");
+fn the_boundary_functions_match_the_frozen_vectors() {
+    let file = load("key_derivation_v1.json");
     for boundary in file["boundary"].as_array().expect("boundary") {
         let suite = alg(&boundary["alg"]);
         let purpose = match text(&boundary["function"]) {

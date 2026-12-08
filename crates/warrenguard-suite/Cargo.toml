@@ -77,7 +77,7 @@ name = "succession_vectors_v1"
 required-features = ["signatures"]
 
 [[test]]
-name = "key_derivation_draft"
+name = "key_derivation_v1"
 required-features = ["signatures"]
 
 [[test]]
