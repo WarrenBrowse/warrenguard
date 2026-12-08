@@ -20,6 +20,8 @@
 pub mod family;
 pub mod kem;
 pub mod policy;
+#[cfg(feature = "session")]
+pub mod session;
 pub mod sig;
 #[cfg(feature = "signatures")]
 pub mod signature;

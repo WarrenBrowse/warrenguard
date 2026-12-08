@@ -56,6 +56,9 @@ socket2 = "0.6"
 # Crypto / identity
 ed25519-dalek = { version = "2", features = ["zeroize", "rand_core"] }
 hkdf = "0.12"
+# The request tag of a session credential (warrenguard-suite `session`); the
+# version hkdf already brings in.
+hmac = "0.12"
 sha2 = "0.10"
 # Privacy Pass anonymous session credentials (RFC 9578 token type 0x0002,
 # RFC 9474 RSABSSA-SHA384-PSS-Deterministic). Audited blind-RSA core (Frank

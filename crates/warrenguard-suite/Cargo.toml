@@ -32,6 +32,10 @@ signatures = [
 # test builds only, never a shipped one. A consumer's tests enable it on
 # their dev-dependency to carry the drill suite through their own formats.
 agility-drill = ["signatures"]
+# Session credentials of authentication `/v2`: the request tag and the
+# server's derivation of a session key. A client and a server of the
+# account API turn it on; it links no signature backend.
+session = ["dep:hmac", "dep:sha2", "dep:zeroize"]
 
 [dependencies]
 thiserror = { workspace = true }
@@ -42,6 +46,7 @@ ed25519-dalek = { workspace = true, optional = true }
 curve25519-dalek = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hkdf = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true, features = ["use-std"] }
 serde = { workspace = true, optional = true }
