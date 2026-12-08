@@ -76,6 +76,11 @@ pub enum FatalCause {
     /// post-quantum seal it was built without. The user is told to update the
     /// app; neither the account nor the network is at fault.
     UpdateRequired,
+    /// The exit, typically a custom one whose build its owner chooses, does
+    /// not negotiate the post-quantum key exchange this client requires: the
+    /// user is told to update that exit. Neither the app, the account nor the
+    /// network is at fault, and redialing the same exit changes nothing.
+    ExitUpdateRequired,
 }
 
 impl Retryability {

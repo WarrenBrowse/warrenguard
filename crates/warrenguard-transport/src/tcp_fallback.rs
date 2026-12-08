@@ -178,6 +178,27 @@ mod tests {
     // their single home (`warrenguard_tcp_fallback::policy`); the tests below
     // cover the transport-owned cover-config builder and carrier dial.
 
+    #[test]
+    fn the_carrier_offers_the_same_key_exchange_as_the_quic_dial() {
+        // The transport ladder falls from QUIC to the carrier when a handshake
+        // fails; the carrier's cover TLS offers the same hybrid-first list,
+        // so a failure never lands on a classical-only offer.
+        let cover = build_cover_client_config(None).expect("cover config builds");
+        let names: Vec<rustls::NamedGroup> = cover
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        let quic: Vec<rustls::NamedGroup> = warrenguard_tls::default_crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(names, quic);
+        assert_eq!(names.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    }
+
     /// The protector is process-wide with no uninstall, so every test that
     /// installs one or takes a path that calls it serializes on the same lock,
     /// which lives beside the protector itself

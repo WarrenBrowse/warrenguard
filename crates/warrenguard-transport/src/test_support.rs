@@ -1044,6 +1044,44 @@ pub(crate) fn spawn_fake_multihop_exit_on(
     exit_id: ExitId,
     bind: std::net::SocketAddr,
 ) -> Option<FakeMultihopExit> {
+    spawn_fake_multihop_exit_with(
+        operational_key,
+        exit_id,
+        bind,
+        warrenguard_tls::default_crypto_provider(),
+    )
+}
+
+/// [`spawn_fake_multihop_exit`] whose TLS server accepts only the classical
+/// groups an exit built before the post-quantum hybrid accepted (the rustls
+/// 0.23.46 ring default), so a dial to it settles on `X25519`.
+pub(crate) fn spawn_classical_fake_multihop_exit(
+    operational_key: &SigningKey,
+    exit_id: ExitId,
+) -> FakeMultihopExit {
+    let classical = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ],
+        ..rustls::crypto::ring::default_provider()
+    });
+    spawn_fake_multihop_exit_with(
+        operational_key,
+        exit_id,
+        "127.0.0.1:0".parse().expect("static addr parses"),
+        classical,
+    )
+    .expect("the v4 loopback always binds")
+}
+
+fn spawn_fake_multihop_exit_with(
+    operational_key: &SigningKey,
+    exit_id: ExitId,
+    bind: std::net::SocketAddr,
+    tls_provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Option<FakeMultihopExit> {
     let relay_tls_key = SigningKey::from_bytes(&[0x66; 32]);
     let relay_id = [0xAA; 16];
     let relay_pubkey = relay_tls_key.verifying_key().to_bytes();
@@ -1053,7 +1091,7 @@ pub(crate) fn spawn_fake_multihop_exit_on(
 
     let server_cfg = warrenguard_tls::make_server_config(
         &relay_tls_key,
-        warrenguard_tls::default_crypto_provider(),
+        tls_provider,
         &[warrenguard_config::ALPN_H3],
     )
     .expect("server cfg");

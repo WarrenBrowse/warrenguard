@@ -39,6 +39,7 @@ use warrenguard_multihop::{
     ExitId, KemSuite, RejectionReason, RelayDescriptorSigned, SealFloor, WarrenControlMessage,
 };
 use warrenguard_socket_bypass::SocketBypass;
+use warrenguard_tls::KxFloor;
 use warrenguard_wire::SessionToken;
 
 use crate::bundle::{MAX_BONDED_CONNECTIONS, MultiHopBundle};
@@ -493,6 +494,19 @@ pub struct SupervisorConfig {
     /// and a failed post-quantum negotiation is never retried below it.
     /// [`KemSuite::DEFAULT_FLOOR`] is the post-quantum hybrid.
     pub min_suite: KemSuite,
+    /// The weakest TLS key exchange a dialed connection may settle on. Every
+    /// engine client offers the post-quantum hybrid first and `X25519` second;
+    /// under [`KxFloor::Hybrid`] a connection that settled on `X25519` is
+    /// closed by the client and the dial fails with
+    /// [`MultiHopError::TlsKeyExchangeBelowFloor`], fatal with
+    /// [`crate::FatalCause::ExitUpdateRequired`]. It is a retirement step set
+    /// per environment, once every exit of that environment negotiates the
+    /// hybrid; [`KxFloor::default`] ([`KxFloor::Classical`]) admits any group.
+    /// The refusal ends the run at the first node instead of reselecting:
+    /// with the floor on, every fleet node already negotiates the hybrid, so
+    /// the one node that does not is a custom exit, and no other target can
+    /// stand in for it.
+    pub min_tls_kx: KxFloor,
 }
 
 impl SupervisorConfig {
@@ -1885,21 +1899,37 @@ impl MultiHopSupervisor {
         #[cfg(not(feature = "pq-hpke"))]
         debug_assert!(pq_seal_key.is_none());
         #[cfg(feature = "pq-hpke")]
-        if let Some(mlkem768_ek) = pq_seal_key {
-            return MultiHopClient::connect_with_transport_config_pq(
-                &target.relay,
-                target.exit_id,
-                &target.exit_x25519_multihop_pubkey,
-                Some(mlkem768_ek),
-                config.min_suite,
-                &config.operational_pubkey,
-                &config.client_signing,
-                bind_addr,
-                Self::dial_transport_config(config),
-                config.socket_bypass,
-            )
-            .await;
-        }
+        let client = match pq_seal_key {
+            Some(mlkem768_ek) => {
+                MultiHopClient::connect_with_transport_config_pq(
+                    &target.relay,
+                    target.exit_id,
+                    &target.exit_x25519_multihop_pubkey,
+                    Some(mlkem768_ek),
+                    config.min_suite,
+                    &config.operational_pubkey,
+                    &config.client_signing,
+                    bind_addr,
+                    Self::dial_transport_config(config),
+                    config.socket_bypass,
+                )
+                .await?
+            }
+            None => Self::dial_classical_seal(config, target, bind_addr).await?,
+        };
+        #[cfg(not(feature = "pq-hpke"))]
+        let client = Self::dial_classical_seal(config, target, bind_addr).await?;
+        client.enforce_tls_kx_floor(config.min_tls_kx)?;
+        Ok(client)
+    }
+
+    /// The dial of [`Self::dial_target`] for a session sealed with the
+    /// classical X25519 (`/v1`) seal.
+    async fn dial_classical_seal(
+        config: &SupervisorConfig,
+        target: &CircuitTarget,
+        bind_addr: std::net::SocketAddr,
+    ) -> Result<MultiHopClient, MultiHopError> {
         MultiHopClient::connect_with_transport_config(
             &target.relay,
             target.exit_id,
@@ -2793,6 +2823,11 @@ impl MultiHopSupervisor {
                     if e.dial_refusal().is_some() {
                         return None;
                     }
+                    // A fatal verdict (a key exchange below the floor) is
+                    // the node's build: a second handshake meets it again.
+                    if e.retryability().is_fatal() {
+                        return None;
+                    }
                     continue;
                 }
             };
@@ -3439,6 +3474,7 @@ mod tests {
             session_token_provider: None,
             setup_clock: None,
             min_suite: KemSuite::Dhkem,
+            min_tls_kx: KxFloor::Classical,
         }
     }
 
@@ -4252,7 +4288,10 @@ mod run_tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::test_support::{FakeMultihopExit, SeenSetupRequest, spawn_fake_multihop_exit};
+    use crate::test_support::{
+        FakeMultihopExit, SeenSetupRequest, spawn_classical_fake_multihop_exit,
+        spawn_fake_multihop_exit,
+    };
 
     fn config_with_fake_exit(
         exit: &FakeMultihopExit,
@@ -4283,6 +4322,7 @@ mod run_tests {
             session_token_provider: None,
             setup_clock: None,
             min_suite: KemSuite::Dhkem,
+            min_tls_kx: KxFloor::Classical,
         }
     }
 
@@ -5043,6 +5083,75 @@ mod run_tests {
             .map(|(_, relay_id, _)| *relay_id)
             .collect();
         assert_eq!(refused, vec![first.relay.relay_id, second.relay.relay_id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_custom_exit_without_the_hybrid_is_refused_with_a_named_reason() {
+        // An exit built before the hybrid answers the X25519 key share the
+        // client sends beside the hybrid one. Under the hybrid floor the client
+        // closes that connection before any setup, and the run ends on a
+        // reason the app renders as an update of that exit, not of the app.
+        let operational_key = SigningKey::from_bytes(&[0x6A; 32]);
+        let exit =
+            spawn_classical_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6B; 16]));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        config.min_tls_kx = KxFloor::Hybrid;
+        config.backoff = TEST_BACKOFF;
+        let (supervisor, _rx) = wallet_admitted(config);
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), supervisor.run())
+            .await
+            .expect("the supervisor stops instead of redialing");
+        let Err(error) = ended else {
+            panic!("a classical exit must not be admitted under the hybrid floor");
+        };
+        assert!(
+            matches!(error, MultiHopError::TlsKeyExchangeBelowFloor),
+            "got {error:?}"
+        );
+        assert_eq!(
+            error.retryability(),
+            warrenguard_wire::Retryability::Fatal(warrenguard_wire::FatalCause::ExitUpdateRequired)
+        );
+        assert_eq!(
+            exit.accepted.load(Ordering::SeqCst),
+            1,
+            "one handshake, never a second one with a classical offer"
+        );
+        assert!(
+            exit.setup_requests.lock().is_empty(),
+            "nothing is sent over a connection below the floor"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_hybrid_floor_admits_an_exit_that_negotiates_the_hybrid() {
+        let operational_key = SigningKey::from_bytes(&[0x6C; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6D; 16]));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        config.min_tls_kx = KxFloor::Hybrid;
+        let target = circuit_to(&exit, exit.relay.relay_id, &operational_key);
+        let client = MultiHopSupervisor::dial_target(&config, &target, config.bind_addr)
+            .await
+            .expect("an exit that accepts the hybrid passes the floor");
+        assert_eq!(
+            client.tls_kx_group(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_default_floor_still_dials_an_exit_built_before_the_hybrid() {
+        let operational_key = SigningKey::from_bytes(&[0x6E; 32]);
+        let exit =
+            spawn_classical_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x6F; 16]));
+        let config = config_with_fake_exit(&exit, &operational_key);
+        assert_eq!(config.min_tls_kx, KxFloor::default());
+        let target = circuit_to(&exit, exit.relay.relay_id, &operational_key);
+        let client = MultiHopSupervisor::dial_target(&config, &target, config.bind_addr)
+            .await
+            .expect("the default floor admits a classical exit");
+        assert_eq!(client.tls_kx_group(), Some(rustls::NamedGroup::X25519));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7460,6 +7569,40 @@ mod run_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_secondary_below_the_key_exchange_floor_is_dialled_once() {
+        // The refusal is the node's build: a second handshake meets the same
+        // group, so the bonded path gives the secondary up after one.
+        let operational_key = SigningKey::from_bytes(&[0x69; 32]);
+        let exit =
+            spawn_classical_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x79; 16]));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        config.min_tls_kx = KxFloor::Hybrid;
+        let spec = IpAssignSpec {
+            assigned: std::net::Ipv4Addr::new(10, 77, 0, 2),
+            prefix_len: 24,
+            gateway: std::net::Ipv4Addr::new(10, 77, 0, 1),
+            assigned_v6: None,
+            prefix_len_v6: 0,
+            gateway_v6: None,
+        };
+
+        let secondary = MultiHopSupervisor::dial_secondary(
+            &config,
+            SessionAdmission::TokensOrWallet,
+            &CircuitTarget::from_config(&config),
+            1,
+            spec,
+            None,
+            true,
+        )
+        .await;
+
+        assert!(secondary.is_none());
+        assert_eq!(exit.accepted.load(Ordering::Relaxed), 1);
+        assert!(exit.setup_requests.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn secondaries_present_the_admitted_token_alone_and_never_the_wallet_in_either_admission()
     {
         if bond_pinned_to_one_connection_by_env() {
@@ -7691,6 +7834,7 @@ mod route_run_tests {
             session_token_provider: None,
             setup_clock: None,
             min_suite: KemSuite::Dhkem,
+            min_tls_kx: KxFloor::Classical,
         }
     }
 

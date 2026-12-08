@@ -55,7 +55,7 @@ use warrenguard_tcp_fallback::{
     connect_carrier_first, connect_lost_a_syn, connect_with_fallback_then_udp_again,
 };
 use warrenguard_tls::{
-    WarrenTlsError, channel_binding, default_crypto_provider, make_client_config,
+    KxFloor, WarrenTlsError, channel_binding, default_crypto_provider, make_client_config,
     make_client_config_webpki, mozilla_root_store, verify_relay_auth,
 };
 
@@ -96,6 +96,17 @@ pub enum MultiHopError {
     /// the session is not dialled classically. Another exit may offer one.
     #[error("the exit offers no post-quantum key and the post-quantum seal is required")]
     PostQuantumUnavailable,
+    /// The TLS handshake with the node this connection terminates at (the
+    /// entry relay, which on a one-hop circuit is the exit) settled on a
+    /// classical key exchange, and the client requires the post-quantum
+    /// hybrid ([`warrenguard_tls::KxFloor::Hybrid`]). The client closed the
+    /// connection before sending anything over it. The node was built before
+    /// the hybrid: a custom exit is updated by its owner. Never retried with a
+    /// classical group.
+    #[error(
+        "the dialed node negotiated a classical TLS key exchange and the post-quantum one is required"
+    )]
+    TlsKeyExchangeBelowFloor,
     /// Binding the local Quinn endpoint failed.
     #[error("failed to bind local QUIC endpoint: {source}")]
     Bind {
@@ -374,6 +385,13 @@ impl MultiHopError {
                 warrenguard_wire::Retryability::Fatal(warrenguard_wire::FatalCause::UpdateRequired)
             };
         }
+        // The node's build is what lacks the hybrid: a redial of the same node
+        // meets the same group, and only its owner can change it.
+        if let MultiHopError::TlsKeyExchangeBelowFloor = self {
+            return warrenguard_wire::Retryability::Fatal(
+                warrenguard_wire::FatalCause::ExitUpdateRequired,
+            );
+        }
         // The same route request meets the same refusal: the consumer moves
         // to another admission (a token route), never a fatal account state.
         if let MultiHopError::RouteRefused(_) = self {
@@ -410,6 +428,15 @@ impl DialRefusedHop {
             Self::Exit => "exit",
         }
     }
+}
+
+/// Closes `conn` when the group its handshake negotiated is below `floor`. An
+/// exit follows the client's group order, so the client, which lists the
+/// hybrid first, is the only place the floor can hold; the same connection is
+/// never redialed with a classical group.
+fn enforce_kx_floor_on(conn: &Connection, floor: KxFloor) -> Result<(), MultiHopError> {
+    warrenguard_tls::enforce_kx_floor(conn, floor)
+        .map_err(|warrenguard_tls::KxBelowFloor| MultiHopError::TlsKeyExchangeBelowFloor)
 }
 
 /// Whether the TLS-over-TCP fallback carrier is armed for `relay`: it both
@@ -1785,6 +1812,22 @@ impl MultiHopClient {
             #[cfg(test)]
             lose_rekey_bootstraps: std::sync::atomic::AtomicU32::new(0),
         })
+    }
+
+    /// Closes this session's connection when the key exchange its TLS
+    /// handshake settled on is below `floor`, before anything is sent over it.
+    ///
+    /// # Errors
+    /// [`MultiHopError::TlsKeyExchangeBelowFloor`] when the connection was
+    /// closed for that reason.
+    pub fn enforce_tls_kx_floor(&self, floor: KxFloor) -> Result<(), MultiHopError> {
+        enforce_kx_floor_on(&self.conn, floor)
+    }
+
+    /// The key-exchange group this session's TLS handshake settled on, for a
+    /// status line that says whether the link is post-quantum.
+    pub fn tls_kx_group(&self) -> Option<rustls::NamedGroup> {
+        warrenguard_tls::negotiated_kx_group(&self.conn)
     }
 
     /// Reads and verifies the entry relay's in-band identity proof,
@@ -3990,6 +4033,97 @@ mod tests {
             .await
             .expect("client handshake");
         (conn, server_ep, client_ep)
+    }
+
+    /// An RPK loopback whose server accepts exactly `server_groups`, dialed by
+    /// the engine client config. Returns both ends of the connection and the
+    /// endpoints to keep alive.
+    async fn loopback_with_server_groups(
+        server_groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> (Connection, Connection, Endpoint, Endpoint) {
+        let tls_key = ed25519_dalek::SigningKey::from_bytes(&[0x3C; 32]);
+        let provider = Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: server_groups.to_vec(),
+            ..rustls::crypto::ring::default_provider()
+        });
+        let server_cfg = warrenguard_tls::make_server_config(&tls_key, provider, &[ALPN_H3])
+            .expect("server cfg");
+        let server_ep =
+            Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).expect("server bind");
+        let addr = server_ep.local_addr().expect("server addr");
+        let accept = {
+            let server_ep = server_ep.clone();
+            tokio::spawn(async move {
+                server_ep
+                    .accept()
+                    .await
+                    .expect("incoming")
+                    .await
+                    .expect("server handshake")
+            })
+        };
+        let client_cfg =
+            make_client_config(default_crypto_provider(), &[ALPN_H3]).expect("client cfg");
+        let client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client bind");
+        let sni = warrenguard_tls::name::encode(WarrenPubkey::from_bytes(
+            tls_key.verifying_key().to_bytes(),
+        ));
+        let client_conn = client_ep
+            .connect_with(client_cfg, addr, &sni)
+            .expect("connect builds")
+            .await
+            .expect("client handshake");
+        let server_conn = accept.await.expect("accept task");
+        (client_conn, server_conn, server_ep, client_ep)
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_negotiated_a_classical_group_is_closed_by_the_client() {
+        // An exit built before the hybrid: it takes the X25519 share the
+        // client sends beside the hybrid one.
+        let (client, server, _s, _c) = loopback_with_server_groups(&[
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ])
+        .await;
+        assert_eq!(
+            warrenguard_tls::negotiated_kx_group(&client),
+            Some(rustls::NamedGroup::X25519)
+        );
+
+        let err = enforce_kx_floor_on(&client, KxFloor::Hybrid)
+            .expect_err("a classical group is below the hybrid floor");
+        assert!(
+            matches!(err, MultiHopError::TlsKeyExchangeBelowFloor),
+            "got {err:?}"
+        );
+        let seen_by_exit = tokio::time::timeout(Duration::from_secs(5), server.closed())
+            .await
+            .expect("the exit sees the connection end");
+        assert!(
+            matches!(seen_by_exit, quinn::ConnectionError::ApplicationClosed(_)),
+            "the client closed it, got {seen_by_exit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_floor_keeps_a_connection_that_meets_it() {
+        // The default floor admits a classical exit, and the hybrid floor an
+        // exit that took the hybrid; neither connection is touched.
+        let (classical, _server, _s, _c) =
+            loopback_with_server_groups(&[rustls::crypto::ring::kx_group::X25519]).await;
+        enforce_kx_floor_on(&classical, KxFloor::default()).expect("the default admits X25519");
+        assert!(classical.close_reason().is_none());
+
+        let (hybrid, _server, _s, _c) =
+            loopback_with_server_groups(warrenguard_tls::EXIT_SERVER_KX_GROUPS).await;
+        assert_eq!(
+            warrenguard_tls::negotiated_kx_group(&hybrid),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        enforce_kx_floor_on(&hybrid, KxFloor::Hybrid).expect("the hybrid meets the hybrid floor");
+        assert!(hybrid.close_reason().is_none());
     }
 
     #[tokio::test]

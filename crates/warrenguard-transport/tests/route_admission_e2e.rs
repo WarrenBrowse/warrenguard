@@ -244,6 +244,7 @@ fn config(exit: &Exit, tokens: Option<SessionTokenProvider>) -> SupervisorConfig
         session_token_provider: tokens,
         setup_clock: None,
         min_suite: warrenguard_multihop::KemSuite::Dhkem,
+        min_tls_kx: warrenguard_transport::KxFloor::Classical,
     }
 }
 
