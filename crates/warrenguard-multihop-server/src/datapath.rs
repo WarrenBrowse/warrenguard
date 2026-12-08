@@ -316,18 +316,22 @@ impl RateLimited {
 /// is answered again.
 const REFLECTION_REPEAT: Duration = Duration::from_millis(100);
 
-/// Errors one session's downlink may reflect in a second, all flows together.
+/// Errors one connection's downlink may reflect in each one-second window, all
+/// flows together. The windows are fixed, so up to twice that may leave within
+/// a second that straddles two of them.
 const REFLECTIONS_PER_SECOND: u32 = 64;
 
-/// Bounds the frag-needed errors one session's downlink reflects toward the
+/// Bounds the frag-needed errors one connection's downlink reflects toward the
 /// origin servers: one per flow and [`REFLECTION_REPEAT`], under
-/// [`REFLECTIONS_PER_SECOND`] for the session. When the budget drops under a
+/// [`REFLECTIONS_PER_SECOND`] for the connection. Each error answers a larger
+/// packet the exit received, so the gate bounds a burst, never an
+/// amplification. When the budget drops under a
 /// bulk download every packet in flight is over it at once, several hundred
 /// of them, and an error for each would be a burst of ICMP at one server that
 /// tells it nothing after the first.
 pub(crate) struct ReflectionGate {
     /// Flows answered within the last [`REFLECTION_REPEAT`], and when. The
-    /// session's ceiling bounds its length to two seconds' worth.
+    /// ceiling bounds its length to two windows' worth.
     recent: Vec<(u64, Instant)>,
     second_started: Option<Instant>,
     in_this_second: u32,
@@ -376,18 +380,18 @@ impl ReflectionGate {
 }
 
 /// The flow an error about `dropped` is counted against: its ports when it
-/// carries some, else its two addresses, so that two port-less exchanges
-/// (ICMP echo, ESP, GRE) with different servers do not wait on each other.
+/// carries some, else its protocol and two addresses, so that two port-less
+/// exchanges (ICMP echo, ESP, GRE) do not wait on each other.
 fn reflection_flow(dropped: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     canonical_flow_key(dropped).unwrap_or_else(|| {
-        let addresses = match dropped.first().map(|b| b >> 4) {
-            Some(4) => dropped.get(12..20),
-            Some(6) => dropped.get(8..40),
-            _ => None,
+        let (protocol, addresses) = match dropped.first().map(|b| b >> 4) {
+            Some(4) => (dropped.get(9), dropped.get(12..20)),
+            Some(6) => (dropped.get(6), dropped.get(8..40)),
+            _ => (None, None),
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        addresses.hash(&mut hasher);
+        (protocol, addresses).hash(&mut hasher);
         hasher.finish()
     })
 }
@@ -1111,25 +1115,53 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
     if overread_gate_should_drop(conn, warrenguard_config::knobs::exit_overread_gate_mtus()) {
         return ControlFlow::Continue(None);
     }
-    // Reject/clamp before sealing: see `adapt_inner_for_budget`.
     let budget = inner_budget(conn.max_datagram_size(), frame_overhead);
-    if let Some(ptb) = adapt_inner_for_budget(&mut packet, budget) {
-        let reflect = reflections.admits(&packet, Instant::now());
-        if over_budget.hit() {
-            tracing::warn!(
-                over_budget = over_budget.count(),
-                mtu_reflected = reflections.sent(),
-                budget,
-                pump = label,
-                "tx_task: packet exceeds downlink budget, reflecting frag-needed instead of sealing"
-            );
+    match judge_against_budget(&mut packet, budget, reflections, Instant::now()) {
+        BudgetVerdict::Seal => ControlFlow::Continue(Some(packet)),
+        BudgetVerdict::Drop { reflection } => {
+            if over_budget.hit() {
+                tracing::warn!(
+                    over_budget = over_budget.count(),
+                    mtu_reflected = reflections.sent(),
+                    budget,
+                    pump = label,
+                    "tx_task: packet exceeds downlink budget, reflecting frag-needed instead of sealing"
+                );
+            }
+            if let Some(ptb) = reflection
+                && let Err(e) = tun.send(&ptb).await
+            {
+                tracing::trace!(error = %e, pump = label, "tx_task: frag-needed reflection tun write failed");
+            }
+            ControlFlow::Continue(None)
         }
-        if reflect && let Err(e) = tun.send(&ptb).await {
-            tracing::trace!(error = %e, pump = label, "tx_task: frag-needed reflection tun write failed");
-        }
-        return ControlFlow::Continue(None);
     }
-    ControlFlow::Continue(Some(packet))
+}
+
+/// What the downlink does with one inner packet, held against the budget.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BudgetVerdict {
+    /// It fits (a SYN may have been clamped to): seal it.
+    Seal,
+    /// It is over the budget: drop it, and write `reflection` into the TUN
+    /// when there is one.
+    Drop { reflection: Option<Vec<u8>> },
+}
+
+/// Holds `packet` against `budget` (see [`adapt_inner_for_budget`]), and lets
+/// an error about it out only when `reflections` admits one at `now`.
+pub(crate) fn judge_against_budget(
+    packet: &mut [u8],
+    budget: u16,
+    reflections: &mut ReflectionGate,
+    now: Instant,
+) -> BudgetVerdict {
+    match adapt_inner_for_budget(packet, budget) {
+        None => BudgetVerdict::Seal,
+        Some(ptb) => BudgetVerdict::Drop {
+            reflection: reflections.admits(packet, now).then_some(ptb),
+        },
+    }
 }
 
 /// Put one already-sealed downlink frame on the wire. `Break` means the
@@ -1978,6 +2010,39 @@ pub(crate) mod tests {
         p
     }
 
+    /// A bulk download over a budget that just dropped: every packet in
+    /// flight is over it, and the server hears about it once.
+    #[test]
+    fn a_burst_over_the_budget_is_dropped_and_reflected_once() {
+        let mut gate = ReflectionGate::new();
+        let now = Instant::now();
+        let over = |port| {
+            let mut p = downlink_of_flow(port);
+            p.resize(1300, 0);
+            p[2..4].copy_from_slice(&1300u16.to_be_bytes());
+            p
+        };
+        let verdicts: Vec<_> = (0..5)
+            .map(|_| judge_against_budget(&mut over(51_000), 1200, &mut gate, now))
+            .collect();
+        assert!(matches!(
+            &verdicts[0],
+            BudgetVerdict::Drop {
+                reflection: Some(_)
+            }
+        ));
+        assert!(
+            verdicts[1..]
+                .iter()
+                .all(|v| *v == BudgetVerdict::Drop { reflection: None }),
+            "the rest of the burst is dropped in silence"
+        );
+        assert_eq!(
+            judge_against_budget(&mut downlink_of_flow(51_000), 1200, &mut gate, now),
+            BudgetVerdict::Seal
+        );
+    }
+
     #[test]
     fn reflection_gate_answers_a_burst_on_one_flow_once() {
         // What a bulk download looks like when the budget drops under it:
@@ -1996,7 +2061,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reflection_gate_answers_a_second_flow_of_the_session_at_once() {
+    fn reflection_gate_answers_a_second_flow_of_the_connection_at_once() {
         let mut gate = ReflectionGate::new();
         let now = Instant::now();
         assert!(gate.admits(&downlink_of_flow(51_000), now));
@@ -2019,6 +2084,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reflection_gate_tells_port_less_protocols_between_two_hosts_apart() {
+        let mut gate = ReflectionGate::new();
+        let now = Instant::now();
+        let esp = downlink_without_ports(Ipv4Addr::new(93, 184, 216, 34));
+        let mut gre = esp.clone();
+        gre[9] = 47;
+        assert!(gate.admits(&esp, now));
+        assert!(gate.admits(&gre, now), "GRE does not wait on ESP");
+    }
+
+    #[test]
     fn reflection_gate_answers_a_flow_again_once_its_interval_has_passed() {
         // The sender's retransmission, should the first error have been lost.
         let mut gate = ReflectionGate::new();
@@ -2033,7 +2109,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reflection_gate_caps_a_session_whatever_the_number_of_its_flows() {
+    fn reflection_gate_caps_a_connection_whatever_the_number_of_its_flows() {
         let mut gate = ReflectionGate::new();
         let start = Instant::now();
         let flows = u16::try_from(REFLECTIONS_PER_SECOND).expect("fits") + 40;
