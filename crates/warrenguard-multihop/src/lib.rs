@@ -40,6 +40,11 @@ mod control;
 // relay, shared so the engine's client and a deployer's own transport cannot
 // answer it differently.
 pub mod dial;
+// The directory chain whose links are signature sets. Behind `signatures`,
+// which links the signature backends: a datapath build leaves it off, and a
+// directory reader turns it on.
+#[cfg(feature = "signatures")]
+pub mod directory_chain_v3;
 mod errors;
 mod exit_descriptor;
 mod freshness;

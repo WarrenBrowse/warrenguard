@@ -27,6 +27,15 @@ test-helpers = []
 # classical-only build must still parse and correctly reject a PQ descriptor.
 pq-hpke = ["dep:ml-kem", "dep:kem", "dep:sha3"]
 
+# The `/v3` directory chain (`directory_chain_v3`): signature sets over the
+# operational certificate and the node list. Verification runs at directory
+# fetch, never per packet.
+signatures = ["warrenguard-suite/signatures"]
+
+# The agility drill suite of the suite crate, for tests that carry it
+# through the `/v3` chain.
+agility-drill = ["signatures", "warrenguard-suite/agility-drill"]
+
 [dependencies]
 # The suite registry: the seal floor a client negotiates against is a
 # `KemSuite`, re-exported so a consumer needs no direct dependency.
@@ -127,6 +136,10 @@ criterion = { workspace = true }
 [[bench]]
 name = "frame_codec"
 harness = false
+
+[[test]]
+name = "directory_chain_v3"
+required-features = ["signatures"]
 
 [lints]
 workspace = true
