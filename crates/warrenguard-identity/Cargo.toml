@@ -26,7 +26,8 @@ warrenguard-config = { path = "../warrenguard-config" }
 ed25519-dalek = { workspace = true }
 hkdf = { workspace = true }
 sha2 = { workspace = true }
-bip39 = { workspace = true, optional = true }
+# Every BIP-39 wordlist is read; a new phrase is still drawn in English.
+bip39 = { workspace = true, optional = true, features = ["all-languages"] }
 zeroize = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }

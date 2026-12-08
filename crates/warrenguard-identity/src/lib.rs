@@ -16,7 +16,7 @@
 use std::path::Path;
 
 #[cfg(feature = "bip39")]
-use bip39::Mnemonic;
+use bip39::{Language, Mnemonic};
 use ed25519_dalek::SigningKey;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -52,8 +52,17 @@ pub enum MnemonicLoadError {
     InvalidContent(#[from] MnemonicError),
 }
 
-/// Converts a BIP39 mnemonic phrase (12 or 24 English words) to a
-/// 32-byte seed, *ready to be passed to* [`derive_node_key`].
+/// Converts a BIP39 mnemonic phrase to a 32-byte seed, *ready to be passed
+/// to* [`derive_node_key`].
+///
+/// The phrase may be written in any of the ten BIP-39 wordlists: it is
+/// NFKD-normalized and split on whitespace (U+3000 included), English is
+/// tried first, then the lists of [`READ_ORDER`], and the first list that
+/// holds every word with a valid checksum reads it. Words match exactly
+/// after NFKD, accents included. The seed is taken from the phrase text, as
+/// BIP-39 states, so it does not depend on which list matched and an English
+/// phrase keeps the seed it always had. `vectors/bip39_wordlists_v1.json`
+/// pins the rule, which other products reading the same phrase follow too.
 ///
 /// A BIP39 seed is natively 64 bytes (PBKDF2-SHA512). Warren keeps
 /// only the first 32 and feeds them to HKDF-SHA256 to derive the
@@ -69,19 +78,47 @@ pub enum MnemonicLoadError {
 ///
 /// # Errors
 ///
-/// BIP39 parsing error (unknown word, invalid length, bad checksum).
+/// BIP39 parsing error (unknown word, invalid length, bad checksum), as the
+/// English list reports it when no list reads the phrase.
 ///
 /// The return is wrapped in [`Zeroizing`] to guarantee the 32 secret
 /// bytes are wiped from stack/heap at drop, even on intermediate
 /// panic.
 #[cfg(feature = "bip39")]
 pub fn seed_from_mnemonic(mnemonic: &str) -> Result<Zeroizing<[u8; 32]>, MnemonicError> {
-    let parsed = Mnemonic::parse(mnemonic)?;
+    let parsed = parse_in_any_list(mnemonic)?;
     let mut full_seed = parsed.to_seed_normalized("");
     let mut seed32 = Zeroizing::new([0u8; 32]);
     seed32.copy_from_slice(&full_seed[..32]);
     full_seed.zeroize();
     Ok(seed32)
+}
+
+/// The order a reader tries the BIP-39 wordlists in, English first. The
+/// order is fixed rather than detected: `bip39`'s own detection refuses a
+/// phrase whose words all sit in two lists, which an English phrase can.
+#[cfg(feature = "bip39")]
+pub const READ_ORDER: [Language; 10] = [
+    Language::English,
+    Language::SimplifiedChinese,
+    Language::TraditionalChinese,
+    Language::Czech,
+    Language::French,
+    Language::Italian,
+    Language::Japanese,
+    Language::Korean,
+    Language::Portuguese,
+    Language::Spanish,
+];
+
+#[cfg(feature = "bip39")]
+fn parse_in_any_list(mnemonic: &str) -> Result<Mnemonic, bip39::Error> {
+    Mnemonic::parse_in(READ_ORDER[0], mnemonic).or_else(|english| {
+        READ_ORDER[1..]
+            .iter()
+            .find_map(|language| Mnemonic::parse_in(*language, mnemonic).ok())
+            .ok_or(english)
+    })
 }
 
 /// Words in the phrase drawn for a new wallet. Every reader accepts a
