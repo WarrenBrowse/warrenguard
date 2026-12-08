@@ -20,7 +20,7 @@ mod keys;
 mod packet;
 mod varint;
 
-pub use clienthello::{ClientHelloInfo, parse_client_hello};
+pub use clienthello::{ClientHelloInfo, KeyShareEntry, parse_client_hello};
 pub use error::Ja4Error;
 pub use frames::reassemble_client_hello;
 pub use ja4::ja4;

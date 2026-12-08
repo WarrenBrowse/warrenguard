@@ -19,6 +19,21 @@ pub struct ClientHelloInfo {
     pub alpn: Vec<Vec<u8>>,
     /// Signature algorithms (ext `0x000d`) in order.
     pub sig_algs: Vec<u16>,
+    /// Supported groups (ext `0x000a`) in wire order. Not a JA4 input: read to
+    /// check which key exchanges a client offers, and in which order.
+    pub supported_groups: Vec<u16>,
+    /// Key share entries (ext `0x0033`) in wire order. Not a JA4 input either.
+    pub key_shares: Vec<KeyShareEntry>,
+}
+
+/// One entry of a ClientHello `key_share` extension: the group and the length
+/// of the share the client sent for it (the share bytes are not kept).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyShareEntry {
+    /// The named group the share is for.
+    pub group: u16,
+    /// Length of the share in bytes.
+    pub len: usize,
 }
 
 /// Cursor over a byte buffer with fallible big-endian reads.
@@ -80,6 +95,8 @@ pub fn parse_client_hello(hs: &[u8]) -> Result<ClientHelloInfo, Ja4Error> {
     let mut has_sni = false;
     let mut alpn = Vec::new();
     let mut sig_algs = Vec::new();
+    let mut supported_groups = Vec::new();
+    let mut key_shares = Vec::new();
     let mut tls_version = legacy_version;
 
     if r.remaining() >= 2 {
@@ -95,6 +112,9 @@ pub fn parse_client_hello(hs: &[u8]) -> Result<ClientHelloInfo, Ja4Error> {
                 0x0010 => alpn = parse_alpn(data)?,
                 // signature_algorithms: 2-byte list length, then the u16 list.
                 0x000d => sig_algs = u16_list(data.get(2..).unwrap_or_default())?,
+                // supported_groups: 2-byte list length, then the u16 list.
+                0x000a => supported_groups = u16_list(data.get(2..).unwrap_or_default())?,
+                0x0033 => key_shares = parse_key_shares(data)?,
                 0x002b => {
                     tls_version = highest_supported_version(data).unwrap_or(legacy_version);
                 }
@@ -110,7 +130,25 @@ pub fn parse_client_hello(hs: &[u8]) -> Result<ClientHelloInfo, Ja4Error> {
         extensions,
         alpn,
         sig_algs,
+        supported_groups,
+        key_shares,
     })
+}
+
+fn parse_key_shares(data: &[u8]) -> Result<Vec<KeyShareEntry>, Ja4Error> {
+    // key_share (ClientHello form): u16 list length, then
+    // [u16 group, u16 share length, share]*.
+    let mut r = Reader::new(data);
+    let list_len = usize::from(r.u16()?);
+    let mut inner = Reader::new(r.take(list_len)?);
+    let mut out = Vec::new();
+    while inner.remaining() > 0 {
+        let group = inner.u16()?;
+        let len = usize::from(inner.u16()?);
+        inner.take(len)?;
+        out.push(KeyShareEntry { group, len });
+    }
+    Ok(out)
 }
 
 fn u16_list(b: &[u8]) -> Result<Vec<u16>, Ja4Error> {
@@ -143,4 +181,70 @@ fn highest_supported_version(data: &[u8]) -> Option<u16> {
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .filter(|v| !is_grease(*v))
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ClientHello carrying only the two extensions under test, built by hand
+    /// so the parser is checked against bytes it did not produce.
+    fn hello_with_groups_and_shares() -> Vec<u8> {
+        let mut ext = Vec::new();
+        // supported_groups: 2-byte list length, then the u16 list.
+        ext.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x11, 0xec, 0x00, 0x1d]);
+        // key_share (ClientHello form): 2-byte list length, then entries of
+        // group (2) || share length (2) || share.
+        let shares: Vec<u8> = vec![
+            0x11, 0xec, 0x00, 0x03, 0xaa, 0xbb, 0xcc, 0x00, 0x1d, 0x00, 0x02, 0xdd, 0xee,
+        ];
+        ext.extend_from_slice(&[0x00, 0x33]);
+        ext.extend_from_slice(&u16::try_from(shares.len() + 2).unwrap().to_be_bytes());
+        ext.extend_from_slice(&u16::try_from(shares.len()).unwrap().to_be_bytes());
+        ext.extend_from_slice(&shares);
+
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session_id
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // one cipher suite
+        body.extend_from_slice(&[0x01, 0x00]); // null compression
+        body.extend_from_slice(&u16::try_from(ext.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = vec![0x01];
+        hs.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+        hs
+    }
+
+    #[test]
+    fn parses_supported_groups_and_key_share_entries_in_wire_order() {
+        let info = parse_client_hello(&hello_with_groups_and_shares()).expect("parses");
+        assert_eq!(info.supported_groups, [0x11ec, 0x001d]);
+        assert_eq!(
+            info.key_shares,
+            [
+                KeyShareEntry {
+                    group: 0x11ec,
+                    len: 3
+                },
+                KeyShareEntry {
+                    group: 0x001d,
+                    len: 2
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_share_entry_longer_than_its_extension_is_malformed() {
+        let mut hs = hello_with_groups_and_shares();
+        // The last share claims 2 bytes; make it claim 3 so it overruns.
+        let at = hs.len() - 3;
+        hs[at] = 0x03;
+        assert!(matches!(
+            parse_client_hello(&hs),
+            Err(Ja4Error::MalformedClientHello)
+        ));
+    }
 }

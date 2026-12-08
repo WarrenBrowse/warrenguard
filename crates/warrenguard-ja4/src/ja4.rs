@@ -129,6 +129,8 @@ mod tests {
             extensions: vec![0x0a0a, 0x0000, 0x0010, 0x000d, 0x002b],
             alpn: vec![b"h3".to_vec()],
             sig_algs: vec![0x0403, 0x0804],
+            supported_groups: vec![0x001d],
+            key_shares: Vec::new(),
         }
     }
 
