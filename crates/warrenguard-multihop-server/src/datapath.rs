@@ -1803,6 +1803,7 @@ pub(crate) mod tests {
     ) -> Vec<u8> {
         let mut p = vec![0u8; 24];
         p[0] = 0x45;
+        p[6] = 0x40; // DF, as Linux TCP sets it
         p[9] = 6; // TCP
         p[12..16].copy_from_slice(&src_ip.octets());
         p[16..20].copy_from_slice(&dst_ip.octets());
@@ -1886,6 +1887,7 @@ pub(crate) mod tests {
     fn adapt_inner_for_budget_reflects_frag_needed_for_an_oversized_non_syn_packet() {
         let mut pkt = vec![0u8; 1300];
         pkt[0] = 0x45;
+        pkt[6] = 0x40; // DF: the sender does path MTU discovery
         pkt[9] = 17; // UDP: irrelevant to the too-large path
         pkt[12..16].copy_from_slice(&[93, 184, 216, 34]);
         pkt[16..20].copy_from_slice(&[10, 66, 12, 34]);
@@ -1910,6 +1912,7 @@ pub(crate) mod tests {
         // drops. The client's tunnel address is a peer on the device.
         let mut pkt = vec![0u8; 1300];
         pkt[0] = 0x45;
+        pkt[6] = 0x40; // DF: the sender does path MTU discovery
         pkt[9] = 17;
         pkt[12..16].copy_from_slice(&[93, 184, 216, 34]);
         pkt[16..20].copy_from_slice(&[10, 66, 12, 34]);

@@ -315,8 +315,9 @@ pub fn uplink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
 /// [`build_frag_needed`] preconfigured for the exit downlink: the reflected
 /// ICMP error is sourced from the address the dropped packet was going to,
 /// the client's tunnel address, and carries the live transmit `budget` as the
-/// next-hop MTU. Returns `None` as [`build_frag_needed`] does, and for a
-/// packet whose destination is not a unicast address.
+/// next-hop MTU. Returns `None` as [`build_frag_needed`] does, for a packet
+/// whose destination is not a unicast address, and for an IPv4 packet that
+/// allowed fragmentation (RFC 1191 answers only one that forbade it).
 ///
 /// The exit writes the reflection into its TUN for the kernel to forward to
 /// the origin server, and the tunnel gateway is the exit's own address on
@@ -334,6 +335,9 @@ pub fn downlink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
             {
                 return None;
             }
+            if dropped.get(6).is_none_or(|flags| flags & 0x40 == 0) {
+                return None;
+            }
             build_frag_needed(dropped, budget, dst, Ipv6Addr::UNSPECIFIED)
         }
         Some(6) => {
@@ -344,6 +348,53 @@ pub fn downlink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
             build_frag_needed(dropped, budget, Ipv4Addr::UNSPECIFIED, dst)
         }
         _ => None,
+    }
+}
+
+/// True when the packet carries no transport header to quote: a fragment
+/// other than the first, or an IPv6 header chain that cannot be walked to its
+/// end. No ICMP error may be generated about one (RFC 1122 section 3.2.2),
+/// and on the exit it matters beyond the RFC: conntrack cannot relate such an
+/// error to any connection, so the masquerade leaves it alone and it would
+/// leave the uplink from the client's tunnel address.
+fn quotes_no_transport_header(pkt: &[u8]) -> bool {
+    const HOP_BY_HOP: u8 = 0;
+    const ROUTING: u8 = 43;
+    const FRAGMENT: u8 = 44;
+    const AUTHENTICATION: u8 = 51;
+    const DESTINATION: u8 = 60;
+    match pkt.first().map(|b| b >> 4) {
+        Some(4) => pkt
+            .get(6..8)
+            .is_none_or(|f| u16::from_be_bytes([f[0], f[1]]) & 0x1fff != 0),
+        Some(6) => {
+            let mut next = match pkt.get(6) {
+                Some(&next) => next,
+                None => return true,
+            };
+            let mut at = IPV6_HEADER;
+            // A real chain holds a handful of headers; a longer one is refused.
+            for _ in 0..8 {
+                let Some(header) = pkt.get(at..at + 4) else {
+                    return matches!(
+                        next,
+                        HOP_BY_HOP | ROUTING | FRAGMENT | AUTHENTICATION | DESTINATION
+                    );
+                };
+                let len = match next {
+                    HOP_BY_HOP | ROUTING | DESTINATION => (usize::from(header[1]) + 1) * 8,
+                    AUTHENTICATION => (usize::from(header[1]) + 2) * 4,
+                    FRAGMENT => {
+                        return u16::from_be_bytes([header[2], header[3]]) >> 3 != 0;
+                    }
+                    _ => return false,
+                };
+                next = header[0];
+                at += len;
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -405,7 +456,7 @@ pub(crate) fn build_icmp_error(
     gw_v4: std::net::Ipv4Addr,
     gw_v6: std::net::Ipv6Addr,
 ) -> Option<Vec<u8>> {
-    if is_icmp_error(dropped) {
+    if is_icmp_error(dropped) || quotes_no_transport_header(dropped) {
         return None;
     }
     match dropped.first().map(|b| b >> 4) {
@@ -666,6 +717,8 @@ mod tests {
         let mut pkt = vec![0u8; total];
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        // DF, as Linux TCP sets it.
+        pkt[6] = 0x40;
         pkt[8] = 64;
         pkt[9] = 6;
         pkt[12..16].copy_from_slice(&[93, 184, 216, 34]);
@@ -932,6 +985,71 @@ mod tests {
         assert!(downlink_frag_needed(&mcast6, 1076).is_none());
         assert!(downlink_frag_needed(&[0x45; 12], 1076).is_none());
         assert!(downlink_frag_needed(&[], 1076).is_none());
+    }
+
+    /// An IPv6 packet whose header chain is a hop-by-hop options header then a
+    /// Fragment header at `offset` (in 8-byte units), with the more flag set.
+    fn v6_fragment(offset: u16) -> Vec<u8> {
+        let mut pkt = v6_syn(&linux_syn_options(1440), 0x02);
+        let tcp = pkt.split_off(IPV6_HEADER);
+        pkt[6] = 0;
+        pkt.extend_from_slice(&[44, 0, 1, 4, 0, 0, 0, 0]);
+        let frag = (offset << 3) | 1;
+        pkt.extend_from_slice(&[6, 0]);
+        pkt.extend_from_slice(&frag.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0x2a, 0x2a]);
+        pkt.extend_from_slice(&tcp);
+        let payload = (pkt.len() - IPV6_HEADER) as u16;
+        pkt[4..6].copy_from_slice(&payload.to_be_bytes());
+        pkt
+    }
+
+    /// A non-initial fragment quotes no transport header, so the exit's
+    /// conntrack cannot relate an error about it to any connection, the
+    /// masquerade leaves it alone, and it would leave the exit from the
+    /// client's tunnel address. RFC 1122 section 3.2.2 forbids it anyway.
+    #[test]
+    fn no_ptb_about_a_non_initial_fragment() {
+        let mut later = v4_syn(&linux_syn_options(1460), 0x02);
+        later[6..8].copy_from_slice(&185u16.to_be_bytes());
+        assert!(downlink_frag_needed(&later, 1076).is_none(), "v4 downlink");
+        assert!(uplink_frag_needed(&later, 1076).is_none(), "v4 uplink");
+        assert!(
+            downlink_frag_needed(&v6_fragment(185), 1076).is_none(),
+            "v6"
+        );
+        assert!(
+            uplink_frag_needed(&v6_fragment(185), 1076).is_none(),
+            "v6 up"
+        );
+    }
+
+    /// The first IPv6 fragment carries the ports, so it is related and
+    /// answered.
+    #[test]
+    fn a_ptb_answers_the_first_v6_fragment() {
+        assert!(downlink_frag_needed(&v6_fragment(0), 1076).is_some());
+    }
+
+    /// A chain that ends inside an extension header hides whether the packet
+    /// is a later fragment.
+    #[test]
+    fn no_ptb_about_a_v6_chain_cut_inside_an_extension_header() {
+        let mut cut = v6_fragment(0);
+        cut.truncate(IPV6_HEADER + 8 + 2);
+        assert!(downlink_frag_needed(&cut, 1076).is_none());
+    }
+
+    /// RFC 1191: frag-needed answers a packet that forbade fragmentation. A
+    /// sender that allowed it does no path MTU discovery on it, and the first
+    /// fragment of a datagram the exit's kernel cut again carries no DF.
+    #[test]
+    fn the_downlink_answers_only_a_packet_that_forbade_fragmentation() {
+        let mut may_fragment = v4_syn(&linux_syn_options(1460), 0x02);
+        may_fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(downlink_frag_needed(&may_fragment, 1076).is_none(), "MF");
+        may_fragment[6..8].copy_from_slice(&0u16.to_be_bytes());
+        assert!(downlink_frag_needed(&may_fragment, 1076).is_none(), "no DF");
     }
 
     #[test]
