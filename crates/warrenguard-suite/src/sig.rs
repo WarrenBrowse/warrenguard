@@ -90,6 +90,11 @@ impl SigAlg {
     /// (plan section 4.2).
     pub const WALLET: Self = Self::MlDsa65Ed25519;
 
+    /// The rule of the frozen formats that carry no suite id. A trust list
+    /// that pins such a format's keys beside newer ones names them by this
+    /// role, so its reader tells the two apart without naming an algorithm.
+    pub const FROZEN_FORMATS: Self = Self::Ed25519Legacy;
+
     /// The hash-based key of an operator-held anchor, kept on a seed of its
     /// own, that signs successions only (plan section 4.2).
     pub const OPERATOR_HASH_ANCHOR: Self = Self::SlhDsaSha2_256s;
@@ -254,5 +259,11 @@ mod tests {
             &[Family::HashFunctions]
         );
         assert_eq!(SigAlg::ACCOUNT_HASH_ANCHOR.public_key_len(), 48);
+    }
+
+    #[test]
+    fn the_frozen_formats_role_is_the_legacy_rule_alone() {
+        assert_eq!(SigAlg::FROZEN_FORMATS.text_id(), "ed25519_legacy");
+        assert_eq!(SigAlg::FROZEN_FORMATS.families(), &[Family::Curve25519]);
     }
 }
