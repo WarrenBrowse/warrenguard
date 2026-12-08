@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use warrenguard_suite::PolicyRow;
 use warrenguard_suite::signature::{
-    AnchorKey, KeyError, SetError, SetRefusal, SignatureSet, SigningKey, Verification, evaluate,
+    AnchorKey, Hedge, KeyError, SetError, SetRefusal, SignatureSet, SigningKey, Verification,
+    evaluate,
 };
 
 use crate::auth::CHANNEL_BINDING_LEN;
@@ -51,7 +52,7 @@ pub const MAX_NODE_PROOF_LEN: usize = 16 * 1024;
 const PROOF_STREAMS: usize = 2;
 
 /// Length of the random hedge a signer draws.
-pub const NODE_PROOF_HEDGE_LEN: usize = 32;
+pub const NODE_PROOF_HEDGE_LEN: usize = core::mem::size_of::<Hedge>();
 
 /// The exported value of one connection.
 pub type NodeProofBinding = [u8; CHANNEL_BINDING_LEN];
@@ -124,7 +125,7 @@ pub fn node_proof_message(binding: &NodeProofBinding) -> Vec<u8> {
 /// [`NodeProofError::Sign`] when a key cannot sign, `Malformed` when the set
 /// cannot be encoded.
 pub fn sign_node_proof(
-    keys: &[(&SigningKey, [u8; NODE_PROOF_HEDGE_LEN])],
+    keys: &[(&SigningKey, Hedge)],
     binding: &NodeProofBinding,
 ) -> Result<Vec<u8>, NodeProofError> {
     let message = node_proof_message(binding);
@@ -177,7 +178,7 @@ pub fn verify_node_proof(
 /// Any [`NodeProofError`] of the export, the signature or the stream.
 pub async fn send_node_proof(
     conn: &quinn::Connection,
-    keys: &[(&SigningKey, [u8; NODE_PROOF_HEDGE_LEN])],
+    keys: &[(&SigningKey, Hedge)],
 ) -> Result<quinn::SendStream, NodeProofError> {
     let wire = sign_node_proof(keys, &node_proof_binding(conn)?)?;
     let (mut send, _recv) = conn.open_bi().await.map_err(|_| NodeProofError::Stream)?;
