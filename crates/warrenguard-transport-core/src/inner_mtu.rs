@@ -315,9 +315,8 @@ pub fn uplink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
 /// [`build_frag_needed`] preconfigured for the exit downlink: the reflected
 /// ICMP error is sourced from the address the dropped packet was going to,
 /// the client's tunnel address, and carries the live transmit `budget` as the
-/// next-hop MTU. Returns `None` as [`build_frag_needed`] does, for a packet
-/// whose destination is not a unicast address, and for an IPv4 packet that
-/// allowed fragmentation (RFC 1191 answers only one that forbade it).
+/// next-hop MTU. Returns `None` as [`build_frag_needed`] does, and for a
+/// packet whose destination is not a unicast address.
 ///
 /// The exit writes the reflection into its TUN for the kernel to forward to
 /// the origin server, and the tunnel gateway is the exit's own address on
@@ -333,9 +332,6 @@ pub fn downlink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
             let dst = Ipv4Addr::from(<[u8; 4]>::try_from(dropped.get(16..20)?).ok()?);
             if dst.is_multicast() || dst.is_broadcast() || dst.is_unspecified() || dst.is_loopback()
             {
-                return None;
-            }
-            if dropped.get(6).is_none_or(|flags| flags & 0x40 == 0) {
                 return None;
             }
             build_frag_needed(dropped, budget, dst, Ipv6Addr::UNSPECIFIED)
@@ -1040,16 +1036,18 @@ mod tests {
         assert!(downlink_frag_needed(&cut, 1076).is_none());
     }
 
-    /// RFC 1191: frag-needed answers a packet that forbade fragmentation. A
-    /// sender that allowed it does no path MTU discovery on it, and the first
-    /// fragment of a datagram the exit's kernel cut again carries no DF.
+    /// A server that let its datagram be fragmented still lowers its path MTU
+    /// on the error and cuts the next ones to fit: measured on a real exit, a
+    /// Linux server's 3000-byte non-DF UDP answers went from 0 of 5 delivered
+    /// whole to 4 of 5 once the first fragment was answered. That first
+    /// fragment carries the ports, so conntrack relates the error.
     #[test]
-    fn the_downlink_answers_only_a_packet_that_forbade_fragmentation() {
-        let mut may_fragment = v4_syn(&linux_syn_options(1460), 0x02);
-        may_fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
-        assert!(downlink_frag_needed(&may_fragment, 1076).is_none(), "MF");
-        may_fragment[6..8].copy_from_slice(&0u16.to_be_bytes());
-        assert!(downlink_frag_needed(&may_fragment, 1076).is_none(), "no DF");
+    fn the_downlink_answers_the_first_fragment_of_a_datagram_that_allowed_fragmentation() {
+        let mut first = v4_syn(&linux_syn_options(1460), 0x02);
+        first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(downlink_frag_needed(&first, 1076).is_some(), "MF, no DF");
+        first[6..8].copy_from_slice(&0u16.to_be_bytes());
+        assert!(downlink_frag_needed(&first, 1076).is_some(), "no DF");
     }
 
     #[test]
