@@ -55,6 +55,12 @@ pub enum SigAlg {
     SlhDsaSha2_256s = 0x0004,
     /// `0x0005`, `slh_dsa_sha2_192s`: SLH-DSA-SHA2-192s, FIPS 205.
     SlhDsaSha2_192s = 0x0005,
+    /// `0xff01`, `agility_drill`: the fictitious suite of the agility drill
+    /// (plan rule R10), in test builds only. Built from a hash with no
+    /// security claim, with sizes no real suite has, so a format that
+    /// carries it proves it reads every length from the registry.
+    #[cfg(feature = "agility-drill")]
+    AgilityDrill = 0xff01,
 }
 
 /// Why a value names no [`SigAlg`].
@@ -81,6 +87,17 @@ impl SigAlg {
         Self::SlhDsaSha2_256s,
         Self::SlhDsaSha2_192s,
     ];
+
+    #[cfg(feature = "agility-drill")]
+    const DRILL: [Self; 1] = [Self::AgilityDrill];
+    #[cfg(not(feature = "agility-drill"))]
+    const DRILL: [Self; 0] = [];
+
+    /// Every suite this build can read: the registry, and the drill suite in
+    /// a build of the agility drill.
+    pub fn readable() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain(Self::DRILL)
+    }
 
     /// The suite of the trust anchors and signers born from a random seed
     /// (plan section 4.2, decision D14).
@@ -119,6 +136,8 @@ impl SigAlg {
             Self::MlDsa87EcdsaP384 => "mldsa87_ecdsa_p384_sha512",
             Self::SlhDsaSha2_256s => "slh_dsa_sha2_256s",
             Self::SlhDsaSha2_192s => "slh_dsa_sha2_192s",
+            #[cfg(feature = "agility-drill")]
+            Self::AgilityDrill => "agility_drill",
         }
     }
 
@@ -132,8 +151,7 @@ impl SigAlg {
         if text_id.is_empty() {
             return Err(SigAlgError::Empty);
         }
-        Self::ALL
-            .into_iter()
+        Self::readable()
             .find(|alg| alg.text_id() == text_id)
             .ok_or(SigAlgError::UnknownTextId)
     }
@@ -146,6 +164,8 @@ impl SigAlg {
             Self::MlDsa65Ed25519 => &[Family::ModuleLattices, Family::Curve25519],
             Self::MlDsa87EcdsaP384 => &[Family::ModuleLattices, Family::P384],
             Self::SlhDsaSha2_256s | Self::SlhDsaSha2_192s => &[Family::HashFunctions],
+            #[cfg(feature = "agility-drill")]
+            Self::AgilityDrill => &[Family::DrillPostQuantum, Family::DrillClassical],
         }
     }
 
@@ -160,6 +180,8 @@ impl SigAlg {
             Self::MlDsa87EcdsaP384 => 2592 + 97,
             Self::SlhDsaSha2_256s => 64,
             Self::SlhDsaSha2_192s => 48,
+            #[cfg(feature = "agility-drill")]
+            Self::AgilityDrill => 4099,
         }
     }
 
@@ -174,6 +196,8 @@ impl SigAlg {
             Self::MlDsa87EcdsaP384 => 4627 + 104,
             Self::SlhDsaSha2_256s => 29792,
             Self::SlhDsaSha2_192s => 16224,
+            #[cfg(feature = "agility-drill")]
+            Self::AgilityDrill => 7001,
         }
     }
 
@@ -197,6 +221,8 @@ impl SigAlg {
             Self::MlDsa87EcdsaP384 => 32 + 56,
             Self::SlhDsaSha2_256s => 3 * 32,
             Self::SlhDsaSha2_192s => 3 * 24,
+            #[cfg(feature = "agility-drill")]
+            Self::AgilityDrill => 32,
         }
     }
 
@@ -208,6 +234,8 @@ impl SigAlg {
             Self::MlDsa65Ed25519 => Some("COMPSIG-MLDSA65-Ed25519-SHA512"),
             Self::MlDsa87EcdsaP384 => Some("COMPSIG-MLDSA87-ECDSA-P384-SHA512"),
             Self::Ed25519Legacy | Self::SlhDsaSha2_256s | Self::SlhDsaSha2_192s => None,
+            #[cfg(feature = "agility-drill")]
+            Self::AgilityDrill => None,
         }
     }
 }
@@ -222,8 +250,7 @@ impl TryFrom<u16> for SigAlg {
     type Error = SigAlgError;
 
     fn try_from(id: u16) -> Result<Self, Self::Error> {
-        Self::ALL
-            .into_iter()
+        Self::readable()
             .find(|alg| alg.id() == id)
             .ok_or(SigAlgError::Unknown(id))
     }

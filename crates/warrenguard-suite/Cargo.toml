@@ -28,6 +28,10 @@ signatures = [
     "dep:serde",
     "dep:zeroize",
 ]
+# The fictitious suite and families of the agility drill (plan rule R10):
+# test builds only, never a shipped one. A consumer's tests enable it on
+# their dev-dependency to carry the drill suite through their own formats.
+agility-drill = ["signatures"]
 
 [dependencies]
 thiserror = { workspace = true }
@@ -78,6 +82,10 @@ required-features = ["signatures"]
 [[test]]
 name = "malformed_input"
 required-features = ["signatures"]
+
+[[test]]
+name = "agility_drill"
+required-features = ["agility-drill"]
 
 [lints]
 workspace = true

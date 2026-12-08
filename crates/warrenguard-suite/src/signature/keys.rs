@@ -201,6 +201,8 @@ const fn slh_variant(alg: SigAlg) -> Option<SlhDsaVariant> {
         SigAlg::SlhDsaSha2_192s => Some(SlhDsaVariant::Sha2_192s),
         SigAlg::SlhDsaSha2_256s => Some(SlhDsaVariant::Sha2_256s),
         SigAlg::Ed25519Legacy | SigAlg::MlDsa65Ed25519 | SigAlg::MlDsa87EcdsaP384 => None,
+        #[cfg(feature = "agility-drill")]
+        SigAlg::AgilityDrill => None,
     }
 }
 
@@ -278,6 +280,8 @@ impl PublicKey {
             }
             SigAlg::SlhDsaSha2_256s | SigAlg::SlhDsaSha2_192s => slh_variant(self.alg)
                 .is_some_and(|v| SLH_DSA.verify(v, &self.bytes, message, &[], signature)),
+            #[cfg(feature = "agility-drill")]
+            SigAlg::AgilityDrill => super::drill::verify(&self.bytes, message, signature),
         }
     }
 }
@@ -351,6 +355,8 @@ impl SigningKey {
             SigAlg::SlhDsaSha2_256s | SigAlg::SlhDsaSha2_192s => slh_variant(alg)
                 .and_then(|v| SLH_DSA.public_key(v, material))
                 .ok_or(KeyError::MaterialLength)?,
+            #[cfg(feature = "agility-drill")]
+            SigAlg::AgilityDrill => super::drill::public_key(material),
         };
         Ok(Self {
             alg,
@@ -403,6 +409,8 @@ impl SigningKey {
             SigAlg::SlhDsaSha2_256s | SigAlg::SlhDsaSha2_192s => slh_variant(self.alg)
                 .and_then(|v| SLH_DSA.sign(v, &self.material, message, &[], &rnd[..v.n()]))
                 .ok_or(KeyError::SignFailed),
+            #[cfg(feature = "agility-drill")]
+            SigAlg::AgilityDrill => Ok(super::drill::sign(self.public.as_bytes(), message)),
         }
     }
 }

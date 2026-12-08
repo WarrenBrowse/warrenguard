@@ -16,6 +16,8 @@
 
 pub mod backend;
 mod composite;
+#[cfg(feature = "agility-drill")]
+mod drill;
 mod ecdsa_p384;
 mod ed25519;
 pub mod keys;

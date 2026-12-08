@@ -36,6 +36,8 @@ impl Combination {
             SigAlg::MlDsa65Ed25519 => Some(Self::MlDsa65Ed25519),
             SigAlg::MlDsa87EcdsaP384 => Some(Self::MlDsa87EcdsaP384),
             SigAlg::Ed25519Legacy | SigAlg::SlhDsaSha2_256s | SigAlg::SlhDsaSha2_192s => None,
+            #[cfg(feature = "agility-drill")]
+            SigAlg::AgilityDrill => None,
         }
     }
 

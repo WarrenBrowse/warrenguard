@@ -15,6 +15,14 @@ pub enum Family {
     P384,
     /// Hash functions alone (SLH-DSA).
     HashFunctions,
+    /// A fictitious post-quantum family of the agility drill (plan rule
+    /// R10), in test builds only: no security claim.
+    #[cfg(feature = "agility-drill")]
+    DrillPostQuantum,
+    /// A fictitious classical family of the agility drill, in test builds
+    /// only.
+    #[cfg(feature = "agility-drill")]
+    DrillClassical,
 }
 
 /// Whether a family is expected to survive a quantum computer.
@@ -44,6 +52,10 @@ impl Family {
             Self::ModuleLattices => "module_lattices",
             Self::P384 => "p384",
             Self::HashFunctions => "hash_functions",
+            #[cfg(feature = "agility-drill")]
+            Self::DrillPostQuantum => "drill_post_quantum",
+            #[cfg(feature = "agility-drill")]
+            Self::DrillClassical => "drill_classical",
         }
     }
 
@@ -52,8 +64,14 @@ impl Family {
     pub fn from_text_id(text_id: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
+            .chain(Self::DRILL)
             .find(|family| family.text_id() == text_id)
     }
+
+    #[cfg(feature = "agility-drill")]
+    const DRILL: [Self; 2] = [Self::DrillPostQuantum, Self::DrillClassical];
+    #[cfg(not(feature = "agility-drill"))]
+    const DRILL: [Self; 0] = [];
 
     /// The class of the family.
     #[must_use]
@@ -61,6 +79,10 @@ impl Family {
         match self {
             Self::Curve25519 | Self::P384 => FamilyClass::Classical,
             Self::ModuleLattices | Self::HashFunctions => FamilyClass::PostQuantum,
+            #[cfg(feature = "agility-drill")]
+            Self::DrillClassical => FamilyClass::Classical,
+            #[cfg(feature = "agility-drill")]
+            Self::DrillPostQuantum => FamilyClass::PostQuantum,
         }
     }
 }
