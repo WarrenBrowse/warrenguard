@@ -18,6 +18,10 @@ publish.workspace = true
 # JA4 fingerprint; enabling it is a gated rollout step, not the default channel.
 default = []
 pq = ["rustls/aws_lc_rs"]
+# The in-band node identity proof `/v2` (`node_proof`): a node's identity key
+# set signs this connection's exported value (plan rules R16 and R17). Signed
+# once per connection, never per packet.
+node-proof = ["dep:warrenguard-suite", "dep:tokio"]
 
 [dependencies]
 warrenguard-wire = { path = "../warrenguard-wire" }
@@ -35,6 +39,8 @@ x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 # ring is already rustls's backend here; named directly for its system RNG.
 ring = "0.17"
+warrenguard-suite = { path = "../warrenguard-suite", features = ["signatures"], optional = true }
+tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
 warrenguard-config = { path = "../warrenguard-config" }
@@ -52,6 +58,10 @@ rustls = { workspace = true, features = ["aws_lc_rs"] }
 # Pins the engine client's JA4 QUIC fingerprint by capturing a real Initial
 # over loopback and decrypting it (tests/ja4_fingerprint.rs).
 warrenguard-ja4 = { path = "../warrenguard-ja4" }
+
+[[test]]
+name = "node_proof_handshake"
+required-features = ["node-proof"]
 
 [lints]
 workspace = true

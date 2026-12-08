@@ -38,6 +38,8 @@ pub mod auth;
 pub mod certs;
 pub mod kx;
 pub mod name;
+#[cfg(feature = "node-proof")]
+pub mod node_proof;
 pub(crate) mod resolver;
 mod verifier;
 
