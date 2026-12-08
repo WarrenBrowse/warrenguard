@@ -121,6 +121,25 @@ fn parse_in_any_list(mnemonic: &str) -> Result<Mnemonic, bip39::Error> {
     })
 }
 
+/// Whether `word` is a word of any list of [`READ_ORDER`], after NFKD,
+/// matched exactly as [`seed_from_mnemonic`] matches it. A screen that takes
+/// a phrase flags a misspelled word with it as soon as the word is typed;
+/// the phrase as a whole still needs one list that holds every word and its
+/// checksum. Whitespace is no part of a word, so a blank or two words are
+/// not one.
+#[cfg(feature = "bip39")]
+#[must_use]
+pub fn is_phrase_word(word: &str) -> bool {
+    if word.is_empty() || word.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut normalized = std::borrow::Cow::Borrowed(word);
+    Mnemonic::normalize_utf8_cow(&mut normalized);
+    READ_ORDER
+        .iter()
+        .any(|language| language.find_word(&normalized).is_some())
+}
+
 /// Words in the phrase drawn for a new wallet. Every reader accepts a
 /// phrase of any valid BIP39 length, so a wallet keeps the phrase it was
 /// created with; only what a new wallet draws follows this value.

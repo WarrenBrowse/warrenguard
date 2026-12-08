@@ -6,7 +6,7 @@
 #![cfg(feature = "bip39")]
 
 use serde::Deserialize;
-use warrenguard_identity::{derive_node_key, seed_from_mnemonic};
+use warrenguard_identity::{derive_node_key, is_phrase_word, seed_from_mnemonic};
 
 #[derive(Deserialize)]
 struct Vectors {
@@ -75,4 +75,54 @@ fn a_phrase_no_single_wordlist_holds_with_its_checksum_is_refused() {
             vec.name
         );
     }
+}
+
+#[test]
+fn every_word_of_an_accepted_phrase_is_a_phrase_word_as_typed() {
+    let v = load();
+    for vec in &v.accept {
+        for word in vec.mnemonic.split_whitespace() {
+            assert!(
+                is_phrase_word(word),
+                "{}: a word of an accepted phrase is not a phrase word",
+                vec.name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_word_is_judged_alone_so_each_word_of_a_mixed_phrase_is_a_phrase_word() {
+    let v = load();
+    let mixed = v
+        .refuse
+        .iter()
+        .find(|r| r.name == "english_and_french_words_mixed")
+        .expect("the mixed-lists vector");
+    for word in mixed.mnemonic.split_whitespace() {
+        assert!(
+            is_phrase_word(word),
+            "{}: a word is judged alone",
+            mixed.name
+        );
+    }
+}
+
+#[test]
+fn a_word_without_its_accents_a_misspelling_a_blank_or_two_words_is_not_a_phrase_word() {
+    let v = load();
+    let dropped = v
+        .refuse
+        .iter()
+        .find(|r| r.name == "french_24_accents_dropped")
+        .expect("the accents-dropped vector");
+    assert!(dropped.mnemonic.split_whitespace().any(|w| w == "mineral"));
+    assert!(!is_phrase_word("mineral"));
+    assert!(is_phrase_word("min\u{e9}ral"));
+    assert!(is_phrase_word("mine\u{301}ral"));
+    assert!(!is_phrase_word("abandn"));
+    assert!(!is_phrase_word(""));
+    assert!(!is_phrase_word(" "));
+    assert!(!is_phrase_word("abandon about"));
+    assert!(!is_phrase_word(" abandon"));
 }
