@@ -117,17 +117,31 @@ mod tests {
         assert!(key.verify(b"GET /v1/subscription", &tag));
         assert!(!key.verify(b"GET /v1/devices", &tag));
         assert!(!key.verify(b"GET /v1/subscription", &tag[..31]));
-        assert!(!SessionKey::from_bytes([8; SESSION_KEY_LEN]).verify(b"GET /v1/subscription", &tag));
+        assert!(
+            !SessionKey::from_bytes([8; SESSION_KEY_LEN]).verify(b"GET /v1/subscription", &tag)
+        );
     }
 
     #[test]
     fn a_session_key_depends_on_the_secret_the_audience_and_the_id() {
         let id = [1u8; SESSION_ID_LEN];
         let base = SessionKey::derive(b"secret", "api", &id);
-        assert_ne!(base.as_bytes(), SessionKey::derive(b"secret", "forum", &id).as_bytes());
-        assert_ne!(base.as_bytes(), SessionKey::derive(b"other", "api", &id).as_bytes());
-        assert_ne!(base.as_bytes(), SessionKey::derive(b"secret", "api", &[2; SESSION_ID_LEN]).as_bytes());
-        assert_eq!(base.as_bytes(), SessionKey::derive(b"secret", "api", &id).as_bytes());
+        assert_ne!(
+            base.as_bytes(),
+            SessionKey::derive(b"secret", "forum", &id).as_bytes()
+        );
+        assert_ne!(
+            base.as_bytes(),
+            SessionKey::derive(b"other", "api", &id).as_bytes()
+        );
+        assert_ne!(
+            base.as_bytes(),
+            SessionKey::derive(b"secret", "api", &[2; SESSION_ID_LEN]).as_bytes()
+        );
+        assert_eq!(
+            base.as_bytes(),
+            SessionKey::derive(b"secret", "api", &id).as_bytes()
+        );
     }
 
     #[test]

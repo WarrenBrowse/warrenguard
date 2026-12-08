@@ -233,7 +233,7 @@ mod tests {
     fn node_key(byte: u8) -> SigningKey {
         SigningKey::derive(
             &HolderSeed::from_bytes([byte; 32]),
-            &KeyClass::new("node").expect("a class"),
+            KeyClass::new("node").expect("a class"),
             SigAlg::WALLET,
             KeyPurpose::Objects,
         )
@@ -242,7 +242,7 @@ mod tests {
 
     fn identity(key: &SigningKey) -> Vec<AnchorKey> {
         vec![AnchorKey {
-            key: key.public_key(),
+            key: key.public_key().clone(),
             purpose: KeyPurpose::Objects,
         }]
     }
@@ -259,9 +259,15 @@ mod tests {
 
     #[test]
     fn the_labels_are_frozen_and_distinct_from_v1() {
-        assert_eq!(NODE_PROOF_EXPORTER_LABEL, b"warrenguard in-band node proof v2");
+        assert_eq!(
+            NODE_PROOF_EXPORTER_LABEL,
+            b"warrenguard in-band node proof v2"
+        );
         assert_eq!(NODE_PROOF_CONTEXT, b"warrenguard/inband-node-proof/v2");
-        assert_ne!(NODE_PROOF_EXPORTER_LABEL, crate::auth::CLIENT_AUTH_EXPORTER_LABEL);
+        assert_ne!(
+            NODE_PROOF_EXPORTER_LABEL,
+            crate::auth::CLIENT_AUTH_EXPORTER_LABEL
+        );
         assert_ne!(NODE_PROOF_CONTEXT, crate::auth::RELAY_AUTH_CONTEXT_V1);
         assert_eq!(NODE_PROOF_VERSION, 2);
     }
@@ -297,7 +303,9 @@ mod tests {
             Err(NodeProofError::Malformed)
         ));
         let wire = sign_node_proof(&[(&key, [3; NODE_PROOF_HEDGE_LEN])], &binding).expect("signs");
-        assert!(verify_node_proof(&identity(&key), &row(), &binding, &wire[..wire.len() - 1]).is_err());
+        assert!(
+            verify_node_proof(&identity(&key), &row(), &binding, &wire[..wire.len() - 1]).is_err()
+        );
     }
 
     #[test]

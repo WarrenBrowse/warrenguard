@@ -23,7 +23,7 @@ const WAIT: Duration = Duration::from_millis(400);
 fn identity_key() -> SigningKey {
     SigningKey::derive(
         &HolderSeed::from_bytes([0x5a; 32]),
-        &KeyClass::new("node").expect("a class"),
+        KeyClass::new("node").expect("a class"),
         SigAlg::WALLET,
         KeyPurpose::Objects,
     )
@@ -32,14 +32,19 @@ fn identity_key() -> SigningKey {
 
 fn identity(key: &SigningKey) -> Vec<AnchorKey> {
     vec![AnchorKey {
-        key: key.public_key(),
+        key: key.public_key().clone(),
         purpose: KeyPurpose::Objects,
     }]
 }
 
 fn row() -> PolicyRow {
-    PolicyRow::new(SigPolicy::Hybrid, vec![SigAlg::WALLET], vec![SigAlg::WALLET], vec![])
-        .expect("the node row")
+    PolicyRow::new(
+        SigPolicy::Hybrid,
+        vec![SigAlg::WALLET],
+        vec![SigAlg::WALLET],
+        vec![],
+    )
+    .expect("the node row")
 }
 
 /// A server pinned by its Ed25519 TLS key and a client that dials it by that
@@ -61,7 +66,9 @@ fn pair(tls_key: &TlsKey) -> Pair {
     let server = quinn::Endpoint::server(server_cfg, loopback).expect("server bind");
     let addr = server.local_addr().expect("server addr");
     let client = quinn::Endpoint::client(loopback).expect("client bind");
-    let sni = name::encode(WarrenPubkey::from_bytes(*tls_key.verifying_key().as_bytes()));
+    let sni = name::encode(WarrenPubkey::from_bytes(
+        *tls_key.verifying_key().as_bytes(),
+    ));
     Pair {
         server,
         client,
