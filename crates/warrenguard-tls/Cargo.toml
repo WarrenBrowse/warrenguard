@@ -12,10 +12,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Post-quantum handshake: swaps the crypto provider to aws-lc-rs and offers the
-# hybrid group X25519MLKEM768 (see `pq_crypto_provider`). Off by default because
-# aws-lc-rs pulls a C toolchain build dep and the hybrid ClientHello changes the
-# JA4 fingerprint; enabling it is a gated rollout step, not the default channel.
+# `pq_crypto_provider`: the aws-lc-rs provider with the same key-exchange list
+# as the default one (X25519MLKEM768, then X25519). The default provider already
+# offers the hybrid, in pure Rust on ring; this one is the independent oracle and
+# a drop-in for targets that build aws-lc-rs. Off by default because aws-lc-rs
+# pulls a C toolchain build dependency.
 default = []
 pq = ["rustls/aws_lc_rs"]
 # The in-band node identity proof `/v2` (`node_proof`): a node's identity key

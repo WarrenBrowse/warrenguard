@@ -30,6 +30,11 @@ hex = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+# Builds a client offering chosen key-exchange groups (tests/relay_server_basic.rs).
+rustls = { workspace = true }
+# Decrypts and reassembles the client's Initial flight as an on-path observer does
+# (tests/client_initial_obfuscation_loopback.rs).
+warrenguard-ja4 = { path = "../warrenguard-ja4" }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "net", "time"] }
 hex = { workspace = true }
 serde_json = { workspace = true }

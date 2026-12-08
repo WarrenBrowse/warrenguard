@@ -170,6 +170,10 @@ jobs:
       # Lot 7) sit behind features of their own as well.
       - run: cargo nextest run --locked -p warrenguard-suite --features session --retries 2
       - run: cargo nextest run --locked -p warrenguard-tls --features node-proof --retries 2
+      # The aws-lc-rs provider of the `pq` feature must offer the same
+      # key-exchange list as the default one; that comparison only compiles
+      # with the feature on.
+      - run: cargo nextest run --locked -p warrenguard-tls --features pq --retries 2
       # nextest runs no doctest, and the suite registry holds the absence of a
       # `Default` on its types with a compile_fail doctest.
       - run: cargo test --locked -p warrenguard-suite --doc --features signatures

@@ -108,3 +108,92 @@ async fn client_first_initial_datagram_is_padded_for_obfuscation() {
         sizes.len()
     );
 }
+
+/// Captures the obfuscated client's first Initial burst (no PTO
+/// retransmission folded in), as `client_first_initial_datagram_is_padded_for_obfuscation`
+/// does, and returns the datagrams with the SNI the client dialed.
+async fn obfuscated_first_flight() -> (Vec<Vec<u8>>, String) {
+    let tap = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind udp tap");
+    let tap_addr: SocketAddr = tap.local_addr().expect("tap addr");
+    let mut client_cfg =
+        make_client_config(default_crypto_provider(), &[ALPN_H3]).expect("client config");
+    client_cfg.transport_config(
+        warrenguard_transport_core::warren_transport_config_client_with_gso(false),
+    );
+    let endpoint = Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).expect("client endpoint bind");
+    let server_name = tls_name::encode(WarrenPubkey::from_bytes([0x12; 32]));
+    let mut connecting = endpoint
+        .connect_with(client_cfg, tap_addr, &server_name)
+        .expect("connect setup");
+    let driver = tokio::spawn(async move {
+        let _ = (&mut connecting).await;
+    });
+
+    let mut datagrams = Vec::new();
+    let mut buf = [0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), tap.recv_from(&mut buf))
+        .await
+        .expect("client emitted no Initial datagram within 5s")
+        .expect("tap recv_from");
+    datagrams.push(buf[..n].to_vec());
+    while let Ok(Ok((n, _))) =
+        tokio::time::timeout(Duration::from_millis(250), tap.recv_from(&mut buf)).await
+    {
+        datagrams.push(buf[..n].to_vec());
+    }
+    driver.abort();
+    endpoint.close(quinn::VarInt::from_u32(0), b"test done");
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+    (datagrams, server_name)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_still_splits_with_the_hybrid_key_share() {
+    // The hybrid key share makes the ClientHello about 1.5 kB, so it spans two
+    // Initials on its own, as a browser's does. The forced split must still
+    // hold: the first datagram carries only the first 64-byte fragment, so
+    // the SNI is never readable from one datagram, and the flight as a whole
+    // reassembles into the ClientHello with both key shares.
+    let (datagrams, server_name) = obfuscated_first_flight().await;
+    assert!(
+        datagrams.len() >= 2,
+        "the ClientHello must span >= 2 Initial datagrams, got {}",
+        datagrams.len()
+    );
+    let payloads: Vec<Vec<u8>> = datagrams
+        .iter()
+        .map(|d| warrenguard_ja4::decrypt_client_initial(d).expect("each datagram is an Initial"))
+        .collect();
+    assert!(
+        !contains(&payloads[0], server_name.as_bytes()),
+        "the first Initial must not carry the SNI"
+    );
+    let first_alone = warrenguard_ja4::reassemble_client_hello(&payloads[..1])
+        .expect("the first Initial starts the ClientHello at offset 0");
+    assert!(
+        first_alone.len() <= 64,
+        "the first Initial must carry only the capped first fragment, got {} bytes",
+        first_alone.len()
+    );
+    let hello = warrenguard_ja4::reassemble_client_hello(&payloads)
+        .expect("the flight reassembles into one ClientHello");
+    assert!(
+        contains(&hello, server_name.as_bytes()),
+        "the reassembled ClientHello carries the SNI"
+    );
+    let info = warrenguard_ja4::parse_client_hello(&hello).expect("parses");
+    assert_eq!(info.supported_groups, [0x11ec, 0x001d]);
+    assert_eq!(
+        info.key_shares
+            .iter()
+            .map(|k| (k.group, k.len))
+            .collect::<Vec<_>>(),
+        [(0x11ec, 1216), (0x001d, 32)]
+    );
+}

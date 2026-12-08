@@ -124,26 +124,46 @@ fn exit_server_provider_pins_its_kx_groups() {
 }
 
 #[test]
-fn default_crypto_provider_still_offers_only_the_classical_groups() {
-    // A client offering the hybrid sends a 1216-byte key share, which changes
-    // its ClientHello size and JA4 inputs; clients stay classical until that
-    // is changed on purpose. rustls 0.23.48 also reorders this ring default
-    // (secp384r1 first): if this goes red on a bump, pin the list in
-    // `default_crypto_provider` and re-run ja4_fingerprint.rs, do not just
-    // update the expected value.
+fn default_crypto_provider_offers_the_hybrid_then_x25519() {
+    // The list every engine client offers to a server Warren runs: the
+    // hybrid first, then one classical group. rustls 0.23.48 reorders the ring
+    // default (secp384r1 first), so the list is pinned, never read from the
+    // provider default; if this goes red on a bump, re-run ja4_fingerprint.rs
+    // before touching the expected value.
     let names: Vec<NamedGroup> = warrenguard_tls::default_crypto_provider()
         .kx_groups
         .iter()
         .map(|g| g.name())
         .collect();
+    assert_eq!(names, [NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
+}
+
+/// The aws-lc-rs provider of the `pq` feature is the oracle of the pure-Rust
+/// group and a drop-in for targets that build aws-lc-rs: a client must offer
+/// the same groups, in the same order, whichever of the two it was built with.
+#[cfg(feature = "pq")]
+#[test]
+fn kx_list_is_identical_under_both_providers() {
+    let names = |p: Arc<CryptoProvider>| -> Vec<NamedGroup> {
+        p.kx_groups.iter().map(|g| g.name()).collect()
+    };
     assert_eq!(
-        names,
-        [
-            NamedGroup::X25519,
-            NamedGroup::secp256r1,
-            NamedGroup::secp384r1
-        ]
+        names(warrenguard_tls::default_crypto_provider()),
+        names(warrenguard_tls::pq_crypto_provider())
     );
+}
+
+/// The list an installed Warren client offers (the rustls 0.23.46 ring
+/// default, before the hybrid): exits keep serving it.
+fn installed_client_provider() -> Arc<CryptoProvider> {
+    with_groups(
+        ring::default_provider(),
+        &[
+            ring::kx_group::X25519,
+            ring::kx_group::SECP256R1,
+            ring::kx_group::SECP384R1,
+        ],
+    )
 }
 
 #[test]
@@ -187,10 +207,10 @@ fn server_prefers_hybrid_when_offered_and_falls_back_to_x25519() {
     .expect("handshake completes");
     assert_eq!(group, NamedGroup::X25519MLKEM768);
 
-    // Today's Warren native client (ring default, classical only).
+    // An installed Warren native client (classical only).
     let group = negotiated_group(
         server_config(warrenguard_tls::exit_server_crypto_provider()),
-        client_config(warrenguard_tls::default_crypto_provider()),
+        client_config(installed_client_provider()),
     )
     .expect("handshake completes");
     assert_eq!(group, NamedGroup::X25519);
@@ -472,4 +492,281 @@ fn live_host_negotiates_the_hybrid_with_a_hybrid_only_client() {
     conn.send_close_notify();
     let _ = conn.complete_io(&mut sock);
     let _ = sock.flush();
+}
+
+/// Dials `server_cfg` over loopback QUIC with `client_cfg` and returns the
+/// group [`warrenguard_tls::negotiated_kx_group`] reads on each side.
+async fn quic_negotiated_groups(
+    server_cfg: quinn::ServerConfig,
+    client_cfg: quinn::ClientConfig,
+) -> (Option<NamedGroup>, Option<NamedGroup>) {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let loopback: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+    let server = quinn::Endpoint::server(server_cfg, loopback).expect("server bind");
+    let server_addr = server.local_addr().expect("server addr");
+    let client = quinn::Endpoint::client(loopback).expect("client bind");
+    let server_task = tokio::spawn(async move {
+        let conn = server
+            .accept()
+            .await
+            .expect("server gets Incoming")
+            .await
+            .expect("server handshake completes");
+        (server, conn)
+    });
+    let client_conn = client
+        .connect_with(client_cfg, server_addr, COVER_NAME)
+        .expect("connect_with")
+        .await
+        .expect("client handshake completes");
+    let (server, server_conn) = server_task.await.expect("server task");
+    let groups = (
+        warrenguard_tls::negotiated_kx_group(&client_conn),
+        warrenguard_tls::negotiated_kx_group(&server_conn),
+    );
+    client_conn.close(0u32.into(), b"");
+    server_conn.close(0u32.into(), b"");
+    client.wait_idle().await;
+    server.wait_idle().await;
+    groups
+}
+
+fn quic_x509_server(provider: Arc<CryptoProvider>) -> quinn::ServerConfig {
+    let chain = vec![CertificateDer::from(LEAF_DER.to_vec())];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY_DER.to_vec()));
+    warrenguard_tls::make_server_config_x509(chain, key, provider, &[ALPN_H3])
+        .expect("quic server config")
+}
+
+fn quic_webpki_client(provider: Arc<CryptoProvider>) -> quinn::ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(CA_DER.to_vec()))
+        .expect("add test CA");
+    warrenguard_tls::make_client_config_webpki(roots, provider, &[ALPN_H3])
+        .expect("quic client config")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negotiated_kx_group_reads_the_group_of_a_quic_connection() {
+    // The engine client against an exit that accepts the hybrid.
+    let groups = quic_negotiated_groups(
+        quic_x509_server(warrenguard_tls::exit_server_crypto_provider()),
+        quic_webpki_client(warrenguard_tls::default_crypto_provider()),
+    )
+    .await;
+    assert_eq!(
+        groups,
+        (
+            Some(NamedGroup::X25519MLKEM768),
+            Some(NamedGroup::X25519MLKEM768)
+        )
+    );
+
+    // The same client against an exit built before the hybrid: it answers
+    // the X25519 key share the client sent beside the hybrid one.
+    let groups = quic_negotiated_groups(
+        quic_x509_server(installed_client_provider()),
+        quic_webpki_client(warrenguard_tls::default_crypto_provider()),
+    )
+    .await;
+    assert_eq!(groups, (Some(NamedGroup::X25519), Some(NamedGroup::X25519)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enforce_kx_floor_closes_only_a_connection_below_the_floor() {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    for (server_provider, floor, admitted) in [
+        (
+            installed_client_provider(),
+            warrenguard_tls::KxFloor::Hybrid,
+            false,
+        ),
+        (
+            installed_client_provider(),
+            warrenguard_tls::KxFloor::Classical,
+            true,
+        ),
+        (
+            warrenguard_tls::exit_server_crypto_provider(),
+            warrenguard_tls::KxFloor::Hybrid,
+            true,
+        ),
+    ] {
+        let loopback: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+        let server = quinn::Endpoint::server(quic_x509_server(server_provider), loopback)
+            .expect("server bind");
+        let server_addr = server.local_addr().expect("server addr");
+        let client = quinn::Endpoint::client(loopback).expect("client bind");
+        let accept = {
+            let server = server.clone();
+            tokio::spawn(async move { server.accept().await.expect("incoming").await })
+        };
+        let conn = client
+            .connect_with(
+                quic_webpki_client(warrenguard_tls::default_crypto_provider()),
+                server_addr,
+                COVER_NAME,
+            )
+            .expect("connect_with")
+            .await
+            .expect("client handshake");
+        let server_conn = accept
+            .await
+            .expect("accept task")
+            .expect("server handshake");
+
+        let verdict = warrenguard_tls::enforce_kx_floor(&conn, floor);
+        if admitted {
+            assert_eq!(verdict, Ok(()), "{floor:?}");
+            assert!(
+                conn.close_reason().is_none(),
+                "an admitted connection stays open"
+            );
+        } else {
+            assert_eq!(verdict, Err(warrenguard_tls::KxBelowFloor), "{floor:?}");
+            let seen =
+                tokio::time::timeout(std::time::Duration::from_secs(5), server_conn.closed())
+                    .await
+                    .expect("the server sees the close");
+            assert!(
+                matches!(seen, quinn::ConnectionError::ApplicationClosed(_)),
+                "closed by the client, got {seen:?}"
+            );
+        }
+        conn.close(0u32.into(), b"");
+        client.wait_idle().await;
+    }
+}
+
+/// Accepts any certificate. Live tests against an exit by address only: they
+/// check which key exchange the exit accepts, and the exit's identity is not
+/// what is under test (the engine checks it in-band, outside TLS).
+#[derive(Debug)]
+struct AnyCertificate(Arc<CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The live exit, `WARRENGUARD_PQ_TLS_LIVE_EXIT` (`ip:port`). Required: the
+/// engine names no deployment's node, so the operator running the ignored
+/// test supplies one.
+fn live_exit() -> std::net::SocketAddr {
+    std::env::var("WARRENGUARD_PQ_TLS_LIVE_EXIT")
+        .expect("set WARRENGUARD_PQ_TLS_LIVE_EXIT to the ip:port of an exit")
+        .parse()
+        .expect("WARRENGUARD_PQ_TLS_LIVE_EXIT is ip:port")
+}
+
+fn hybrid_only_any_cert_client(alpn: &[u8]) -> ClientConfig {
+    let provider = with_groups(ring::default_provider(), &[X25519MLKEM768]);
+    let mut cfg = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    cfg
+}
+
+/// Live: the exit's TCP 443 (the cover TLS of the carrier) completes a
+/// handshake offering nothing but the hybrid. Run by hand:
+/// `cargo test -p warrenguard-tls --test hybrid_kx_group -- --ignored live_exit`.
+#[test]
+#[ignore = "live network: TLS handshake with a Warren exit on TCP 443"]
+fn live_exit_tcp_negotiates_the_hybrid_with_a_hybrid_only_client() {
+    use std::net::TcpStream;
+
+    let mut conn = ClientConnection::new(
+        Arc::new(hybrid_only_any_cert_client(b"h2")),
+        ServerName::try_from(COVER_NAME).expect("server name"),
+    )
+    .expect("client conn");
+    let mut sock = TcpStream::connect(live_exit()).expect("tcp connect");
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock)
+            .expect("handshake with the live exit");
+    }
+    assert_eq!(
+        conn.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    conn.send_close_notify();
+    let _ = conn.complete_io(&mut sock);
+}
+
+/// Live: the exit's QUIC 443 completes a handshake offering nothing but the
+/// hybrid, read through [`warrenguard_tls::negotiated_kx_group`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live network: QUIC handshake with a Warren exit on UDP 443"]
+async fn live_exit_quic_negotiates_the_hybrid_with_a_hybrid_only_client() {
+    use std::net::Ipv4Addr;
+
+    let crypto = hybrid_only_any_cert_client(ALPN_H3);
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic config");
+    let client = quinn::Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into()).expect("client bind");
+    let conn = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client
+            .connect_with(
+                quinn::ClientConfig::new(Arc::new(quic)),
+                live_exit(),
+                COVER_NAME,
+            )
+            .expect("connect_with"),
+    )
+    .await
+    .expect("handshake within 10 s")
+    .expect("QUIC handshake with the live exit");
+    assert_eq!(
+        warrenguard_tls::negotiated_kx_group(&conn),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    conn.close(0u32.into(), b"");
+    client.wait_idle().await;
 }

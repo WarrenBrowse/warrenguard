@@ -93,6 +93,65 @@ async fn relay_binds_on_random_local_port_and_advertises_h3_alpn() {
     drop(server);
 }
 
+/// Dials the relay with a client offering exactly `groups` and returns the
+/// group the handshake settled on, or the dial error.
+async fn dial_with_groups(
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> Result<Option<rustls::NamedGroup>, quinn::ConnectionError> {
+    let (server, server_addr, relay_key) = relay_with_loopback_pool();
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..rustls::crypto::ring::default_provider()
+    });
+    let client_cfg = make_client_config(provider, &[ALPN_H3]).expect("client config builds");
+    let client_endpoint =
+        quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).expect("client endpoint binds");
+    let endpoint = server.endpoint();
+    let accept_task = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.expect("server gets incoming");
+        let _ = incoming.await;
+    });
+    let server_name = tls_name::encode(warrenguard_tls::WarrenPubkey::from_bytes(
+        *relay_key.verifying_key().as_bytes(),
+    ));
+    let result = client_endpoint
+        .connect_with(client_cfg, server_addr, &server_name)
+        .expect("client connect kicks off")
+        .await
+        .map(|conn| warrenguard_tls::negotiated_kx_group(&conn));
+    let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+    drop(server);
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_accepts_the_hybrid_and_keeps_every_classical_group_it_served() {
+    // The engine client gets the hybrid.
+    assert_eq!(
+        dial_with_groups(warrenguard_tls::CLIENT_KX_GROUPS)
+            .await
+            .expect("hybrid dial"),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    // A client listing one classical group alone, as installed clients of
+    // other stacks may, is still served: a server keeps what it accepted.
+    for (group, name) in [
+        (
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::NamedGroup::secp256r1,
+        ),
+        (
+            rustls::crypto::ring::kx_group::SECP384R1,
+            rustls::NamedGroup::secp384r1,
+        ),
+    ] {
+        assert_eq!(
+            dial_with_groups(&[group]).await.expect("classical dial"),
+            Some(name)
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_rejects_client_offering_non_h3_alpn() {
     let (server, server_addr, relay_key) = relay_with_loopback_pool();

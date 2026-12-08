@@ -16,7 +16,7 @@ use std::sync::Arc;
 use ed25519_dalek::SigningKey;
 use thiserror::Error;
 use warrenguard_config::ALPN_H3;
-use warrenguard_tls::{WarrenTlsError, default_crypto_provider, make_server_config};
+use warrenguard_tls::{WarrenTlsError, exit_server_crypto_provider, make_server_config};
 use warrenguard_transport_core::{
     warren_transport_config_relay_inbound, warren_transport_config_relay_inbound_multihop_with_gso,
     warren_transport_config_relay_inbound_with_gso,
@@ -123,7 +123,9 @@ impl RelayServer {
         signing_key: &SigningKey,
         transport: std::sync::Arc<quinn::TransportConfig>,
     ) -> Result<Self, ServerError> {
-        let provider = default_crypto_provider();
+        // A server keeps every group it accepted and adds the hybrid; the
+        // client provider's shorter list is for clients only.
+        let provider = exit_server_crypto_provider();
         let mut server_cfg = make_server_config(signing_key, provider, &[ALPN_H3])?;
         server_cfg.transport_config(transport);
         // QUIC connection migration: the client-facing relay hop

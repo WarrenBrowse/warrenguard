@@ -391,7 +391,9 @@ fn multihop_identity_block(
 /// `h3`, plus the exit multi-hop inbound transport profile (no Initial padding,
 /// which stalls the handshake on a low-PMTU path).
 fn build_multihop_endpoint(listen: SocketAddr, signing_key: &SigningKey) -> Result<Endpoint> {
-    let provider = warrenguard_tls::default_crypto_provider();
+    // The server provider: the hybrid for a client that offers it, and every
+    // classical group a client built before it may list.
+    let provider = warrenguard_tls::exit_server_crypto_provider();
     let mut server_cfg =
         warrenguard_tls::make_server_config(signing_key, provider, &[warrenguard_config::ALPN_H3])
             .map_err(|e| anyhow::anyhow!("build multi-hop TLS server config: {e}"))?;
@@ -557,6 +559,56 @@ mod tests {
         );
         assert!(parse_seed(&hex::encode([0u8; 31])).is_err(), "too short");
         assert!(parse_seed("zz").is_err(), "not hex");
+    }
+
+    /// Dials an endpoint bound by [`build_multihop_endpoint`] with a client
+    /// offering exactly `groups`; returns the group the handshake settled on.
+    async fn serve_dial_with_groups(
+        groups: &[&'static dyn quinn::rustls::crypto::SupportedKxGroup],
+    ) -> Option<quinn::rustls::NamedGroup> {
+        let signing_key = derive_node_key(&[0x52u8; 32]);
+        let endpoint = build_multihop_endpoint((Ipv4Addr::LOCALHOST, 0).into(), &signing_key)
+            .expect("bind loopback exit");
+        let addr = endpoint.local_addr().expect("exit local addr");
+        let accept = tokio::spawn(async move {
+            let conn = endpoint.accept().await.expect("incoming").await;
+            (endpoint, conn)
+        });
+        let provider = std::sync::Arc::new(quinn::rustls::crypto::CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..quinn::rustls::crypto::ring::default_provider()
+        });
+        let client_cfg =
+            warrenguard_tls::make_client_config(provider, &[warrenguard_config::ALPN_H3])
+                .expect("client config builds");
+        let client_ep =
+            Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).expect("loopback client binds");
+        let sni = warrenguard_tls::name::encode(warrenguard_tls::WarrenPubkey::from_bytes(
+            signing_key.verifying_key().to_bytes(),
+        ));
+        let conn = client_ep
+            .connect_with(client_cfg, addr, &sni)
+            .expect("connect call accepted")
+            .await
+            .expect("handshake completes against the serve endpoint");
+        let group = warrenguard_tls::negotiated_kx_group(&conn);
+        conn.close(0u32.into(), b"");
+        let _ = accept.await;
+        group
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_accepts_the_hybrid_and_a_client_that_lists_one_classical_group() {
+        // A self-hosted exit is a custom exit: the hybrid for a client that
+        // offers it, and every classical group a client built before it lists.
+        assert_eq!(
+            serve_dial_with_groups(warrenguard_tls::CLIENT_KX_GROUPS).await,
+            Some(quinn::rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            serve_dial_with_groups(&[quinn::rustls::crypto::ring::kx_group::SECP256R1]).await,
+            Some(quinn::rustls::NamedGroup::secp256r1)
+        );
     }
 
     #[test]

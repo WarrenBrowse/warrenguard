@@ -32,6 +32,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use warrenguard_config::ALPN_H3;
+use warrenguard_ja4::KeyShareEntry;
 use warrenguard_tls::{
     WarrenPubkey, default_crypto_provider, make_client_config, make_client_config_webpki,
     mozilla_root_store, name,
@@ -62,6 +63,36 @@ const ENGINE_JA4_WEBPKI: &str = "q13d0311h3_55b375c5d22e_387675cfb458";
 /// (AEAD tag verify) proves the whole `warrenguard-ja4` pipeline against a real
 /// packet. Also asserts the shared JA4_a prefix (QUIC + TLS 1.3 + SNI + h3).
 async fn capture_client_ja4(cfg: quinn::ClientConfig) -> String {
+    let datagrams = capture_first_flight(cfg).await;
+    let refs: Vec<&[u8]> = datagrams.iter().map(Vec::as_slice).collect();
+    let ja4 = warrenguard_ja4::ja4_from_initials(&refs)
+        .expect("JA4 from the engine Initial (a successful decrypt proves the pipeline)");
+
+    // End-to-end sanity on the recovered ClientHello, shared by both paths.
+    assert!(
+        ja4.starts_with("q13d"),
+        "expected QUIC + TLS 1.3 + SNI, got {ja4}"
+    );
+    assert!(
+        ja4.contains("h3"),
+        "expected the h3 ALPN in JA4_a, got {ja4}"
+    );
+    ja4
+}
+
+/// The ClientHello an on-path observer reassembles from a captured first
+/// flight, decrypted with the Initial keys of each datagram.
+fn reassembled_client_hello(datagrams: &[Vec<u8>]) -> Vec<u8> {
+    let payloads: Vec<Vec<u8>> = datagrams
+        .iter()
+        .map(|d| warrenguard_ja4::decrypt_client_initial(d).expect("decrypts as a client Initial"))
+        .collect();
+    warrenguard_ja4::reassemble_client_hello(&payloads).expect("reassembles the ClientHello")
+}
+
+/// Sends a client config's first-flight Initial to a non-responding socket and
+/// returns the datagram(s) captured there.
+async fn capture_first_flight(cfg: quinn::ClientConfig) -> Vec<Vec<u8>> {
     // Non-responding capture socket: the client sends its first-flight Initial
     // here and, getting no reply, retransmits; we only read the first flight.
     let capture = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -94,21 +125,43 @@ async fn capture_client_ja4(cfg: quinn::ClientConfig) -> String {
         }
     }
     assert!(!datagrams.is_empty(), "captured no Initial datagram");
+    datagrams
+}
 
-    let refs: Vec<&[u8]> = datagrams.iter().map(Vec::as_slice).collect();
-    let ja4 = warrenguard_ja4::ja4_from_initials(&refs)
-        .expect("JA4 from the engine Initial (a successful decrypt proves the pipeline)");
+/// IANA code points of the groups under test.
+const X25519MLKEM768: u16 = 0x11ec;
+const X25519: u16 = 0x001d;
 
-    // End-to-end sanity on the recovered ClientHello, shared by both paths.
-    assert!(
-        ja4.starts_with("q13d"),
-        "expected QUIC + TLS 1.3 + SNI, got {ja4}"
-    );
-    assert!(
-        ja4.contains("h3"),
-        "expected the h3 ALPN in JA4_a, got {ja4}"
-    );
-    ja4
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_hello_offers_hybrid_then_x25519() {
+    // Both ClientHello shapes the engine emits, read off the wire as an on-path
+    // observer reads them: the hybrid first, then X25519, with a key share for
+    // each (1184-byte ML-KEM key || 32-byte X25519 key, then the X25519 key
+    // again on its own), the shape Chrome sends since version 131.
+    let rpk = make_client_config(default_crypto_provider(), &[ALPN_H3]).expect("client cfg");
+    let webpki =
+        make_client_config_webpki(mozilla_root_store(), default_crypto_provider(), &[ALPN_H3])
+            .expect("webpki client cfg");
+    for cfg in [rpk, webpki] {
+        let hello = warrenguard_ja4::parse_client_hello(&reassembled_client_hello(
+            &capture_first_flight(cfg).await,
+        ))
+        .expect("parses the ClientHello");
+        assert_eq!(hello.supported_groups, [X25519MLKEM768, X25519]);
+        assert_eq!(
+            hello.key_shares,
+            [
+                KeyShareEntry {
+                    group: X25519MLKEM768,
+                    len: 1216
+                },
+                KeyShareEntry {
+                    group: X25519,
+                    len: 32
+                },
+            ]
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -76,13 +76,155 @@ impl From<quinn::crypto::rustls::NoInitialCipherSuite> for WarrenTlsError {
     }
 }
 
-/// Returns the default ring-backed crypto provider used by Warren when
-/// the caller does not bring its own. Lightweight, no system openssl
-/// dependency. Tests typically use this; binaries can swap in
-/// `aws_lc_rs` if FIPS or hardware-accelerated AES is needed.
+/// Key-exchange groups an engine client offers to a server Warren runs (an
+/// exit, a relay, the API edge), in this order: the pure-Rust hybrid
+/// [`kx::X25519MLKEM768`], then `X25519`.
+///
+/// The hybrid comes first, so rustls sends its 1216-byte key share and, beside
+/// it, the X25519 half of that same share as a second key share (the shape
+/// Chrome sends since version 131). A server that accepts the hybrid takes it
+/// in one round trip; a server built before it takes the X25519 share, also in
+/// one round trip, at the security of every Warren client before this list. A
+/// list is set by who holds the other end: Warren runs these servers, so the
+/// list is short. A client of a third party's server takes
+/// [`THIRD_PARTY_KX_GROUPS`].
+///
+/// Pinned rather than read from the provider default: rustls 0.23.48 moves
+/// `secp384r1` to the front of the ring list, which would change the key share
+/// every client sends without a test noticing.
+pub static CLIENT_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] =
+    &[kx::X25519MLKEM768, rustls::crypto::ring::kx_group::X25519];
+
+/// Key-exchange groups a Warren client offers to a server a third party runs
+/// (a tax authority, a VAT registry, a payment provider): the hybrid first,
+/// then `secp384r1`, `X25519` and `secp256r1`, so a server limited to the NIST
+/// curves still answers. The 384-bit curve leads the classical groups because a
+/// costly classical attack on 256-bit curves spares it.
+pub static THIRD_PARTY_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
+    kx::X25519MLKEM768,
+    rustls::crypto::ring::kx_group::SECP384R1,
+    rustls::crypto::ring::kx_group::X25519,
+    rustls::crypto::ring::kx_group::SECP256R1,
+];
+
+/// Returns the ring-backed crypto provider an engine client takes, with the
+/// key-exchange list pinned to [`CLIENT_KX_GROUPS`]. Lightweight, no C
+/// toolchain: the hybrid group is pure Rust on top of ring.
+///
+/// A server built with it accepts the hybrid and `X25519` only; a server that
+/// must keep every classical group it served before takes
+/// [`exit_server_crypto_provider`].
 #[must_use]
 pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: CLIENT_KX_GROUPS.to_vec(),
+        ..rustls::crypto::ring::default_provider()
+    })
+}
+
+/// The weakest key exchange a client accepts on a connection to a server
+/// Warren runs, read from the group the handshake settled on.
+///
+/// A rustls server follows the client's group order, so an exit cannot impose
+/// the hybrid: a client that lists it first and reads the negotiated group is
+/// the only place the hybrid can be required. Requiring it is a retirement
+/// step, switched on per environment once every exit negotiates the hybrid,
+/// so the default admits any group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum KxFloor {
+    /// Any group the client offered is accepted (the default).
+    #[default]
+    Classical,
+    /// Only the post-quantum hybrid `X25519MLKEM768` is accepted; a
+    /// connection that settled on a classical group is closed by the client.
+    Hybrid,
+}
+
+impl KxFloor {
+    /// Whether a connection that negotiated `group` meets this floor. `None`
+    /// (no key exchange completed, which never holds on an established TLS
+    /// 1.3 connection) meets only the classical floor.
+    #[must_use]
+    pub fn admits(self, group: Option<rustls::NamedGroup>) -> bool {
+        match self {
+            Self::Classical => true,
+            Self::Hybrid => group == Some(rustls::NamedGroup::X25519MLKEM768),
+        }
+    }
+}
+
+/// The error of [`enforce_kx_floor`]: the connection settled on a key exchange
+/// below the client's floor and was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("the peer negotiated a TLS key exchange below the client's floor")]
+pub struct KxBelowFloor;
+
+/// Closes `conn` when the group its handshake negotiated is below `floor`, so
+/// nothing is sent over it. For a client that dials QUIC itself; the engine's
+/// supervisor applies it to every dial (`SupervisorConfig::min_tls_kx`).
+///
+/// # Errors
+/// [`KxBelowFloor`] when the connection was closed for that reason.
+pub fn enforce_kx_floor(conn: &quinn::Connection, floor: KxFloor) -> Result<(), KxBelowFloor> {
+    if floor.admits(negotiated_kx_group(conn)) {
+        return Ok(());
+    }
+    conn.close(quinn::VarInt::from_u32(0), b"");
+    Err(KxBelowFloor)
+}
+
+/// The key-exchange group an established QUIC connection settled on, or `None`
+/// while its handshake has not completed one.
+#[must_use]
+pub fn negotiated_kx_group(conn: &quinn::Connection) -> Option<rustls::NamedGroup> {
+    conn.handshake_data()?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?
+        .negotiated_key_exchange_group
+}
+
+/// The rustls config of an HTTPS client of a server Warren runs (the API and
+/// its fallback hosts): WebPKI verification against `roots`, TLS 1.3,
+/// [`CLIENT_KX_GROUPS`], no session resumption, and `alpns` in order.
+///
+/// Resumption is refused because a session ticket lets a server link a
+/// client's connections across time and across the addresses it came from;
+/// the engine's tunnel clients refuse it for the same reason. SNI stays on;
+/// a caller that dials a host without it sets `enable_sni` on the result.
+///
+/// # Errors
+/// [`WarrenTlsError::Rustls`] on any rustls config failure.
+pub fn https_client_config(
+    roots: rustls::RootCertStore,
+    alpns: &[&[u8]],
+) -> Result<rustls::ClientConfig, WarrenTlsError> {
+    build_client_rustls_config_webpki(roots, default_crypto_provider(), alpns)
+}
+
+/// The rustls config of an HTTPS client of a server a third party runs:
+/// WebPKI verification against `roots`, the protocol versions the rustls
+/// build supports (TLS 1.2 included where its `tls12` feature is on, since
+/// such a server may offer nothing newer), [`THIRD_PARTY_KX_GROUPS`], and
+/// `alpns` in order. Session resumption stays at the rustls default: the
+/// caller is a backend, not a client whose connections must not be linked.
+///
+/// # Errors
+/// [`WarrenTlsError::Rustls`] on any rustls config failure.
+pub fn third_party_https_client_config(
+    roots: rustls::RootCertStore,
+    alpns: &[&[u8]],
+) -> Result<rustls::ClientConfig, WarrenTlsError> {
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: THIRD_PARTY_KX_GROUPS.to_vec(),
+        ..rustls::crypto::ring::default_provider()
+    });
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    crypto.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
+    Ok(crypto)
 }
 
 /// Key-exchange groups an exit accepts, in this order: the pure-Rust hybrid
@@ -110,10 +252,10 @@ pub static EXIT_SERVER_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
 /// the hybrid first with a key share, so they get it in one round trip; a
 /// client listing `X25519` first gets `X25519`.
 ///
-/// Server side only. A client built with this provider would offer the hybrid
-/// key share first and change its ClientHello (size and JA4 inputs); clients
-/// keep [`default_crypto_provider`] until that change is made deliberately.
-/// No C toolchain: the hybrid is pure Rust on top of ring.
+/// Server side only: a server keeps every group it accepted before the hybrid,
+/// because removing one refuses the clients that list it alone. Clients take
+/// [`default_crypto_provider`], whose list is shorter. No C toolchain: the
+/// hybrid is pure Rust on top of ring.
 #[must_use]
 pub fn exit_server_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
@@ -122,30 +264,13 @@ pub fn exit_server_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     })
 }
 
-/// Post-quantum crypto provider (feature `pq`): aws-lc-rs backed, offering the
-/// hybrid key-exchange group `X25519MLKEM768` first and classical `X25519`
-/// second.
-///
-/// This is ADDITIVE, never substitutive. `X25519` stays offered as the
-/// mandatory classical fallback, so a peer that does not implement the hybrid
-/// group negotiates exactly the classical security Warren ships today; if the
-/// ML-KEM leg is ever broken, security is unchanged from today. The hybrid
-/// group's ML-KEM keypair is a fresh TLS 1.3 key_share per handshake, so it is
-/// already ephemeral and single-use with nothing to add.
-///
-/// The kx-group order is pinned EXPLICITLY rather than relying on the provider
-/// default: a rustls minor bump must not be able to silently reorder the
-/// ClientHello `key_share`, which would move the JA4 fingerprint without a test
-/// noticing. Enabling this provider changes the ClientHello shape (extra
-/// supported group + larger key_share), so it is gated behind the `pq` feature
-/// and must not become the default channel until the JA4 parity nightly is
-/// re-pinned against a Chrome-with-MLKEM capture (see the PQ plan section 6).
-///
-/// aws-lc-rs pulls a C toolchain build dependency, so it lives behind `pq`; the
-/// default (ring) build is byte-identical. A target that cannot build aws-lc-rs
-/// keeps [`default_crypto_provider`] and negotiates classical only (fail-open to
-/// classical, never fail-closed). A server that only needs to ACCEPT the hybrid
-/// uses [`exit_server_crypto_provider`], which needs no C toolchain.
+/// Post-quantum crypto provider (feature `pq`): aws-lc-rs backed, with the
+/// same key-exchange list as [`default_crypto_provider`], `X25519MLKEM768`
+/// then `X25519`, taken from aws-lc-rs. It stays as the independent oracle of
+/// the pure-Rust hybrid group and as a drop-in for a target that already
+/// builds aws-lc-rs; both providers produce the same ClientHello groups and key
+/// shares. aws-lc-rs pulls a C toolchain build dependency, so it lives behind
+/// `pq`.
 #[cfg(feature = "pq")]
 #[must_use]
 pub fn pq_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -479,6 +604,35 @@ mod tests {
     fn make_client_config_builds_with_default_provider() {
         make_client_config(default_crypto_provider(), &[b"h3"])
             .expect("ring provider supports the QUIC initial cipher");
+    }
+
+    #[test]
+    fn the_key_exchange_floor_is_off_by_default() {
+        // Closing below the floor is a retirement step switched on per
+        // environment, never a default: an exit built before the hybrid must
+        // keep serving the clients that have not been told otherwise.
+        assert_eq!(KxFloor::default(), KxFloor::Classical);
+        for group in [
+            None,
+            Some(rustls::NamedGroup::X25519),
+            Some(rustls::NamedGroup::secp256r1),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+        ] {
+            assert!(KxFloor::Classical.admits(group), "{group:?}");
+        }
+    }
+
+    #[test]
+    fn the_hybrid_floor_admits_only_the_hybrid_group() {
+        assert!(KxFloor::Hybrid.admits(Some(rustls::NamedGroup::X25519MLKEM768)));
+        for group in [
+            None,
+            Some(rustls::NamedGroup::X25519),
+            Some(rustls::NamedGroup::secp384r1),
+            Some(rustls::NamedGroup::secp256r1),
+        ] {
+            assert!(!KxFloor::Hybrid.admits(group), "{group:?}");
+        }
     }
 
     #[test]
