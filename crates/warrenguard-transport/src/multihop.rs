@@ -52,7 +52,7 @@ use warrenguard_socket_bypass::SocketBypass;
 use warrenguard_tcp_fallback::tls::connect_cover_tls;
 use warrenguard_tcp_fallback::{
     CarrierFirstAttempt, FallbackPolicy, TcpCarrierSocket, build_carrier_client_endpoint,
-    connect_carrier_first, connect_with_fallback_then_udp_again,
+    connect_carrier_first, connect_lost_a_syn, connect_with_fallback_then_udp_again,
 };
 use warrenguard_tls::{
     WarrenTlsError, channel_binding, default_crypto_provider, make_client_config,
@@ -1434,12 +1434,14 @@ impl MultiHopClient {
         inner_cfg: quinn::ClientConfig,
         server_name: String,
         socket_bypass: Option<SocketBypass>,
-    ) -> std::io::Result<(Endpoint, Connection)> {
+    ) -> std::io::Result<(Endpoint, Connection, bool)> {
         // Under a full-tunnel system VPN the carrier's TCP socket must be
         // pinned to the physical link (like the UDP endpoint), or it loops
         // into the TUN. With no bypass (userland proxy) this is the plain
         // connect, verbatim.
+        let connect_started = tokio::time::Instant::now();
         let tcp = connect_tcp_carrier(carrier_endpoint, socket_bypass).await?;
+        let lost_a_syn = connect_lost_a_syn(connect_started.elapsed());
         let stream = connect_cover_tls(&cover_domain, tcp, cover_config)
             .await
             .map_err(|_| std::io::Error::other("cover-domain tls handshake failed"))?;
@@ -1451,7 +1453,7 @@ impl MultiHopClient {
             .map_err(|_| std::io::Error::other("carrier quic connect setup failed"))?
             .await
             .map_err(|_| std::io::Error::other("carrier quic handshake failed"))?;
-        Ok((carrier_ep, conn))
+        Ok((carrier_ep, conn, lost_a_syn))
     }
 
     /// Dials the TLS-over-TCP carrier FIRST, and only if that fails runs the
@@ -1494,7 +1496,7 @@ impl MultiHopClient {
             let inner_cfg = inner_cfg.clone();
             let server_name = server_name.clone();
             async move {
-                let (carrier_ep, conn) = Self::dial_carrier_once(
+                let (carrier_ep, conn, _) = Self::dial_carrier_once(
                     target,
                     carrier_endpoint,
                     cover_domain,
@@ -1560,9 +1562,10 @@ impl MultiHopClient {
         // disabled, which cannot happen on this (armed) path, so it is mapped
         // to an opaque io::Error (no address, no-log) purely to satisfy the
         // race's shared Result type.
-        // The trailing `bool` marks which arm won: `false` for the native UDP
+        // The third field marks which arm won: `false` for the native UDP
         // dial, `true` for the TLS-over-TCP carrier, so the caller can cap the
         // carrier session's inner MTU (its DPLPMTUD is off, see `over_carrier`).
+        // The fourth says whether the carrier's TCP connect lost a SYN.
         let udp_server_name = server_name.clone();
         // The same bound socket serves the one extra UDP handshake that follows
         // a late carrier win (see `connect_with_fallback_then_udp_again`).
@@ -1574,7 +1577,7 @@ impl MultiHopClient {
                 .map_err(|_| std::io::Error::other("udp quic connect setup failed"))?
                 .await
                 .map_err(|_| std::io::Error::other("udp quic handshake failed"))?;
-            Ok::<(Endpoint, Connection, bool), std::io::Error>((endpoint, conn, false))
+            Ok::<(Endpoint, Connection, bool, bool), std::io::Error>((endpoint, conn, false, false))
         };
         let udp_again = || async move {
             let conn = again_endpoint
@@ -1582,10 +1585,15 @@ impl MultiHopClient {
                 .map_err(|_| std::io::Error::other("udp quic connect setup failed"))?
                 .await
                 .map_err(|_| std::io::Error::other("udp quic handshake failed"))?;
-            Ok::<(Endpoint, Connection, bool), std::io::Error>((again_endpoint, conn, false))
+            Ok::<(Endpoint, Connection, bool, bool), std::io::Error>((
+                again_endpoint,
+                conn,
+                false,
+                false,
+            ))
         };
         let tcp = || async move {
-            let (carrier_ep, conn) = Self::dial_carrier_once(
+            let (carrier_ep, conn, lost_a_syn) = Self::dial_carrier_once(
                 target,
                 carrier_endpoint,
                 cover_domain,
@@ -1595,7 +1603,9 @@ impl MultiHopClient {
                 socket_bypass,
             )
             .await?;
-            Ok::<(Endpoint, Connection, bool), std::io::Error>((carrier_ep, conn, true))
+            Ok::<(Endpoint, Connection, bool, bool), std::io::Error>((
+                carrier_ep, conn, true, lost_a_syn,
+            ))
         };
 
         // Armed (this path is only reached when the carrier is armed): race the
@@ -1609,9 +1619,17 @@ impl MultiHopClient {
             tcp_race_delay: warrenguard_config::knobs::tcp_fallback_race_delay(),
             ..FallbackPolicy::enabled()
         };
-        connect_with_fallback_then_udp_again(&policy, udp, tcp, udp_again, |dialed| dialed.2)
-            .await
-            .map_err(|source| MultiHopError::TcpFallback(std::io::Error::other(source)))
+        connect_with_fallback_then_udp_again(
+            &policy,
+            udp,
+            tcp,
+            udp_again,
+            |dialed| dialed.2,
+            |dialed| dialed.3,
+        )
+        .await
+        .map(|(endpoint, conn, over_carrier, _)| (endpoint, conn, over_carrier))
+        .map_err(|source| MultiHopError::TcpFallback(std::io::Error::other(source)))
     }
 
     /// Build a client session directly on top of an already-established QUIC

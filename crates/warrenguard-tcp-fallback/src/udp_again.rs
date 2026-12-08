@@ -17,6 +17,17 @@
 //! A carrier win that took at least the UDP deadline tells the two apart only
 //! once UDP is asked again: [`connect_with_fallback_then_udp_again`] asks once,
 //! within [`UDP_AGAIN_BUDGET`], and keeps the carrier when UDP stays silent.
+//!
+//! Once the carrier arm is bounded by the UDP deadline, the same silence also
+//! ends inside that deadline: a stack that retries a SYN every second (Linux
+//! with `tcp_syn_linear_timeouts`, on by default in the bench's 6.12 kernel)
+//! can land the carrier before the UDP arm's next Initial, whose
+//! retransmissions back off exponentially. On the
+//! third bench (2026-12-08) that left 3 of 5 one-connection sessions on the
+//! carrier after a 75 s silence. What marks those wins is the carrier's own
+//! TCP connect: on a network that only blocks UDP it takes one round trip, and
+//! after a silence it took at least [`TCP_INITIAL_RTO`] because a SYN was
+//! lost, so a carrier whose connect lost a SYN asks UDP again too.
 
 use std::future::Future;
 use std::io;
@@ -26,18 +37,34 @@ use crate::activation::{FallbackError, FallbackPolicy, connect_with_fallback};
 
 /// How long the one extra UDP handshake may take. A handshake to a live exit
 /// on a network that answers again takes one round trip plus the exit's
-/// processing, far under this; a UDP-blocked network pays it once per late
-/// carrier win, never on a carrier that won inside the UDP deadline.
+/// processing, far under this; a UDP-blocked network pays it only on a carrier
+/// win that came late or after a lost SYN, never on a clean one.
 pub const UDP_AGAIN_BUDGET: Duration = Duration::from_millis(1500);
 
+/// TCP's initial retransmission timeout (RFC 6298, section 2.1), the one the
+/// Linux, Android, macOS and iOS stacks use for a SYN. A connect that took at
+/// least this long had its first SYN or the SYN-ACK lost: on a path whose
+/// round trip is under a second, nothing else makes a connect that slow.
+pub const TCP_INITIAL_RTO: Duration = Duration::from_secs(1);
+
+/// Whether a carrier's TCP connect that took `took` lost a SYN on the way.
+#[must_use]
+pub fn connect_lost_a_syn(took: Duration) -> bool {
+    took >= TCP_INITIAL_RTO
+}
+
 /// [`connect_with_fallback`], then, when the carrier won only after the UDP arm
-/// had run out of time, one more UDP handshake (`udp_again`) within
+/// had run out of time or after its TCP connect lost a SYN, one more UDP
+/// handshake (`udp_again`) within
 /// [`UDP_AGAIN_BUDGET`]. A UDP answer is returned and the carrier connection is
 /// dropped before anything was sent over it; a silent or failed UDP attempt
-/// keeps the carrier. `over_carrier` says which arm produced a connection.
+/// keeps the carrier. `over_carrier` says which arm produced a connection, and
+/// `connect_lost_a_syn` whether a carrier connection's TCP connect took at
+/// least [`TCP_INITIAL_RTO`] (see [`connect_lost_a_syn`]).
 ///
 /// Nothing changes for a dial that fails, for a UDP win, for a carrier that
-/// won inside the UDP deadline, or for a disarmed policy: `udp_again` is then
+/// won inside the UDP deadline over a clean connect, or for a disarmed policy:
+/// `udp_again` is then
 /// never called, and the result arrives when [`connect_with_fallback`]
 /// returns it.
 ///
@@ -50,6 +77,7 @@ pub async fn connect_with_fallback_then_udp_again<C, U, T, TFut, A, AFut>(
     tcp: T,
     udp_again: A,
     over_carrier: impl Fn(&C) -> bool,
+    connect_lost_a_syn: impl Fn(&C) -> bool,
 ) -> Result<C, FallbackError>
 where
     U: Future<Output = io::Result<C>>,
@@ -60,19 +88,22 @@ where
 {
     let started = tokio::time::Instant::now();
     let won = connect_with_fallback(policy, udp, tcp).await?;
-    if !over_carrier(&won) || started.elapsed() < policy.udp_handshake_timeout {
+    let late = started.elapsed() >= policy.udp_handshake_timeout;
+    if !over_carrier(&won) || !(late || connect_lost_a_syn(&won)) {
         return Ok(won);
     }
     match tokio::time::timeout(UDP_AGAIN_BUDGET, udp_again()).await {
         Ok(Ok(udp)) if !over_carrier(&udp) => {
             tracing::info!(
-                "the carrier won only after the UDP deadline; UDP answered again and carries the session"
+                late,
+                "the carrier won after a silence; UDP answered again and carries the session"
             );
             Ok(udp)
         }
         _ => {
             tracing::info!(
-                "the carrier won only after the UDP deadline; UDP stayed silent, the session keeps the carrier"
+                late,
+                "the carrier won after a silence; UDP stayed silent, the session keeps the carrier"
             );
             Ok(won)
         }
@@ -92,12 +123,18 @@ mod tests {
     enum Arm {
         Udp,
         Carrier,
+        /// A carrier whose TCP connect lost a SYN before it landed.
+        CarrierAfterALostSyn,
     }
 
     type Dial = Pin<Box<dyn Future<Output = io::Result<Arm>>>>;
 
     fn over_carrier(arm: &Arm) -> bool {
-        *arm == Arm::Carrier
+        matches!(arm, Arm::Carrier | Arm::CarrierAfterALostSyn)
+    }
+
+    fn lost_a_syn(arm: &Arm) -> bool {
+        *arm == Arm::CarrierAfterALostSyn
     }
 
     /// A UDP arm that never hears back: the silence of a gap, or blocked UDP.
@@ -111,6 +148,16 @@ mod tests {
             Box::pin(async move {
                 tokio::time::sleep(after).await;
                 Ok(Arm::Carrier)
+            })
+        }
+    }
+
+    /// A carrier whose connect lost a SYN and still lands `after` it is dialled.
+    fn carrier_after_a_lost_syn(after: Duration) -> impl FnOnce() -> Dial {
+        move || {
+            Box::pin(async move {
+                tokio::time::sleep(after).await;
+                Ok(Arm::CarrierAfterALostSyn)
             })
         }
     }
@@ -158,6 +205,7 @@ mod tests {
             carrier_after(LATE),
             udp_again(&calls, Duration::from_millis(30), Ok(Arm::Udp)),
             over_carrier,
+            lost_a_syn,
         )
         .await
         .expect("the dial completes");
@@ -167,6 +215,42 @@ mod tests {
             Arm::Udp,
             "UDP answered again: the session must not stay on the carrier"
         );
+    }
+
+    /// A silence that ends late in a dial whose carrier arm is bounded: the
+    /// carrier's SYN, retried every second, lands before the UDP arm's next
+    /// Initial and inside the UDP deadline, but only after a lost SYN. Nothing
+    /// blocks UDP, so UDP is asked once more.
+    #[tokio::test(start_paused = true)]
+    async fn a_carrier_that_lost_a_syn_is_followed_by_one_more_udp_attempt_even_inside_the_udp_deadline()
+     {
+        let policy = FallbackPolicy::enabled();
+        let lands_after = Duration::from_millis(2_000);
+        assert!(policy.tcp_race_delay + lands_after < policy.udp_handshake_timeout);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let won = connect_with_fallback_then_udp_again(
+            &policy,
+            silent_udp(),
+            carrier_after_a_lost_syn(lands_after),
+            udp_again(&calls, Duration::from_millis(30), Ok(Arm::Udp)),
+            over_carrier,
+            lost_a_syn,
+        )
+        .await
+        .expect("the dial completes");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one more UDP handshake");
+        assert_eq!(
+            won,
+            Arm::Udp,
+            "UDP answered again: the session leaves the carrier"
+        );
+    }
+
+    #[test]
+    fn a_connect_that_took_the_initial_retransmission_timeout_lost_a_syn() {
+        assert!(!connect_lost_a_syn(Duration::from_millis(999)));
+        assert!(connect_lost_a_syn(TCP_INITIAL_RTO));
+        assert!(connect_lost_a_syn(Duration::from_secs(3)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -180,6 +264,7 @@ mod tests {
             carrier_after(LATE),
             udp_again_silent(&calls),
             over_carrier,
+            lost_a_syn,
         )
         .await
         .expect("the carrier stays");
@@ -206,6 +291,7 @@ mod tests {
                 Err(io::Error::other("udp quic handshake failed")),
             ),
             over_carrier,
+            lost_a_syn,
         )
         .await
         .expect("the carrier stays");
@@ -239,6 +325,7 @@ mod tests {
             carrier_after(carrier_rtt),
             udp_again(&calls, Duration::ZERO, Ok(Arm::Udp)),
             over_carrier,
+            lost_a_syn,
         )
         .await
         .expect("the carrier wins");
@@ -274,6 +361,7 @@ mod tests {
             refused,
             udp_again(&calls, Duration::ZERO, Ok(Arm::Udp)),
             over_carrier,
+            lost_a_syn,
         )
         .await;
         assert!(matches!(plain, Err(FallbackError::TcpFallbackFailed(_))));
@@ -299,6 +387,7 @@ mod tests {
                 std::future::pending::<io::Result<Arm>>,
                 udp_again(&calls, Duration::ZERO, Ok(Arm::Udp)),
                 over_carrier,
+                lost_a_syn,
             ),
         )
         .await
@@ -328,6 +417,7 @@ mod tests {
             std::future::pending::<io::Result<Arm>>,
             udp_again(&calls, Duration::ZERO, Ok(Arm::Udp)),
             over_carrier,
+            lost_a_syn,
         )
         .await
         .expect("udp wins");
@@ -346,6 +436,7 @@ mod tests {
             || async { Ok(Arm::Carrier) },
             udp_again(&calls, Duration::ZERO, Ok(Arm::Udp)),
             over_carrier,
+            lost_a_syn,
         )
         .await;
         assert!(matches!(

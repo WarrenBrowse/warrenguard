@@ -72,7 +72,9 @@ pub use client::{TcpCarrierSocket, build_carrier_client_endpoint};
 pub use hostility::{Carrier, DialPreference, SessionEnd, UdpHostilityTracker};
 pub use policy::{COVER_TCP_ALPN, COVER_TCP_PORT, CoverTls, resolve_fallback_policy};
 pub use terminator::{TerminatorConfig, serve_carrier, terminate_carrier};
-pub use udp_again::{UDP_AGAIN_BUDGET, connect_with_fallback_then_udp_again};
+pub use udp_again::{
+    TCP_INITIAL_RTO, UDP_AGAIN_BUDGET, connect_lost_a_syn, connect_with_fallback_then_udp_again,
+};
 
 use thiserror::Error;
 
