@@ -11,8 +11,8 @@ use warrenguard_multihop::{
     exit_descriptor_signing_payload_pq, relay_descriptor_signing_payload,
 };
 use warrenguard_suite::signature::{
-    AnchorKey, HolderSeed, KeyClass, KeyPurpose, SetRefusal, SignatureSet, SigningKey,
-    TrustAnchor, UncoveredReason,
+    AnchorKey, HolderSeed, KeyClass, KeyPurpose, SetRefusal, SignatureSet, SigningKey, TrustAnchor,
+    UncoveredReason,
 };
 use warrenguard_suite::{PolicyRow, SigAlg, SigPolicy};
 
@@ -43,7 +43,10 @@ struct Fleet {
     nodes: Vec<(RelayDescriptorSigned, ExitDescriptorSigned)>,
 }
 
-fn v2_node(operational: &Ed25519SigningKey, label: u8) -> (RelayDescriptorSigned, ExitDescriptorSigned) {
+fn v2_node(
+    operational: &Ed25519SigningKey,
+    label: u8,
+) -> (RelayDescriptorSigned, ExitDescriptorSigned) {
     let identity = Ed25519SigningKey::from_bytes(&[label; 32])
         .verifying_key()
         .to_bytes();
@@ -137,7 +140,11 @@ impl Fleet {
     }
 
     fn node_list_signatures(&self) -> SignatureSet {
-        let digests: Vec<_> = self.descriptors().iter().map(NodeDescriptorV3::digest).collect();
+        let digests: Vec<_> = self
+            .descriptors()
+            .iter()
+            .map(NodeDescriptorV3::digest)
+            .collect();
         sign_v3_payload(
             &node_list_v3_payload(&digests),
             &[(&self.operational, [2; 32])],
@@ -181,7 +188,11 @@ fn a_certificate_signed_by_the_legacy_root_alone_is_refused() {
     let legacy_root = key("root", 9, SigAlg::ANCHOR);
     let mut certificate = SignatureSet::default();
     certificate
-        .sign(&legacy_root, &operational_cert_v3_payload(&fleet.operational_keys()), &[0; 32])
+        .sign(
+            &legacy_root,
+            &operational_cert_v3_payload(&fleet.operational_keys()),
+            &[0; 32],
+        )
         .expect("signed");
     let refusal = verify_operational_cert_v3(
         &fleet.root_anchor(),
@@ -243,7 +254,12 @@ fn an_exit_kem_key_changed_under_a_valid_classical_signature_alone_is_refused() 
     descriptors[0] = NodeDescriptorV3::from_v2(relay, &forged, 64_500, "nl").expect("one node");
     let refusal = fleet
         .operational_set()
-        .verify_node_list(&object_row(), &descriptors, &[], &fleet.node_list_signatures())
+        .verify_node_list(
+            &object_row(),
+            &descriptors,
+            &[],
+            &fleet.node_list_signatures(),
+        )
         .expect_err("the substituted key is outside the composite-signed list");
     assert!(matches!(refusal, ChainV3Error::NodeList(_)));
 }
@@ -295,7 +311,11 @@ fn a_node_served_twice_is_refused() {
 #[test]
 fn a_node_list_signed_by_a_key_outside_the_certified_set_is_refused() {
     let fleet = fleet(1);
-    let digests: Vec<_> = fleet.descriptors().iter().map(NodeDescriptorV3::digest).collect();
+    let digests: Vec<_> = fleet
+        .descriptors()
+        .iter()
+        .map(NodeDescriptorV3::digest)
+        .collect();
     let stranger = key("operational", 8, SigAlg::ANCHOR);
     let signatures =
         sign_v3_payload(&node_list_v3_payload(&digests), &[(&stranger, [3; 32])]).expect("signed");
@@ -375,5 +395,9 @@ fn each_payload_starts_with_its_own_context() {
     }
     let mut attested_elsewhere = node.clone();
     attested_elsewhere.country = "de".into();
-    assert_ne!(attested_elsewhere.digest(), node.digest(), "the country is covered");
+    assert_ne!(
+        attested_elsewhere.digest(),
+        node.digest(),
+        "the country is covered"
+    );
 }

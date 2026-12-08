@@ -115,10 +115,7 @@ fn the_drill_suite_passes_through_a_succession_statement() {
     .encode();
     let mut anchor = TrustAnchor::new(subject, 1, anchor_keys(&[&composite, &hash]));
     anchor
-        .replay(
-            &succession_row(),
-            [to_two.as_slice(), to_three.as_slice()],
-        )
+        .replay(&succession_row(), [to_two.as_slice(), to_three.as_slice()])
         .expect("both statements replay");
     assert_eq!(anchor.generation(), 3);
 

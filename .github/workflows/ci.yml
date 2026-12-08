@@ -162,6 +162,10 @@ jobs:
       # enables yet: without this run its vector replays and the differential
       # backend test only ever pass clippy.
       - run: cargo nextest run --locked -p warrenguard-suite --features signatures --retries 2
+      # The agility drill (rule R10) and the `/v3` directory chain sit behind
+      # features of their own, which the runs above do not enable.
+      - run: cargo nextest run --locked -p warrenguard-suite --features agility-drill --retries 2
+      - run: cargo nextest run --locked -p warrenguard-multihop --features signatures,agility-drill --retries 2
       # nextest runs no doctest, and the suite registry holds the absence of a
       # `Default` on its types with a compile_fail doctest.
       - run: cargo test --locked -p warrenguard-suite --doc --features signatures
