@@ -166,6 +166,10 @@ jobs:
       # features of their own, which the runs above do not enable.
       - run: cargo nextest run --locked -p warrenguard-suite --features agility-drill --retries 2
       - run: cargo nextest run --locked -p warrenguard-multihop --features signatures,agility-drill --retries 2
+      # The session keys of auth /v2 and the in-band node proof /v2 (plan
+      # Lot 7) sit behind features of their own as well.
+      - run: cargo nextest run --locked -p warrenguard-suite --features session --retries 2
+      - run: cargo nextest run --locked -p warrenguard-tls --features node-proof --retries 2
       # nextest runs no doctest, and the suite registry holds the absence of a
       # `Default` on its types with a compile_fail doctest.
       - run: cargo test --locked -p warrenguard-suite --doc --features signatures
