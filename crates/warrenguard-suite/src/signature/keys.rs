@@ -41,7 +41,15 @@ pub enum KeyError {
     /// The backend produced no signature (it cannot for valid inputs).
     #[error("the signature backend produced no signature")]
     SignFailed,
+    /// A seed's text form is not exactly 64 hex digits.
+    #[error("a key holder seed is not 64 hex digits")]
+    BadSeed,
 }
+
+/// The fresh random bytes one signature is hedged with (see
+/// [`SigningKey::sign`]). A caller fills a `Hedge::default()` from its RNG,
+/// so it never spells the length.
+pub type Hedge = [u8; 32];
 
 /// The class of a key holder, the first component of its derivation labels
 /// (`root`, `operational`, `release`, `identity`, ...).
@@ -126,6 +134,19 @@ impl HolderSeed {
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+
+    /// A seed from its file form: 64 hex digits, surrounding whitespace
+    /// ignored. The holder of a seed file reads it with this, so no caller
+    /// spells the seed length or keeps an unwiped copy.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::BadSeed`] for any other text.
+    pub fn from_hex(text: &str) -> Result<Self, KeyError> {
+        let mut seed = Self([0; 32]);
+        hex::decode_to_slice(text.trim(), &mut seed.0).map_err(|_| KeyError::BadSeed)?;
+        Ok(seed)
     }
 }
 
@@ -366,7 +387,7 @@ impl SigningKey {
     /// # Errors
     ///
     /// [`KeyError::SignFailed`] if the backend returns no signature.
-    pub fn sign(&self, message: &[u8], rnd: &[u8; 32]) -> Result<Vec<u8>, KeyError> {
+    pub fn sign(&self, message: &[u8], rnd: &Hedge) -> Result<Vec<u8>, KeyError> {
         match self.alg {
             SigAlg::Ed25519Legacy => {
                 let seed: &[u8; ed25519::SEED_LEN] = self
@@ -454,6 +475,43 @@ mod tests {
         let half = &composite.public_key().as_bytes()[1952..];
         assert_eq!(half.len(), 32);
         assert_ne!(half, &legacy[..]);
+    }
+
+    #[test]
+    fn a_seed_file_reads_as_64_hex_digits_and_nothing_else() {
+        let class = KeyClass::new("release_signer").expect("class");
+        let derive = |seed: &HolderSeed| {
+            SigningKey::derive(seed, class, SigAlg::ANCHOR, KeyPurpose::Objects)
+                .expect("a key")
+                .public_key()
+                .key_id()
+        };
+        let from_file = HolderSeed::from_hex(&format!("{}\n", "a5".repeat(32))).expect("seed");
+        assert_eq!(
+            derive(&from_file),
+            derive(&HolderSeed::from_bytes([0xa5; 32]))
+        );
+        for refused in [
+            "",
+            "a5",
+            &"a5".repeat(33),
+            &"zz".repeat(32),
+            &"a5 ".repeat(32),
+        ] {
+            assert_eq!(
+                HolderSeed::from_hex(refused).err(),
+                Some(KeyError::BadSeed),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hedge_is_the_randomness_every_signer_takes() {
+        let key = SigningKey::from_key_material(SigAlg::ANCHOR, KeyPurpose::Objects, &[3; 88])
+            .expect("a key");
+        let hedge = Hedge::default();
+        assert!(key.sign(b"body", &hedge).is_ok());
     }
 
     #[test]

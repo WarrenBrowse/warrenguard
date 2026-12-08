@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::keys::{KeyError, KeyId, KeyPurpose, PublicKey, SigningKey};
+use super::keys::{Hedge, KeyError, KeyId, KeyPurpose, PublicKey, SigningKey};
 use crate::{Family, PolicyRow, Requirement, SigAlg};
 
 /// The domain every set entry signs under.
@@ -114,7 +114,7 @@ impl SignatureSet {
     /// # Errors
     ///
     /// As [`SigningKey::sign`].
-    pub fn sign(&mut self, key: &SigningKey, body: &[u8], rnd: &[u8; 32]) -> Result<(), KeyError> {
+    pub fn sign(&mut self, key: &SigningKey, body: &[u8], rnd: &Hedge) -> Result<(), KeyError> {
         let signature = key.sign(&bound_message(body), rnd)?;
         self.entries.push(SetEntry {
             alg: EntryAlg::Known(key.alg()),

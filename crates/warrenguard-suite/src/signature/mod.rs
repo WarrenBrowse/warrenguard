@@ -22,7 +22,7 @@ pub mod keys;
 pub mod set;
 pub mod succession;
 
-pub use keys::{HolderSeed, KeyClass, KeyError, KeyId, KeyPurpose, PublicKey, SigningKey};
+pub use keys::{Hedge, HolderSeed, KeyClass, KeyError, KeyId, KeyPurpose, PublicKey, SigningKey};
 pub use set::{
     AnchorKey, EntryAlg, JsonSetEntry, SetEntry, SetError, SetRefusal, SignatureSet,
     UncoveredReason, Verification, bound_message, evaluate,
