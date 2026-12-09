@@ -70,6 +70,8 @@ mod wire_format_v2;
 #[cfg(feature = "pq-hpke")]
 mod pq_session;
 #[cfg(feature = "pq-hpke")]
+pub mod static_kem;
+#[cfg(feature = "pq-hpke")]
 mod xwing;
 
 pub use close_codes::{

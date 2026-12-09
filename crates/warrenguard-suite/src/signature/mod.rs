@@ -24,7 +24,10 @@ pub mod keys;
 pub mod set;
 pub mod succession;
 
-pub use keys::{Hedge, HolderSeed, KeyClass, KeyError, KeyId, KeyPurpose, PublicKey, SigningKey};
+pub use keys::{
+    Hedge, HolderSeed, KeyClass, KeyError, KeyId, KeyPurpose, PublicKey, SigningKey,
+    derive_kem_key_material, kem_derivation_labels,
+};
 pub use set::{
     AnchorKey, EntryAlg, JsonSetEntry, SetEntry, SetError, SetRefusal, SignatureSet,
     UncoveredReason, Verification, bound_message, evaluate,

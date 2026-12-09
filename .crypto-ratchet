@@ -27,4 +27,5 @@ owner   warrenguard/crates/warrenguard-tls/src/lib.rs  TLS providers and key-exc
 owner   warrenguard/crates/warrenguard-tls/src/name.rs  TLS providers and key-exchange groups (R1)
 owner   warrenguard/crates/warrenguard-tls/src/resolver.rs  TLS providers and key-exchange groups (R1)
 owner   warrenguard/crates/warrenguard-tls/src/verifier.rs  TLS providers and key-exchange groups (R1)
+owner   warrenguard/crates/warrenguard-multihop/src/static_kem.rs  KEM suites behind the registry for a static recipient (R1)
 open    warrenguard fixed-lengths 6  six literal lengths over the 2026-12-05 baseline: four token serials declared [u8; 32] in warrenguard-connect-proxy/src/tunnels.rs and warrenguard-masque/src/connection.rs (fix: TOKEN_SERIAL_LEN, warrenguard-server/src/exit/session_token.rs), two not traced yet (--ratchet-detail)

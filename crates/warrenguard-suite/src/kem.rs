@@ -126,6 +126,18 @@ impl KemSuite {
         }
     }
 
+    /// Length in bytes of the key material a recipient key of the suite is
+    /// generated from (plan rule W5): for X-Wing with both halves new, the
+    /// draft's 32-byte seed that `expandDecapsulationKey` reads; for the
+    /// classical suite, the X25519 scalar itself. A key holder derives it
+    /// from its seed under the suite's labels (plan rule R7).
+    #[must_use]
+    pub const fn key_material_len(self) -> usize {
+        match self {
+            Self::Dhkem | Self::XWing768 => 32,
+        }
+    }
+
     /// The multi-hop frame version byte a session sealed with this suite
     /// carries.
     #[must_use]
@@ -226,6 +238,15 @@ mod tests {
             );
         }
         assert_eq!(KemSuite::from_frame_version(0x03), None);
+    }
+
+    #[test]
+    fn a_derived_key_of_each_suite_takes_the_material_its_key_generation_reads() {
+        // Plan rule W5: an X-Wing key with both halves new is generated from
+        // 32 bytes by the draft's expandDecapsulationKey; an X25519 key is
+        // its own 32-byte scalar.
+        assert_eq!(KemSuite::XWing768.key_material_len(), 32);
+        assert_eq!(KemSuite::Dhkem.key_material_len(), 32);
     }
 
     #[test]

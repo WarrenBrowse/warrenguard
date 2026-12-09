@@ -20,7 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use super::backend::{SLH_DSA, SlhDsaBackend, SlhDsaVariant};
 use super::composite::Combination;
 use super::ed25519;
-use crate::SigAlg;
+use crate::{KemSuite, SigAlg};
 
 /// Why a key cannot be derived, decoded or used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -59,6 +59,12 @@ pub struct KeyClass(&'static str);
 impl KeyClass {
     /// The class of an account's keys, derived from its wallet seed.
     pub const IDENTITY: Self = Self("identity");
+
+    /// The class of a wclaude member's seal key, derived from the 32-byte
+    /// secret of the account the member's whitelist entry names. Its own
+    /// class, so the seal key is unrelated to any key the same account
+    /// derives for another role (plan rule R16).
+    pub const WCLAUDE_MEMBER: Self = Self("wclaude_member");
 
     /// A class from its label.
     ///
@@ -167,6 +173,39 @@ pub fn derivation_labels(class: KeyClass, alg: SigAlg, purpose: KeyPurpose) -> (
         }
     };
     (salt, info)
+}
+
+/// The derivation labels of a recipient key of the seal suite `suite`
+/// (plan rule R7): `(salt, info)`, the info naming the suite by its text id.
+#[must_use]
+pub fn kem_derivation_labels(class: KeyClass, suite: KemSuite) -> (String, String) {
+    (
+        format!("warren/{}/v1", class.label()),
+        format!("warren/{}/{}/v1", class.label(), suite.text_id()),
+    )
+}
+
+/// The key material of a key holder's recipient key of `suite`:
+/// `HKDF-SHA256` over its seed under [`kem_derivation_labels`], of the
+/// suite's [`KemSuite::key_material_len`], which the suite's deterministic
+/// key generation reads (plan rule W5). The owner of the suite's backend
+/// turns it into a key pair.
+///
+/// # Errors
+///
+/// [`KeyError::MaterialLength`] if the suite asks more bytes than HKDF
+/// gives (it never does for a registered suite).
+pub fn derive_kem_key_material(
+    seed: &HolderSeed,
+    class: KeyClass,
+    suite: KemSuite,
+) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    let (salt, info) = kem_derivation_labels(class, suite);
+    let mut material = Zeroizing::new(vec![0u8; suite.key_material_len()]);
+    Hkdf::<Sha256>::new(Some(salt.as_bytes()), &seed.0)
+        .expand(info.as_bytes(), &mut material)
+        .map_err(|_| KeyError::MaterialLength)?;
+    Ok(material)
 }
 
 /// The first 8 bytes of `SHA-256("warren/key-id/v1" || alg || public key)`
@@ -445,6 +484,47 @@ mod tests {
             .1,
             "warren/identity/anchor/slh_dsa_sha2_192s/v1"
         );
+    }
+
+    #[test]
+    fn a_wclaude_member_seal_key_has_its_own_class_and_suite_labels() {
+        assert_eq!(
+            kem_derivation_labels(KeyClass::WCLAUDE_MEMBER, KemSuite::XWing768),
+            (
+                "warren/wclaude_member/v1".to_owned(),
+                "warren/wclaude_member/xwing_sha256_chacha20poly1305/v1".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_seal_key_is_the_hkdf_of_the_holder_seed_under_its_labels() {
+        let seed = [9u8; 32];
+        let mut expected = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(b"warren/wclaude_member/v1"), &seed)
+            .expand(
+                b"warren/wclaude_member/xwing_sha256_chacha20poly1305/v1",
+                &mut expected,
+            )
+            .expect("32 bytes");
+        let material = derive_kem_key_material(
+            &HolderSeed::from_bytes(seed),
+            KeyClass::WCLAUDE_MEMBER,
+            KemSuite::XWing768,
+        )
+        .expect("material");
+        assert_eq!(material.as_slice(), &expected[..]);
+        assert_eq!(material.len(), KemSuite::XWing768.key_material_len());
+    }
+
+    #[test]
+    fn a_seal_key_of_one_class_is_unrelated_to_the_same_seed_in_another() {
+        let seed = HolderSeed::from_bytes([9u8; 32]);
+        let member = derive_kem_key_material(&seed, KeyClass::WCLAUDE_MEMBER, KemSuite::XWing768)
+            .expect("material");
+        let identity = derive_kem_key_material(&seed, KeyClass::IDENTITY, KemSuite::XWing768)
+            .expect("material");
+        assert_ne!(member.as_slice(), identity.as_slice());
     }
 
     #[test]
