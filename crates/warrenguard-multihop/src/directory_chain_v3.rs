@@ -43,10 +43,10 @@
 //! operational certificate, node list) whatever the fleet size, plus one
 //! SHA-256 per node.
 
-use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
+use warrenguard_suite::frozen::{FrozenVerifyingKey, frozen_verifying_key};
+use warrenguard_suite::seal::kdf;
 use warrenguard_suite::signature::{
     AnchorKey, Hedge, KeyError, KeyPurpose, PublicKey, SetRefusal, SignatureSet, SigningKey,
     TrustAnchor, Verification, evaluate,
@@ -315,7 +315,7 @@ impl NodeDescriptorV3 {
             exit: &self.exit_payload(),
             attestation: &self.attestation_payload(),
         };
-        Sha256::digest(postcard::to_stdvec(&wire).unwrap_or_default()).into()
+        kdf::digest(&[&postcard::to_stdvec(&wire).unwrap_or_default()])
     }
 
     /// The identity key the `/v1` and `/v2` handshakes pin.
@@ -396,7 +396,7 @@ impl NodeDescriptorV3 {
 #[derive(Debug, Clone)]
 pub struct OperationalKeySet {
     keys: Vec<AnchorKey>,
-    legacy: Option<VerifyingKey>,
+    legacy: Option<FrozenVerifyingKey>,
 }
 
 impl OperationalKeySet {
@@ -408,7 +408,7 @@ impl OperationalKeySet {
 
     /// The certified Ed25519 key of the `/v1` and `/v2` descriptors.
     #[must_use]
-    pub const fn legacy_key(&self) -> Option<&VerifyingKey> {
+    pub const fn legacy_key(&self) -> Option<&FrozenVerifyingKey> {
         self.legacy.as_ref()
     }
 
@@ -475,8 +475,7 @@ pub fn verify_operational_cert_v3(
                     .try_into()
                     .map_err(|_| ChainV3Error::MalformedOperationalKey)?;
                 set.legacy = Some(
-                    VerifyingKey::from_bytes(&bytes)
-                        .map_err(|_| ChainV3Error::MalformedOperationalKey)?,
+                    frozen_verifying_key(&bytes).ok_or(ChainV3Error::MalformedOperationalKey)?,
                 );
             }
             Ok(alg) => set.keys.push(AnchorKey {

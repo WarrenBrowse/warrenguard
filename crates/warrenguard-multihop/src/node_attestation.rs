@@ -29,8 +29,8 @@
 //! `country` is the terminal field (variable length), signed verbatim as
 //! the directory stores it. Frozen for `/v1`.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use thiserror::Error;
+use warrenguard_suite::frozen::{FrozenSigner, FrozenVerifier};
 
 use crate::WARREN_PKI_OPERATIONAL_NODE_V1;
 
@@ -69,14 +69,14 @@ pub fn node_attestation_signing_payload(
 /// Signs a node attestation with the offline **operational** key.
 #[must_use]
 pub fn sign_node_attestation(
-    operational_key: &SigningKey,
+    operational_key: &(impl FrozenSigner + ?Sized),
     node_id: &[u8; 16],
     exit_ed25519_pubkey: &[u8; 32],
     asn: u32,
     country: &str,
 ) -> [u8; 64] {
     let payload = node_attestation_signing_payload(node_id, exit_ed25519_pubkey, asn, country);
-    operational_key.sign(&payload).to_bytes()
+    operational_key.sign_frozen(&payload)
 }
 
 /// Verifies a node attestation against the operational pubkey.
@@ -85,7 +85,7 @@ pub fn sign_node_attestation(
 /// [`NodeAttestationError::BadSignature`] if the attestation does not
 /// verify for the supplied `(node_id, exit_ed25519_pubkey, asn, country)`.
 pub fn verify_node_attestation(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     node_id: &[u8; 16],
     exit_ed25519_pubkey: &[u8; 32],
     asn: u32,
@@ -93,20 +93,21 @@ pub fn verify_node_attestation(
     signature: &[u8; 64],
 ) -> Result<(), NodeAttestationError> {
     let payload = node_attestation_signing_payload(node_id, exit_ed25519_pubkey, asn, country);
-    let sig = Signature::from_bytes(signature);
-    operational_pubkey
-        .verify_strict(&payload, &sig)
-        .map_err(|_| NodeAttestationError::BadSignature)
+    if operational_pubkey.verify_frozen(&payload, signature) {
+        Ok(())
+    } else {
+        Err(NodeAttestationError::BadSignature)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::SigningKey;
+    use warrenguard_suite::frozen::{FrozenSigningKey, frozen_signing_key};
 
     use super::*;
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> FrozenSigningKey {
+        frozen_signing_key(&[seed; 32])
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! The `/v3` directory chain: the root certifies the operational key set,
 //! the operational key set signs the node list.
+// The frozen operational key is built with the primitive itself, an oracle
+// the suite's wrapper cannot move.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use ed25519_dalek::{Signer, SigningKey as Ed25519SigningKey};
 use warrenguard_multihop::directory_chain_v3::{

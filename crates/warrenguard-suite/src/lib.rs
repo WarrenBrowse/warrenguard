@@ -16,16 +16,22 @@
 //! [`signature`]: the backends, the RFC 10073 composites, key derivation,
 //! signature sets and succession statements. A datapath crate leaves it off.
 //! The `pq-kem` feature adds [`kem_key`], the one checked decoder of a
-//! post-quantum encapsulation key.
+//! post-quantum encapsulation key; `seal` and `pq-seal` add [`seal`], the
+//! seal constructions; `frozen-sig` adds [`frozen`], the signature of the
+//! frozen formats.
 
 #![forbid(unsafe_code)]
 
 pub mod family;
 pub mod floor;
+#[cfg(feature = "frozen-sig")]
+pub mod frozen;
 pub mod kem;
 #[cfg(feature = "pq-kem")]
 pub mod kem_key;
 pub mod policy;
+#[cfg(feature = "seal")]
+pub mod seal;
 #[cfg(feature = "session")]
 pub mod session;
 pub mod sig;

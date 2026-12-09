@@ -14,7 +14,7 @@
 //! so they are passed in rather than tracked here. This keeps the crypto layer
 //! free of transport state.
 
-use ed25519_dalek::SigningKey;
+use warrenguard_suite::frozen::FrozenSigner;
 
 use crate::control::{ControlError, WarrenControlMessage, encode_control, try_decode_control};
 use crate::errors::MultihopError;
@@ -263,7 +263,7 @@ impl ClientSession {
     #[must_use]
     pub fn build_ip_request(
         &self,
-        signing_key: Option<&SigningKey>,
+        signing_key: Option<&dyn FrozenSigner>,
         prefer_ipv4: Option<[u8; 4]>,
         wants_ipv6: bool,
         wants_daita: bool,
@@ -272,7 +272,7 @@ impl ClientSession {
         let encapsulated_key = self.encapsulated_key();
         let (client_pubkey, pop_sig) = match signing_key {
             Some(key) => (
-                Some(key.verifying_key().to_bytes()),
+                Some(key.frozen_public_key()),
                 Some(sign_pop(key, &exit_id, &encapsulated_key)),
             ),
             None => (None, None),
@@ -298,7 +298,7 @@ impl ClientSession {
     /// [`SetupError::Session`] if the HPKE seal fails.
     pub fn seal_setup_request(
         &self,
-        signing_key: Option<&SigningKey>,
+        signing_key: Option<&dyn FrozenSigner>,
         prefer_ipv4: Option<[u8; 4]>,
         wants_ipv6: bool,
         wants_daita: bool,
@@ -379,14 +379,18 @@ mod tests {
 
     /// Build a matched client + exit session over the same HPKE encapsulation,
     /// exercising the real engine seal/open on both sides (no hand-rolled HPKE).
-    fn pair() -> (ClientSession, ExitSession, SigningKey) {
+    fn pair() -> (
+        ClientSession,
+        ExitSession,
+        warrenguard_suite::frozen::FrozenSigningKey,
+    ) {
         let (exit_priv, exit_pub) = derive_exit_keypair(b"warrenguard-setup-test-ikm");
         let exit_id = ExitId::from_bytes([0x3c; 16]);
         let mut rng = ChaCha20Rng::seed_from_u64(7);
         let client = ClientSession::new(&exit_pub, exit_id, &mut rng).expect("client session");
         let exit = ExitSession::new(&exit_priv, &client.encapsulated_key(), exit_id)
             .expect("exit session");
-        let account = SigningKey::from_bytes(&[0x42; 32]);
+        let account = warrenguard_suite::frozen::frozen_signing_key(&[0x42; 32]);
         (client, exit, account)
     }
 

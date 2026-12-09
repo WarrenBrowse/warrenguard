@@ -54,9 +54,9 @@
 
 use std::net::SocketAddr;
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use warrenguard_suite::frozen::FrozenVerifier;
 
 use crate::WARREN_PKI_OPERATIONAL_RELAY_V1;
 
@@ -220,15 +220,16 @@ pub fn relay_descriptor_signing_payload(
 ///   signature (in `ed25519-dalek` 2.x, parsing accepts any 64-byte input
 ///   so the failure path is purely the verification call).
 pub fn verify_relay_descriptor(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     descriptor: &RelayDescriptorSigned,
 ) -> Result<(), RelayPkiError> {
     let payload =
         relay_descriptor_signing_payload(&descriptor.relay_id, &descriptor.relay_ed25519_pubkey);
-    let signature = Signature::from_bytes(&descriptor.signature);
-    operational_pubkey
-        .verify_strict(&payload, &signature)
-        .map_err(|_| RelayPkiError::BadSignature)
+    if operational_pubkey.verify_frozen(&payload, &descriptor.signature) {
+        Ok(())
+    } else {
+        Err(RelayPkiError::BadSignature)
+    }
 }
 
 mod hex_array_16 {
@@ -285,7 +286,10 @@ mod hex_array_64 {
     }
 }
 
+// The tests sign with the primitive itself, as the oracle the verifier is
+// checked against.
 #[cfg(test)]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 

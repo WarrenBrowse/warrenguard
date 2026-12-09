@@ -272,11 +272,11 @@ pub use crypto::*;
 
 #[cfg(feature = "pq-hpke")]
 mod crypto {
-    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
-    use hkdf::Hkdf;
     use rand_core::RngCore;
-    use sha2::Sha256;
+    use warrenguard_suite::seal::kdf;
+    use warrenguard_suite::seal::packet::{
+        PACKET_KEY_LEN, PACKET_TAG_LEN, open_packet, seal_packet,
+    };
     use zeroize::Zeroizing;
 
     use super::{
@@ -291,8 +291,6 @@ mod crypto {
         XWING_MLKEM_CT_LEN, XWING_MLKEM_EK_LEN, XWING_X25519_LEN, XWingCiphertext,
         XWingRecipientPublicKey, XWingRecipientSecretKey, xwing_decapsulate, xwing_encapsulate,
     };
-
-    const NONCE_ZERO: [u8; 12] = [0u8; 12];
 
     /// Length of the API signing key secret the route KEM key derives from.
     const SIGNING_SECRET_LEN: usize = 32;
@@ -394,8 +392,7 @@ mod crypto {
             info.extend_from_slice(ROUTE_KEM_INFO_V2);
             info.push(key_id);
             let mut seed = Zeroizing::new([0u8; 32]);
-            Hkdf::<Sha256>::new(Some(&[]), signing_secret)
-                .expand(&info, &mut seed[..])
+            kdf::derive(&[], signing_secret, &info, &mut seed[..])
                 .map_err(|_| RouteSealError::Seal)?;
             let (sk, pk) = XWingRecipientSecretKey::derive_from_xwing_seed(&seed);
             Ok(Self {
@@ -453,18 +450,13 @@ mod crypto {
             let ct =
                 XWingCiphertext::from_wire_parts(ct_m, ct_x).map_err(|_| RouteSealError::Open)?;
             let ss = xwing_decapsulate(&self.sk, &ct).map_err(|_| RouteSealError::Open)?;
-            let cipher = cipher(ss.as_bytes(), label)?;
+            let key = packet_key(ss.as_bytes(), label)?;
             let sealed = blob.sealed_secret();
             let (body, tag) = sealed.split_at(ROUTE_ANCHOR_SECRET_LEN);
+            let tag: &[u8; PACKET_TAG_LEN] = tag.try_into().map_err(|_| RouteSealError::Open)?;
             let mut secret = Zeroizing::new([0u8; ROUTE_ANCHOR_SECRET_LEN]);
             secret.copy_from_slice(body);
-            cipher
-                .decrypt_in_place_detached(
-                    Nonce::from_slice(&NONCE_ZERO),
-                    &aad(label, bound),
-                    &mut secret[..],
-                    Tag::from_slice(tag),
-                )
+            open_packet(&key, &aad(label, bound), &mut secret[..], tag)
                 .map_err(|_| RouteSealError::Open)?;
             Ok(RouteAnchorSecret(secret))
         }
@@ -478,15 +470,13 @@ mod crypto {
         }
     }
 
-    fn cipher(
+    fn packet_key(
         shared_secret: &[u8; SHARED_SECRET_LEN],
         label: &[u8],
-    ) -> Result<ChaCha20Poly1305, RouteSealError> {
-        let mut key = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
-        Hkdf::<Sha256>::new(Some(&[]), shared_secret)
-            .expand(label, &mut key[..])
-            .map_err(|_| RouteSealError::Seal)?;
-        Ok(ChaCha20Poly1305::new(Key::from_slice(&key[..])))
+    ) -> Result<Zeroizing<[u8; PACKET_KEY_LEN]>, RouteSealError> {
+        let mut key = Zeroizing::new([0u8; PACKET_KEY_LEN]);
+        kdf::derive(&[], shared_secret, label, &mut key[..]).map_err(|_| RouteSealError::Seal)?;
+        Ok(key)
     }
 
     fn seal_with_seeds(
@@ -500,12 +490,8 @@ mod crypto {
         let (ct, ss) =
             xwing_encapsulate(&kem.pk, m_seed, eph_x_seed).map_err(|_| RouteSealError::Seal)?;
         let mut body = Zeroizing::new(*secret.0);
-        let tag = cipher(ss.as_bytes(), label)?
-            .encrypt_in_place_detached(
-                Nonce::from_slice(&NONCE_ZERO),
-                &aad(label, bound),
-                &mut body[..],
-            )
+        let key = packet_key(ss.as_bytes(), label)?;
+        let tag = seal_packet(&key, &aad(label, bound), &mut body[..])
             .map_err(|_| RouteSealError::Seal)?;
         let mut out = Vec::with_capacity(sealed_to_api_v2_len(ROUTE_ADMISSION_V2_SUITE));
         out.extend_from_slice(&ROUTE_ADMISSION_V2_SUITE.id().to_be_bytes());

@@ -3,6 +3,9 @@
 //! session binding and setup freshness wire, and one rekey announcement sealed
 //! under a deterministic `/v2` session. Every implementation must reproduce
 //! these bytes; a failure means the wire moved.
+// The proof of possession is signed with the primitive itself, an oracle the
+// suite's wrapper cannot move.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;

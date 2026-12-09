@@ -3823,9 +3823,6 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hkdf",
- "hpke",
- "kem",
- "ml-kem",
  "postcard",
  "proptest",
  "rand 0.10.4",
@@ -3834,13 +3831,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sha3",
  "thiserror",
  "toml",
  "warrenguard-suite",
  "warrenguard-token",
  "warrenguard-wire",
- "x25519-dalek",
  "zeroize",
 ]
 
@@ -4029,6 +4024,7 @@ name = "warrenguard-suite"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chacha20poly1305",
  "curve25519-dalek",
  "ed25519-dalek",
  "fips204",
@@ -4036,15 +4032,20 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "hpke",
+ "kem",
  "ml-dsa",
  "ml-kem",
  "p384",
  "postcard",
+ "rand_core 0.9.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3",
  "slh-dsa",
  "thiserror",
+ "x25519-dalek",
  "zeroize",
 ]
 

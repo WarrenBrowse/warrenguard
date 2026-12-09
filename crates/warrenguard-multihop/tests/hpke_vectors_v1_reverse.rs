@@ -17,6 +17,9 @@
 //! one expected byte and therefore fail this file. `/v1` -> `/v2`
 //! bumps must regenerate both this file and `hpke_vectors_v1.rs`
 //! together.
+// The digest of the frames is recomputed with the primitive itself, an
+// oracle the suite's wrapper cannot move.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;

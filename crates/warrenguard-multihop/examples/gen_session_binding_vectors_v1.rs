@@ -14,6 +14,9 @@
 //! contract; the recipient and the epoch 0 session are those of
 //! `vectors/pq_hpke_seal_v2.json`, so an SDK that replays that file already
 //! has every primitive this one needs.
+// A vector generator signs with the primitive itself, so the replay checks
+// the suite's wrapper against an independent signer.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 #[cfg(not(feature = "pq-hpke"))]
 fn main() {

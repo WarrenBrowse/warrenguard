@@ -29,10 +29,10 @@
 
 use std::net::SocketAddr;
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use warrenguard_suite::KemSuite;
+use warrenguard_suite::frozen::{FrozenSignatureBytes, FrozenVerifier};
 
 use crate::session::ExitId;
 use crate::{
@@ -220,17 +220,26 @@ pub fn exit_descriptor_signing_payload_v2(
 /// # Errors
 /// - [`ExitPkiError::BadSignature`] if the signature does not verify.
 pub fn verify_exit_descriptor(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     descriptor: &ExitDescriptorSigned,
 ) -> Result<(), ExitPkiError> {
     let payload = exit_descriptor_signing_payload(
         descriptor.exit_id,
         &descriptor.exit_x25519_multihop_pubkey,
     );
-    let signature = Signature::from_bytes(&descriptor.signature);
-    operational_pubkey
-        .verify_strict(&payload, &signature)
-        .map_err(|_| ExitPkiError::BadSignature)
+    verify_operational(operational_pubkey, &payload, &descriptor.signature)
+}
+
+fn verify_operational(
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
+    payload: &[u8],
+    signature: &FrozenSignatureBytes,
+) -> Result<(), ExitPkiError> {
+    if operational_pubkey.verify_frozen(payload, signature) {
+        Ok(())
+    } else {
+        Err(ExitPkiError::BadSignature)
+    }
 }
 
 /// Result of [`verify_exit_descriptor_with_dns_attestation`].
@@ -268,7 +277,7 @@ pub enum ExitDescAttestation {
 /// - [`ExitPkiError::BadSignature`] if neither `/v2` nor `/v1` verify
 ///   the descriptor.
 pub fn verify_exit_descriptor_with_dns_attestation(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     descriptor: &ExitDescriptorSigned,
 ) -> Result<ExitDescAttestation, ExitPkiError> {
     if verify_exit_descriptor_v2(operational_pubkey, descriptor).is_ok() {
@@ -296,7 +305,7 @@ pub fn verify_exit_descriptor_with_dns_attestation(
 /// - [`ExitPkiError::BadSignature`] if the signature does not verify
 ///   against the canonical `/v2` payload.
 pub fn verify_exit_descriptor_v2(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     descriptor: &ExitDescriptorSigned,
 ) -> Result<(), ExitPkiError> {
     let payload = exit_descriptor_signing_payload_v2(
@@ -304,10 +313,7 @@ pub fn verify_exit_descriptor_v2(
         &descriptor.exit_x25519_multihop_pubkey,
         descriptor.dns_disabled,
     );
-    let signature = Signature::from_bytes(&descriptor.signature);
-    operational_pubkey
-        .verify_strict(&payload, &signature)
-        .map_err(|_| ExitPkiError::BadSignature)
+    verify_operational(operational_pubkey, &payload, &descriptor.signature)
 }
 
 /// Builds the canonical payload the operational signer must sign in the `/v2`
@@ -351,7 +357,7 @@ pub fn exit_descriptor_signing_payload_pq(
 /// - [`ExitPkiError::BadSignature`] if the signature does not verify against the
 ///   canonical PQ payload.
 pub fn verify_exit_descriptor_pq(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     descriptor: &ExitDescriptorSigned,
 ) -> Result<(), ExitPkiError> {
     let ek = descriptor
@@ -367,10 +373,7 @@ pub fn verify_exit_descriptor_pq(
         descriptor.dns_disabled,
         ek,
     );
-    let signature = Signature::from_bytes(&descriptor.signature);
-    operational_pubkey
-        .verify_strict(&payload, &signature)
-        .map_err(|_| ExitPkiError::BadSignature)
+    verify_operational(operational_pubkey, &payload, &descriptor.signature)
 }
 
 /// The suite to seal a session to an exit with, at or above `min_suite`, with
@@ -395,7 +398,7 @@ pub fn verify_exit_descriptor_pq(
 /// # Errors
 /// - [`ExitPkiError::PqDowngrade`] if no offered suite reaches `min_suite`.
 pub fn negotiate_seal_suite(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     descriptor: &ExitDescriptorSigned,
     min_suite: KemSuite,
 ) -> Result<KemSuite, ExitPkiError> {
@@ -430,7 +433,7 @@ pub fn exit_seal_offer(exit_mlkem768_pubkey: Option<&[u8]>) -> Vec<KemSuite> {
 /// signing, is left out.
 #[must_use]
 pub fn signed_exit_seal_key(
-    operational_pubkey: &VerifyingKey,
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     descriptor: &ExitDescriptorSigned,
 ) -> Option<Vec<u8>> {
     verify_exit_descriptor_pq(operational_pubkey, descriptor).ok()?;
@@ -517,7 +520,10 @@ mod hex_array_64 {
     }
 }
 
+// The tests sign with the primitive itself, as the oracle the verifier is
+// checked against.
 #[cfg(test)]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 

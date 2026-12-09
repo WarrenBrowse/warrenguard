@@ -18,15 +18,12 @@
 //! No-log: every type that carries the secret, a blob or an identifier derived
 //! from them has a `Debug` that prints none of it.
 
-use hkdf::Hkdf;
-use hpke::kem::Kem as KemTrait;
-use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use warrenguard_suite::seal::{classical, kdf};
 use zeroize::Zeroizing;
 
-use crate::session::{ExitId, WarrenAead, WarrenKdf, WarrenKem};
+use crate::session::ExitId;
 
 mod v2;
 
@@ -73,9 +70,8 @@ pub const ROUTE_LOCATOR_INFO: &[u8] = b"warren/route-locator/v1";
 const ANCHOR_REF_DOMAIN: &[u8] = b"warren/route-anchor-ref/v1";
 const ROUTE_SERIAL_DOMAIN: &[u8] = b"warren/route-serial/v1";
 
-type RouteKemPk = <WarrenKem as KemTrait>::PublicKey;
-type RouteKemSk = <WarrenKem as KemTrait>::PrivateKey;
-type RouteKemEnc = <WarrenKem as KemTrait>::EncappedKey;
+type RouteKemPk = classical::PublicKey;
+type RouteKemSk = classical::PrivateKey;
 
 /// Why a route seal could not be built or opened. Carries no key material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -230,10 +226,7 @@ impl RouteAnchorSecret {
     /// key for the anchor.
     #[must_use]
     pub fn anchor_ref(&self) -> RouteAnchorRef {
-        let mut h = Sha256::new();
-        h.update(ANCHOR_REF_DOMAIN);
-        h.update(&self.0[..]);
-        RouteAnchorRef(h.finalize().into())
+        RouteAnchorRef(kdf::digest(&[ANCHOR_REF_DOMAIN, &self.0[..]]))
     }
 }
 
@@ -265,11 +258,11 @@ impl RouteAnchorRef {
     /// identifier of this anchor's route at `exit_id`.
     #[must_use]
     pub fn route_serial(&self, exit_id: &ExitId) -> RouteSerial {
-        let mut h = Sha256::new();
-        h.update(ROUTE_SERIAL_DOMAIN);
-        h.update(self.0);
-        h.update(exit_id.as_bytes());
-        RouteSerial(h.finalize().into())
+        RouteSerial(kdf::digest(&[
+            ROUTE_SERIAL_DOMAIN,
+            &self.0,
+            exit_id.as_bytes(),
+        ]))
     }
 }
 
@@ -323,7 +316,8 @@ impl RouteKemPublicKey {
         if key_id == 0 {
             return Err(RouteSealError::ReservedKeyId);
         }
-        let pk = RouteKemPk::from_bytes(&bytes).map_err(|_| RouteSealError::InvalidPublicKey)?;
+        let pk = classical::public_key_from_bytes(&bytes)
+            .map_err(|_| RouteSealError::InvalidPublicKey)?;
         let key = Self { key_id, pk };
         // One trial encapsulation: the only portable check that the point is
         // not of small order, done once per published key.
@@ -347,7 +341,7 @@ impl RouteKemPublicKey {
     /// The 32 X25519 public-key bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
-        self.pk.to_bytes().into()
+        classical::public_key_bytes(&self.pk)
     }
 }
 
@@ -382,10 +376,8 @@ impl RouteKemSecretKey {
         info.extend_from_slice(ROUTE_KEM_INFO);
         info.push(key_id);
         let mut ikm = Zeroizing::new([0u8; 32]);
-        Hkdf::<Sha256>::new(Some(&[]), signing_secret)
-            .expand(&info, &mut ikm[..])
-            .map_err(|_| RouteSealError::Seal)?;
-        let (sk, pk) = WarrenKem::derive_keypair(&ikm[..]);
+        kdf::derive(&[], signing_secret, &info, &mut ikm[..]).map_err(|_| RouteSealError::Seal)?;
+        let (sk, pk) = classical::derive_key_pair(&ikm[..]);
         Ok(Self {
             key_id,
             sk,
@@ -437,17 +429,9 @@ impl RouteKemSecretKey {
         if blob.key_id != self.key_id {
             return Err(RouteSealError::UnknownKeyId);
         }
-        let enc = RouteKemEnc::from_bytes(&blob.enc).map_err(|_| RouteSealError::Open)?;
         let plaintext = Zeroizing::new(
-            hpke::single_shot_open::<WarrenAead, WarrenKdf, WarrenKem>(
-                &OpModeR::Base,
-                &self.sk,
-                &enc,
-                info,
-                &blob.ct,
-                &aad(info, bound),
-            )
-            .map_err(|_| RouteSealError::Open)?,
+            classical::open_once(&self.sk, &blob.enc, info, &aad(info, bound), &blob.ct)
+                .map_err(|_| RouteSealError::Open)?,
         );
         if plaintext.len() != ROUTE_ANCHOR_SECRET_LEN {
             return Err(RouteSealError::Open);
@@ -521,16 +505,8 @@ fn seal_with<R: CryptoRng + RngCore>(
     secret: &RouteAnchorSecret,
     rng: &mut R,
 ) -> Result<SealedToApi, RouteSealError> {
-    let (enc, ct) = hpke::single_shot_seal::<WarrenAead, WarrenKdf, WarrenKem, R>(
-        &OpModeS::Base,
-        &kem.pk,
-        info,
-        &secret.0[..],
-        &aad(info, bound),
-        rng,
-    )
-    .map_err(|_| RouteSealError::Seal)?;
-    let enc: [u8; SEALED_TO_API_ENC_LEN] = enc.to_bytes().into();
+    let (enc, ct) = classical::seal_once(&kem.pk, info, &aad(info, bound), &secret.0[..], rng)
+        .map_err(|_| RouteSealError::Seal)?;
     let ct: [u8; SEALED_TO_API_CT_LEN] =
         ct.as_slice().try_into().map_err(|_| RouteSealError::Seal)?;
     Ok(SealedToApi {
@@ -551,7 +527,7 @@ const TOKEN_INPUT_LEN: usize = 98;
 pub fn session_token_serial(
     token: &warrenguard_wire::SessionToken,
 ) -> [u8; ROUTE_TOKEN_SERIAL_LEN] {
-    Sha256::digest(&token.0[..TOKEN_INPUT_LEN]).into()
+    kdf::digest(&[&token.0[..TOKEN_INPUT_LEN]])
 }
 
 /// An RNG that yields one fixed HPKE ephemeral `ikm`, so a seal is

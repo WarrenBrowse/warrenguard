@@ -162,16 +162,15 @@ pub use xwing::{
     derive_exit_xwing_recipient, xwing_combiner,
 };
 
-/// X25519 public key type alias (`hpke::kem::X25519HkdfSha256::PublicKey`).
-/// Exposed at crate root so callers do not need to depend on `hpke`
-/// directly to spell out the type.
-pub type WarrenKemPublicKey = <session::WarrenKem as hpke::Kem>::PublicKey;
+/// Public key of the classical seal's KEM. Exposed at crate root so callers
+/// spell the type without naming the suite module that owns it.
+pub type WarrenKemPublicKey = warrenguard_suite::seal::classical::PublicKey;
 
-/// X25519 private key type alias (`hpke::kem::X25519HkdfSha256::PrivateKey`).
-pub type WarrenKemPrivateKey = <session::WarrenKem as hpke::Kem>::PrivateKey;
+/// Private key of the classical seal's KEM.
+pub type WarrenKemPrivateKey = warrenguard_suite::seal::classical::PrivateKey;
 
-/// X25519 encapsulated key type alias.
-pub type WarrenKemEncappedKey = <session::WarrenKem as hpke::Kem>::EncappedKey;
+/// Encapsulated key of the classical seal's KEM.
+pub type WarrenKemEncappedKey = warrenguard_suite::seal::classical::EncappedKey;
 
 /// Test-only helpers re-exported for vectors and property tests. Hidden
 /// from rendered documentation.

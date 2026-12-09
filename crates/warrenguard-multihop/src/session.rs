@@ -5,7 +5,7 @@
 //! The "multi-message session" design runs the HPKE setup (KEM ECDH +
 //! key schedule) once per `(client, exit)` pair and reuses it for every
 //! sealed datagram. The naive interpretation is to call
-//! `AeadCtxS::seal_in_place_detached` repeatedly so the crate's internal
+//! the HPKE sender context's own seal repeatedly so the context's internal
 //! sequence counter advances automatically. That naive interpretation does
 //! NOT survive an unreliable transport: the QUIC datagram extension
 //! (RFC 9221) can drop or reorder packets, and the moment that happens the
@@ -15,13 +15,13 @@
 //! The pattern below is the unreliable-transport-friendly variant used
 //! internally by QUIC (per-packet keys via HKDF-Expand-Label):
 //!
-//! 1. `setup_sender` once per session, produces an `AeadCtxS` plus an
-//!    `encapsulated_key`. We never call `seal_in_place_detached`; the
-//!    `AeadCtxS` is held only for its `export()` API.
+//! 1. `setup_sender` once per session, produces a sender context plus an
+//!    `encapsulated_key`. The context never seals; it is held only for its
+//!    `export()` API. The primitives are `warrenguard_suite::seal`'s.
 //! 2. For each datagram, `ctx.export(info = WARREN_HPKE_AAD_V1 || epoch_be
 //!    || seq_be, 32 bytes)` derives a one-time symmetric key.
-//! 3. `ChaCha20Poly1305::new(per_packet_key).encrypt_in_place_detached(
-//!    nonce = [0; 12], aad = compose_aad(...), plaintext)` encrypts.
+//! 3. `seal_packet(per_packet_key, aad = compose_aad(...), plaintext)`
+//!    encrypts with ChaCha20-Poly1305 under the all-zero nonce.
 //!    The nonce can be all-zero because the key is unique per
 //!    `(epoch, seq)` (nonce reuse is only dangerous with the same key).
 //! 4. The exit side mirrors the same `export()` call with the same `info`
@@ -33,40 +33,31 @@
 //! - Packet-loss tolerance (per-packet keys are independent).
 //! - Anti-replay sliding window over `seq`.
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
-use hpke::aead::ChaCha20Poly1305 as HpkeChaCha20Poly1305;
-use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
-use hpke::{
-    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, setup_receiver, setup_sender,
-};
 use rand_core::{CryptoRng, RngCore};
+use warrenguard_suite::seal::SealError;
+use warrenguard_suite::seal::classical::{self, ReceiverContext, SenderContext};
+use warrenguard_suite::seal::packet::{PACKET_KEY_LEN, PACKET_TAG_LEN, open_packet, seal_packet};
 
 use crate::errors::MultihopError;
 use crate::wire_format::{EncapsulatedKeyBytes, WarrenMultihopFrame};
 use crate::{WARREN_HPKE_AAD_V1, WARREN_HPKE_INFO_V1, WARREN_HPKE_VERSION_V1};
 
-/// Warren multihop AEAD: ChaCha20-Poly1305 wired through the `hpke` crate.
-pub type WarrenAead = HpkeChaCha20Poly1305;
+/// Warren multihop AEAD of the `/v1` suite, RFC 9180 ID 0x0003.
+pub type WarrenAead = classical::SuiteAead;
 
-/// Warren multihop KDF: HKDF-SHA256, RFC 9180 ID 0x0001.
-pub type WarrenKdf = HkdfSha256;
+/// Warren multihop KDF of the `/v1` suite, RFC 9180 ID 0x0001.
+pub type WarrenKdf = classical::SuiteKdf;
 
-/// Warren multihop KEM: DHKEM(X25519, HKDF-SHA256), RFC 9180 ID 0x0020.
-pub type WarrenKem = X25519HkdfSha256;
+/// Warren multihop KEM of the `/v1` suite, RFC 9180 ID 0x0020.
+pub type WarrenKem = classical::SuiteKem;
 
-type Aes = <WarrenKem as KemTrait>::PublicKey;
-type Sks = <WarrenKem as KemTrait>::PrivateKey;
-type Eks = <WarrenKem as KemTrait>::EncappedKey;
+type Aes = classical::PublicKey;
+type Sks = classical::PrivateKey;
 
-/// All-zero 12-byte ChaCha20Poly1305 nonce. Safe because every datagram
-/// uses a unique key derived via [`hpke::aead::AeadCtxS::export`] with
-/// `(epoch, seq)` baked into the `info` slice.
-const NONCE_ZERO_12: [u8; 12] = [0u8; 12];
-
-/// Per-packet symmetric key length (ChaCha20Poly1305 key = 32 bytes).
-const PER_PACKET_KEY_LEN: usize = 32;
+/// Per-packet symmetric key length. Each datagram seals under its own key,
+/// exported from the session with `(epoch, seq)` in the info, so the cipher's
+/// fixed nonce never repeats under one key.
+const PER_PACKET_KEY_LEN: usize = PACKET_KEY_LEN;
 
 /// Length of the composed AAD bound into every datagram:
 /// `WARREN_HPKE_AAD_V1 (22) || exit_id (16) || epoch_u32_be (4) || seq_u64_be (8)`.
@@ -109,8 +100,8 @@ pub fn compose_aad(exit_id: &ExitId, epoch: u32, seq: u64) -> [u8; WARREN_AAD_TO
     aad
 }
 
-/// `info` slice passed to [`hpke::aead::AeadCtxS::export`] /
-/// `AeadCtxR::export` to derive a per-packet symmetric key for the
+/// `info` slice passed to the session exporter (`SenderContext::export` /
+/// `ReceiverContext::export`) to derive a per-packet symmetric key for the
 /// forward (client -> exit) direction. Includes the versioned AAD prefix
 /// as a domain-separation tag, then epoch + seq big-endian. Frozen for
 /// `/v1`: changing the byte layout of this function shifts every
@@ -133,8 +124,9 @@ const DIRECTION_TAG_REVERSE: u8 = 0x02;
 
 /// `info` slice for the reverse (exit -> client) direction. Differs from
 /// [`compose_export_info`] only by a trailing [`DIRECTION_TAG_REVERSE`]
-/// byte; this is sufficient to make `AeadCtxR::export` (exit side) and
-/// `AeadCtxS::export` (client side) produce a distinct per-packet key
+/// byte; this is sufficient to make the receiver context's export (exit
+/// side) and the sender context's export (client side) produce a distinct
+/// per-packet key
 /// from the forward direction. See the security note in the
 /// module-level docs.
 fn compose_export_info_reverse(epoch: u32, seq: u64) -> [u8; 22 + 4 + 8 + 1] {
@@ -151,7 +143,7 @@ fn compose_export_info_reverse(epoch: u32, seq: u64) -> [u8; 22 + 4 + 8 + 1] {
 /// frames sealed by the exit under the previous epoch while they finish
 /// arriving at the client.
 struct PendingOldEpoch {
-    ctx: hpke::aead::AeadCtxS<WarrenAead, WarrenKdf, WarrenKem>,
+    ctx: SenderContext,
     /// The previous epoch's key, so [`ClientSession::seal_pending_old_epoch`]
     /// stamps a frame the exit finds under the session it already holds.
     encapsulated_key: EncapsulatedKeyBytes,
@@ -177,7 +169,7 @@ struct PendingOldEpoch {
 /// # Overlap window
 ///
 /// On every successful [`ClientSession::rekey`], the previous
-/// `AeadCtxS` is moved into an internal "pending old epoch" slot so
+/// sender context is moved into an internal "pending old epoch" slot so
 /// [`ClientSession::open_response`] can still decode reverse-direction
 /// frames sealed under the previous epoch while they finish arriving
 /// at the client. The caller is responsible for ending the overlap
@@ -185,7 +177,7 @@ struct PendingOldEpoch {
 /// doctrine deadline (5 s by default in the client's multi-hop
 /// session) has elapsed.
 pub struct ClientSession {
-    ctx: hpke::aead::AeadCtxS<WarrenAead, WarrenKdf, WarrenKem>,
+    ctx: SenderContext,
     exit_id: ExitId,
     encapsulated_key: EncapsulatedKeyBytes,
     epoch: u32,
@@ -207,14 +199,7 @@ impl ClientSession {
         exit_id: ExitId,
         rng: &mut R,
     ) -> Result<Self, MultihopError> {
-        let (encapped, ctx) = setup_sender::<WarrenAead, WarrenKdf, WarrenKem, R>(
-            &OpModeS::Base,
-            exit_pubkey,
-            WARREN_HPKE_INFO_V1,
-            rng,
-        )?;
-        let mut encapped_bytes = [0u8; 32];
-        encapped_bytes.copy_from_slice(&encapped.to_bytes());
+        let (encapped_bytes, ctx) = classical::setup_sender(exit_pubkey, WARREN_HPKE_INFO_V1, rng)?;
         Ok(Self {
             ctx,
             exit_id,
@@ -269,16 +254,10 @@ impl ClientSession {
             .epoch
             .checked_add(1)
             .ok_or(MultihopError::RekeyFailed("epoch counter overflowed u32"))?;
-        let (encapped, new_ctx) = setup_sender::<WarrenAead, WarrenKdf, WarrenKem, R>(
-            &OpModeS::Base,
-            exit_pubkey,
-            WARREN_HPKE_INFO_V1,
-            rng,
-        )?;
-        let mut encapped_bytes = [0u8; 32];
-        encapped_bytes.copy_from_slice(&encapped.to_bytes());
+        let (encapped_bytes, new_ctx) =
+            classical::setup_sender(exit_pubkey, WARREN_HPKE_INFO_V1, rng)?;
 
-        // Move the soon-to-be-old AeadCtxS into the pending-old-epoch
+        // Move the soon-to-be-old sender context into the pending-old-epoch
         // slot so open_response can still decode reverse-direction
         // frames sealed by the exit under the previous epoch. The
         // caller closes the overlap window by invoking
@@ -390,7 +369,7 @@ impl ClientSession {
     }
 
     fn seal_with(
-        ctx: &hpke::aead::AeadCtxS<WarrenAead, WarrenKdf, WarrenKem>,
+        ctx: &SenderContext,
         encapsulated_key: EncapsulatedKeyBytes,
         exit_id: &ExitId,
         payload: &[u8],
@@ -403,17 +382,12 @@ impl ClientSession {
 
         let aad = compose_aad(exit_id, epoch, seq);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&per_packet_key));
-        let nonce = Nonce::from_slice(&NONCE_ZERO_12);
         let mut buf = payload.to_vec();
-        let sealed = cipher.encrypt_in_place_detached(nonce, &aad, &mut buf);
+        let sealed = seal_packet(&per_packet_key, &aad, &mut buf);
         // Zeroize the derived key on every path, including a seal failure, so a
         // failed frame never leaves the per-packet key on the stack.
         zero_key_array(&mut per_packet_key);
-        let tag = sealed.map_err(|_| MultihopError::Hpke(hpke::HpkeError::SealError))?;
-
-        let mut tag_arr = [0u8; 16];
-        tag_arr.copy_from_slice(tag.as_slice());
+        let tag_arr: [u8; PACKET_TAG_LEN] = sealed?;
 
         Ok(WarrenMultihopFrame {
             version: WARREN_HPKE_VERSION_V1,
@@ -430,7 +404,7 @@ impl ClientSession {
     /// in the **exit -> client** direction.
     ///
     /// The reverse direction shares the HPKE setup with the forward
-    /// direction (same KEM ECDH, same `AeadCtxS` exporter) but uses a
+    /// direction (same KEM ECDH, same sender context exporter) but uses a
     /// distinct `info` slice including a direction tag byte, so the
     /// resulting per-packet key never collides with the forward key
     /// for the same `(epoch, seq)`. A forward-direction frame fed into
@@ -443,7 +417,7 @@ impl ClientSession {
     /// - [`MultihopError::UnsupportedVersion`] if the frame `version`
     ///   does not match [`WARREN_HPKE_VERSION_V1`].
     /// - [`MultihopError::Hpke`] if `export` fails.
-    /// - [`MultihopError::Hpke`] (`OpenError`) if the AEAD tag does not
+    /// - [`MultihopError::Hpke`] (`SealError::Open`) if the AEAD tag does not
     ///   verify (tampered ciphertext, AAD, tag, or cross-direction
     ///   frame).
     pub fn open_response(&self, frame: &WarrenMultihopFrame) -> Result<Vec<u8>, MultihopError> {
@@ -478,7 +452,7 @@ impl ClientSession {
             });
         }
 
-        // Pick the AeadCtxS whose KEM ephemeral matches the frame's
+        // Pick the sender context whose KEM ephemeral matches the frame's
         // epoch. The current ctx covers the active epoch; the pending
         // ctx (if any) covers the previous epoch during the overlap
         // window after a rekey. A frame from any other epoch cannot
@@ -489,10 +463,10 @@ impl ClientSession {
             if pending.epoch == frame.epoch {
                 &pending.ctx
             } else {
-                return Err(MultihopError::Hpke(hpke::HpkeError::OpenError));
+                return Err(MultihopError::Hpke(SealError::Open));
             }
         } else {
-            return Err(MultihopError::Hpke(hpke::HpkeError::OpenError));
+            return Err(MultihopError::Hpke(SealError::Open));
         };
 
         let mut per_packet_key = [0u8; PER_PACKET_KEY_LEN];
@@ -501,19 +475,16 @@ impl ClientSession {
 
         let aad = compose_aad(&self.exit_id, frame.epoch, frame.seq);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&per_packet_key));
-        let nonce = Nonce::from_slice(&NONCE_ZERO_12);
         // Copy the 16-byte tag out before the partial move of `ciphertext`.
         let aead_tag = frame.aead_tag;
-        let tag = Tag::from_slice(&aead_tag);
         // Reuse the frame's own ciphertext buffer (allocated by `decode_frame`)
         // as the in-place decryption target: no per-packet copy on the hot path.
         let mut buf = frame.ciphertext;
-        let opened = cipher.decrypt_in_place_detached(nonce, &aad, &mut buf, tag);
+        let opened = open_packet(&per_packet_key, &aad, &mut buf, &aead_tag);
         // Zeroize the derived key on every path, including an AEAD-open failure,
         // so a rejected frame never leaves the per-packet key on the stack.
         zero_key_array(&mut per_packet_key);
-        opened.map_err(|_| MultihopError::Hpke(hpke::HpkeError::OpenError))?;
+        opened?;
 
         Ok(buf)
     }
@@ -525,7 +496,7 @@ impl ClientSession {
 /// a `(client, exit_id, epoch)` triple. Reused to open every datagram in
 /// the session via [`ExitSession::open`].
 pub struct ExitSession {
-    ctx: hpke::aead::AeadCtxR<WarrenAead, WarrenKdf, WarrenKem>,
+    ctx: ReceiverContext,
     exit_id: ExitId,
     encapsulated_key: EncapsulatedKeyBytes,
 }
@@ -543,13 +514,7 @@ impl ExitSession {
         encapsulated_key: &EncapsulatedKeyBytes,
         exit_id: ExitId,
     ) -> Result<Self, MultihopError> {
-        let encapped = Eks::from_bytes(encapsulated_key)?;
-        let ctx = setup_receiver::<WarrenAead, WarrenKdf, WarrenKem>(
-            &OpModeR::Base,
-            exit_privkey,
-            &encapped,
-            WARREN_HPKE_INFO_V1,
-        )?;
+        let ctx = classical::setup_receiver(exit_privkey, encapsulated_key, WARREN_HPKE_INFO_V1)?;
         Ok(Self {
             ctx,
             exit_id,
@@ -578,7 +543,7 @@ impl ExitSession {
     /// - [`MultihopError::ExitIdMismatch`] if the frame targets a
     ///   different exit.
     /// - [`MultihopError::Hpke`] if `export` fails.
-    /// - [`MultihopError::Hpke`] (`OpenError`) if the AEAD tag does not
+    /// - [`MultihopError::Hpke`] (`SealError::Open`) if the AEAD tag does not
     ///   verify (tampered ciphertext, AAD, or tag).
     pub fn open(&self, frame: &WarrenMultihopFrame) -> Result<Vec<u8>, MultihopError> {
         // Borrowing variant: clones the frame so a caller that must retain it
@@ -612,19 +577,16 @@ impl ExitSession {
 
         let aad = compose_aad(&self.exit_id, frame.epoch, frame.seq);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&per_packet_key));
-        let nonce = Nonce::from_slice(&NONCE_ZERO_12);
         // Copy the 16-byte tag out before the partial move of `ciphertext`.
         let aead_tag = frame.aead_tag;
-        let tag = Tag::from_slice(&aead_tag);
         // Reuse the frame's own ciphertext buffer as the in-place decryption
         // target: no per-packet copy on the hot path.
         let mut buf = frame.ciphertext;
-        let opened = cipher.decrypt_in_place_detached(nonce, &aad, &mut buf, tag);
+        let opened = open_packet(&per_packet_key, &aad, &mut buf, &aead_tag);
         // Zeroize the derived key on every path, including an AEAD-open failure,
         // so a rejected frame never leaves the per-packet key on the stack.
         zero_key_array(&mut per_packet_key);
-        opened.map_err(|_| MultihopError::Hpke(hpke::HpkeError::OpenError))?;
+        opened?;
 
         Ok(buf)
     }
@@ -647,7 +609,7 @@ impl ExitSession {
     /// # Errors
     ///
     /// - [`MultihopError::Hpke`] if `export` fails.
-    /// - [`MultihopError::Hpke`] (`SealError`) if the AEAD seal fails.
+    /// - [`MultihopError::Hpke`] (`SealError::Seal`) if the AEAD seal fails.
     pub fn seal_response(
         &self,
         payload: &[u8],
@@ -680,16 +642,11 @@ impl ExitSession {
 
         let aad = compose_aad(&self.exit_id, epoch, seq);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&per_packet_key));
-        let nonce = Nonce::from_slice(&NONCE_ZERO_12);
-        let sealed = cipher.encrypt_in_place_detached(nonce, &aad, &mut buf);
+        let sealed = seal_packet(&per_packet_key, &aad, &mut buf);
         // Zeroize the derived key on every path, including a seal failure, so a
         // failed frame never leaves the per-packet key on the stack.
         zero_key_array(&mut per_packet_key);
-        let tag = sealed.map_err(|_| MultihopError::Hpke(hpke::HpkeError::SealError))?;
-
-        let mut tag_arr = [0u8; 16];
-        tag_arr.copy_from_slice(tag.as_slice());
+        let tag_arr: [u8; PACKET_TAG_LEN] = sealed?;
 
         Ok(WarrenMultihopFrame {
             version: WARREN_HPKE_VERSION_V1,
@@ -719,21 +676,19 @@ fn zero_key_array(buf: &mut [u8; PER_PACKET_KEY_LEN]) {
 // =============================================================================
 
 /// Derive a deterministic X25519 keypair from a 32-byte input keying
-/// material (`ikm`). Wraps the `hpke` KEM's `derive_keypair`, exposed for
+/// material (`ikm`). Wraps the classical seal's `derive_key_pair`, exposed for
 /// test vector generation only.
 #[doc(hidden)]
 #[must_use]
 pub fn derive_exit_keypair(ikm: &[u8]) -> (Sks, Aes) {
-    <WarrenKem as KemTrait>::derive_keypair(ikm)
+    classical::derive_key_pair(ikm)
 }
 
 /// Serialize an X25519 public key to its raw 32-byte form.
 #[doc(hidden)]
 #[must_use]
 pub fn pubkey_to_bytes(pk: &Aes) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&pk.to_bytes());
-    out
+    classical::public_key_bytes(pk)
 }
 
 /// Parse a raw 32-byte X25519 public key.
@@ -744,7 +699,7 @@ pub fn pubkey_to_bytes(pk: &Aes) -> [u8; 32] {
 /// pubkey (top-bit clamping / curve check).
 #[doc(hidden)]
 pub fn pubkey_from_bytes(bytes: &[u8; 32]) -> Result<Aes, MultihopError> {
-    Ok(Aes::from_bytes(bytes)?)
+    Ok(classical::public_key_from_bytes(bytes)?)
 }
 
 /// Public-facing alias of [`pubkey_from_bytes`] used by the client

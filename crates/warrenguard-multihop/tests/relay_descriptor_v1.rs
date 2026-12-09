@@ -8,6 +8,9 @@
 //! Wire-distribution format (TOML round-trip) is covered separately so a
 //! future schema audit can cross-check the serde representation without
 //! pulling in crypto primitives.
+// Descriptors are signed with the primitive itself, an oracle the suite's
+// wrapper cannot move.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use ed25519_dalek::{Signer, SigningKey};
 use warrenguard_multihop::{

@@ -2,10 +2,11 @@
 //!
 //! Distinguishes between protocol-level rejections (version mismatch,
 //! tampered AAD, replayed sequence) and crypto-layer failures (the wrapped
-//! `hpke::HpkeError`). On the exit side these errors should be surfaced to
+//! `warrenguard_suite::seal::SealError`). On the exit side these errors should be surfaced to
 //! tracing without leaking ciphertext, AAD bytes, or peer identifiers.
 
 use thiserror::Error;
+use warrenguard_suite::seal::SealError;
 
 /// Errors emitted by the `warren-multihop` wire format and HPKE sessions.
 ///
@@ -34,11 +35,11 @@ pub enum MultihopError {
     #[error("trailing bytes after a valid multihop frame")]
     TrailingBytes,
 
-    /// HPKE setup, seal, or open returned an error. Includes AEAD tag
-    /// mismatch, KEM deserialization failure, and the
-    /// `MessageLimitReached` overflow that triggers rekey.
+    /// A step of the classical seal failed: setup, seal, open (an AEAD tag
+    /// that does not verify), a key export, or a key that does not decode.
+    /// The inner value names the step only.
     #[error("hpke error: {0:?}")]
-    Hpke(hpke::HpkeError),
+    Hpke(SealError),
 
     /// Replay window rejected the sequence number for the active
     /// `(exit_id, epoch)`. Either the seq has already been observed or it
@@ -96,7 +97,8 @@ pub enum MultihopError {
     /// The X-Wing hybrid AEAD seal or open failed (per-packet key export or
     /// the ChaCha20-Poly1305 tag did not verify on the `/v2` datapath). The
     /// opaque analogue of [`Self::Hpke`] for the post-quantum session, kept
-    /// off the `hpke` error type since the PQ path does not use `hpke`.
+    /// apart from the classical seal's error since the PQ path does not run
+    /// that seal.
     #[error("pq hybrid seal/open failed")]
     PqAead,
 
@@ -117,9 +119,29 @@ pub enum MultihopError {
     PqDisabled,
 }
 
-impl From<hpke::HpkeError> for MultihopError {
-    fn from(e: hpke::HpkeError) -> Self {
+impl From<SealError> for MultihopError {
+    fn from(e: SealError) -> Self {
         Self::Hpke(e)
+    }
+}
+
+#[cfg(feature = "pq-hpke")]
+impl From<warrenguard_suite::seal::hybrid::HybridError> for MultihopError {
+    fn from(e: warrenguard_suite::seal::hybrid::HybridError) -> Self {
+        use warrenguard_suite::seal::hybrid::HybridError;
+        match e {
+            HybridError::Length {
+                field,
+                got,
+                expected,
+            } => Self::PqKeyLength {
+                field,
+                got,
+                expected,
+            },
+            HybridError::Rejected { field } => Self::PqKeyRejected { field },
+            _ => Self::PqAead,
+        }
     }
 }
 
@@ -128,16 +150,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_hpke_error_wraps_into_multihop_error() {
-        // Anchors the `From<hpke::HpkeError>` impl so the conversion stays
-        // available to call sites using `?` over hpke results. The
-        // specific variant doesn't matter; we only need a concrete
-        // value to exercise the From path.
-        let underlying = hpke::HpkeError::OpenError;
-        let wrapped: MultihopError = underlying.into();
+    fn a_seal_error_wraps_into_multihop_error() {
+        // Anchors the conversion call sites use with `?` over the suite's
+        // seal results, and checks it keeps the step that failed.
+        let wrapped: MultihopError = SealError::Open.into();
         assert!(
-            matches!(wrapped, MultihopError::Hpke(hpke::HpkeError::OpenError)),
-            "From<HpkeError> did not preserve the inner variant"
+            matches!(wrapped, MultihopError::Hpke(SealError::Open)),
+            "From<SealError> did not preserve the inner variant"
         );
     }
 

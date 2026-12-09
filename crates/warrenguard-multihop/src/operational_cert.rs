@@ -22,8 +22,8 @@
 //! Total length 41 + 32 = 73 bytes. Frozen for all `/v1` deployments; any
 //! breaking change must bump to `/v2` (CLAUDE.md § 3).
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use thiserror::Error;
+use warrenguard_suite::frozen::{FrozenSigner, FrozenVerifier};
 
 use crate::WARREN_PKI_ROOT_OPERATIONAL_V1;
 
@@ -46,19 +46,24 @@ pub enum OperationalCertError {
 ///
 /// Layout: `WARREN_PKI_ROOT_OPERATIONAL_V1 || operational_pubkey (32 B)`.
 #[must_use]
-pub fn operational_cert_signing_payload(operational_pubkey: &VerifyingKey) -> Vec<u8> {
+pub fn operational_cert_signing_payload(
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(WARREN_PKI_ROOT_OPERATIONAL_V1.len() + 32);
     buf.extend_from_slice(WARREN_PKI_ROOT_OPERATIONAL_V1);
-    buf.extend_from_slice(operational_pubkey.as_bytes());
+    buf.extend_from_slice(&operational_pubkey.frozen_public_key());
     buf
 }
 
 /// Signs an operational pubkey with the offline **root** key. Run on the
 /// operator's cold machine only.
 #[must_use]
-pub fn sign_operational_cert(root_key: &SigningKey, operational_pubkey: &VerifyingKey) -> [u8; 64] {
+pub fn sign_operational_cert(
+    root_key: &(impl FrozenSigner + ?Sized),
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
+) -> [u8; 64] {
     let payload = operational_cert_signing_payload(operational_pubkey);
-    root_key.sign(&payload).to_bytes()
+    root_key.sign_frozen(&payload)
 }
 
 /// Verifies that `operational_pubkey` is certified by `root_pubkey`.
@@ -67,25 +72,26 @@ pub fn sign_operational_cert(root_key: &SigningKey, operational_pubkey: &Verifyi
 /// - [`OperationalCertError::BadSignature`] if the certificate does not
 ///   verify (tampered cert, wrong operational key, or wrong root key).
 pub fn verify_operational_cert(
-    root_pubkey: &VerifyingKey,
-    operational_pubkey: &VerifyingKey,
+    root_pubkey: &(impl FrozenVerifier + ?Sized),
+    operational_pubkey: &(impl FrozenVerifier + ?Sized),
     signature: &[u8; 64],
 ) -> Result<(), OperationalCertError> {
     let payload = operational_cert_signing_payload(operational_pubkey);
-    let sig = Signature::from_bytes(signature);
-    root_pubkey
-        .verify_strict(&payload, &sig)
-        .map_err(|_| OperationalCertError::BadSignature)
+    if root_pubkey.verify_frozen(&payload, signature) {
+        Ok(())
+    } else {
+        Err(OperationalCertError::BadSignature)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::SigningKey;
+    use warrenguard_suite::frozen::{FrozenSigningKey, frozen_signing_key};
 
     use super::*;
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> FrozenSigningKey {
+        frozen_signing_key(&[seed; 32])
     }
 
     #[test]

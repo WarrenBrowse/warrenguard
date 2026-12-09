@@ -13,6 +13,9 @@
 //! (`vectors/pq_hpke_seal_v2.json`), the single source of truth: the engine
 //! test (`tests/pq_hpke_vectors_v2.rs`) and the six SDKs all replay that same
 //! file directly.
+// A vector generator signs with the primitive itself, so the replay checks
+// the suite's wrapper against an independent signer.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 #[cfg(not(feature = "pq-hpke"))]
 fn main() {

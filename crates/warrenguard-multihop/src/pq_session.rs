@@ -6,8 +6,8 @@
 //! - KEM: X-Wing (X25519 + ML-KEM-768) instead of DHKEM(X25519). The hybrid
 //!   shared secret is produced once per session (per epoch) by the X-Wing
 //!   combiner (see [`crate::xwing`]).
-//! - Exporter: HKDF-SHA256 over the X-Wing shared secret instead of the `hpke`
-//!   crate's `AeadCtxS::export`. Per-packet keys use the same `(epoch, seq)`
+//! - Exporter: HKDF-SHA256 over the X-Wing shared secret instead of the HPKE
+//!   sender context's export. Per-packet keys use the same `(epoch, seq)`
 //!   domain-separated info as `/v1`, but under a `/v2`-distinct label
 //!   ([`crate::WARREN_PQ_HPKE_AAD_V2`]) so the two datapaths never collide.
 //!
@@ -17,11 +17,9 @@
 //! anti-replay seq owned by the caller. This keeps the packet-loss tolerance
 //! and forward-secrecy-per-epoch properties of the classical path.
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
-use hkdf::Hkdf;
 use rand_core::{CryptoRng, RngCore};
-use sha2::Sha256;
+use warrenguard_suite::seal::kdf::Prk;
+use warrenguard_suite::seal::packet::{PACKET_KEY_LEN, open_packet, seal_packet};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::errors::MultihopError;
@@ -33,8 +31,7 @@ use crate::xwing::{
 };
 use crate::{WARREN_HPKE_VERSION_V2, WARREN_PQ_HPKE_AAD_V2, WARREN_PQ_HPKE_SALT_V2};
 
-const NONCE_ZERO_12: [u8; 12] = [0u8; 12];
-const PER_PACKET_KEY_LEN: usize = 32;
+const PER_PACKET_KEY_LEN: usize = PACKET_KEY_LEN;
 
 /// Length of the `/v2` AAD prefix ([`WARREN_PQ_HPKE_AAD_V2`]).
 const PQ_AAD_PREFIX_LEN: usize = 25;
@@ -85,7 +82,7 @@ fn pq_export_info_reverse(epoch: u32, seq: u64) -> [u8; PQ_AAD_PREFIX_LEN + 4 + 
 /// nothing else reads: one epoch secret in memory, for the epoch's lifetime,
 /// zeroized on drop. No `Clone`, no `Debug`.
 #[derive(ZeroizeOnDrop)]
-struct EpochPrk([u8; 32]);
+struct EpochPrk(Prk);
 
 const _: () = {
     const fn zeroized_on_drop<T: ZeroizeOnDrop>() {}
@@ -104,14 +101,7 @@ impl EpochPrk {
     }
 
     fn extract(salt: &[u8], ikm: &[u8; 32]) -> Self {
-        // Filled in place, so no second named copy of the key sits on the
-        // stack. The PRK-keyed `Hkdf` that `extract` also returns is dropped
-        // here without zeroizing, a residue the `hkdf` crate leaves (docs/90-PQ-HPKE-XWING.md).
-        let mut this = Self([0u8; 32]);
-        let (mut prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
-        this.0.copy_from_slice(&prk);
-        prk.as_mut_slice().zeroize();
-        this
+        Self(Prk::extract(salt, ikm))
     }
 }
 
@@ -121,14 +111,11 @@ impl EpochPrk {
 ///
 /// # Panics
 ///
-/// Never: `from_prk` refuses only a PRK shorter than the 32-byte SHA-256
-/// output, and `expand` only an output longer than 255 * 32 bytes, and both
-/// lengths are fixed at 32 here.
+/// Never: the expand refuses only an output longer than 255 times the
+/// digest length, and the output is fixed at 32 bytes here.
 fn derive_per_packet_key(prk: &EpochPrk, info: &[u8], out: &mut [u8; PER_PACKET_KEY_LEN]) {
-    // Rebuilt per packet on purpose: a cached keyed `Hkdf` would hold an
-    // unzeroized key-equivalent HMAC midstate for the whole epoch (docs/90-PQ-HPKE-XWING.md).
-    let hk = Hkdf::<Sha256>::from_prk(&prk.0).expect("see # Panics: a 32-byte PRK");
-    hk.expand(info, out)
+    prk.0
+        .expand(info, out)
         .expect("see # Panics: a 32-byte output");
 }
 
@@ -397,15 +384,11 @@ impl PqClientSession {
         derive_per_packet_key(prk, &pq_export_info(epoch, seq), &mut key);
         let aad = pq_compose_aad(exit_id, epoch, seq);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        let nonce = Nonce::from_slice(&NONCE_ZERO_12);
         let mut buf = payload.to_vec();
-        let sealed = cipher.encrypt_in_place_detached(nonce, &aad, &mut buf);
+        let sealed = seal_packet(&key, &aad, &mut buf);
         zero_key_array(&mut key);
-        let tag = sealed.map_err(|_| MultihopError::PqAead)?;
+        let tag_arr = sealed.map_err(|_| MultihopError::PqAead)?;
 
-        let mut tag_arr = [0u8; 16];
-        tag_arr.copy_from_slice(tag.as_slice());
         Ok(WarrenMultihopFrameV2 {
             version: WARREN_HPKE_VERSION_V2,
             exit_id: *exit_id,
@@ -527,15 +510,11 @@ impl PqExitSession {
         derive_per_packet_key(&self.prk, &pq_export_info_reverse(epoch, seq), &mut key);
         let aad = pq_compose_aad(&self.exit_id, epoch, seq);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        let nonce = Nonce::from_slice(&NONCE_ZERO_12);
         let mut buf = payload.to_vec();
-        let sealed = cipher.encrypt_in_place_detached(nonce, &aad, &mut buf);
+        let sealed = seal_packet(&key, &aad, &mut buf);
         zero_key_array(&mut key);
-        let tag = sealed.map_err(|_| MultihopError::PqAead)?;
+        let tag_arr = sealed.map_err(|_| MultihopError::PqAead)?;
 
-        let mut tag_arr = [0u8; 16];
-        tag_arr.copy_from_slice(tag.as_slice());
         Ok(WarrenMultihopFrameV2 {
             version: WARREN_HPKE_VERSION_V2,
             exit_id: self.exit_id,
@@ -567,11 +546,8 @@ fn open_with_prk(
     derive_per_packet_key(prk, &info, &mut key);
     let aad = pq_compose_aad(exit_id, frame.epoch, frame.seq);
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-    let nonce = Nonce::from_slice(&NONCE_ZERO_12);
-    let tag = Tag::from_slice(&frame.aead_tag);
     let mut buf = frame.ciphertext.clone();
-    let opened = cipher.decrypt_in_place_detached(nonce, &aad, &mut buf, tag);
+    let opened = open_packet(&key, &aad, &mut buf, &frame.aead_tag);
     zero_key_array(&mut key);
     opened.map_err(|_| MultihopError::PqAead)?;
     Ok(buf)
@@ -595,10 +571,19 @@ fn encaps_from_rng<R: CryptoRng + RngCore>(
 }
 
 #[cfg(test)]
+// The oracles below call the primitives directly, so a change in the suite's
+// wrappers cannot move both sides of the comparison at once.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    use hkdf::Hkdf;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
+    use sha2::Sha256;
+
+    const NONCE_ZERO_12: [u8; 12] = [0u8; 12];
 
     fn pair() -> (PqClientSession, PqExitSession) {
         let (sk, pk) =

@@ -21,7 +21,7 @@
 //! bytes)`. All three parts are fixed-length, so the encoding is
 //! unambiguous without length prefixes.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use warrenguard_suite::frozen::{FrozenSigner, FrozenVerifier};
 
 use crate::control::PopSignature;
 use crate::session::ExitId;
@@ -49,14 +49,11 @@ pub fn pop_signing_message(exit_id: &ExitId, encapsulated_key: &EncapsulatedKeyB
 /// matching `client_pubkey`.
 #[must_use]
 pub fn sign_pop(
-    key: &SigningKey,
+    key: &(impl FrozenSigner + ?Sized),
     exit_id: &ExitId,
     encapsulated_key: &EncapsulatedKeyBytes,
 ) -> PopSignature {
-    PopSignature(
-        key.sign(&pop_signing_message(exit_id, encapsulated_key))
-            .to_bytes(),
-    )
+    PopSignature(key.sign_frozen(&pop_signing_message(exit_id, encapsulated_key)))
 }
 
 /// Verify a proof of possession against the asserted account pubkey.
@@ -72,13 +69,7 @@ pub fn verify_pop(
     encapsulated_key: &EncapsulatedKeyBytes,
     sig: &PopSignature,
 ) -> bool {
-    let Ok(verifying_key) = VerifyingKey::from_bytes(client_pubkey) else {
-        return false;
-    };
-    let signature = Signature::from_bytes(&sig.0);
-    verifying_key
-        .verify_strict(&pop_signing_message(exit_id, encapsulated_key), &signature)
-        .is_ok()
+    client_pubkey.verify_frozen(&pop_signing_message(exit_id, encapsulated_key), &sig.0)
 }
 
 /// Domain-separation context of the dated proof of possession carried by
@@ -110,19 +101,16 @@ pub fn pop_signing_message_v3(
 /// `IpRequestDated::pop_sig`.
 #[must_use]
 pub fn sign_pop_v3(
-    key: &SigningKey,
+    key: &(impl FrozenSigner + ?Sized),
     exit_id: &ExitId,
     encapsulated_key: &EncapsulatedKeyBytes,
     client_unix_secs: u64,
 ) -> PopSignature {
-    PopSignature(
-        key.sign(&pop_signing_message_v3(
-            exit_id,
-            encapsulated_key,
-            client_unix_secs,
-        ))
-        .to_bytes(),
-    )
+    PopSignature(key.sign_frozen(&pop_signing_message_v3(
+        exit_id,
+        encapsulated_key,
+        client_unix_secs,
+    )))
 }
 
 /// Verify a `/v3` proof of possession, with the same strict posture as
@@ -137,24 +125,18 @@ pub fn verify_pop_v3(
     client_unix_secs: u64,
     sig: &PopSignature,
 ) -> bool {
-    let Ok(verifying_key) = VerifyingKey::from_bytes(client_pubkey) else {
-        return false;
-    };
-    let signature = Signature::from_bytes(&sig.0);
-    verifying_key
-        .verify_strict(
-            &pop_signing_message_v3(exit_id, encapsulated_key, client_unix_secs),
-            &signature,
-        )
-        .is_ok()
+    client_pubkey.verify_frozen(
+        &pop_signing_message_v3(exit_id, encapsulated_key, client_unix_secs),
+        &sig.0,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn det_key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn det_key(seed: u8) -> warrenguard_suite::frozen::FrozenSigningKey {
+        warrenguard_suite::frozen::frozen_signing_key(&[seed; 32])
     }
 
     const EXIT_ID: [u8; 16] = [0xAA; 16];
@@ -246,9 +228,12 @@ mod tests {
         // (compressed 0x01,0x00..) is a small-order public key; with
         // R = identity and S = 0 the verification equation holds for ANY
         // message, so the lenient `verify()` admits the forgery.
-        // `verify_pop` uses `verify_strict`, which rejects the weak key.
-        // Reverting the call site to `.verify()` makes this test red.
-        use ed25519_dalek::Verifier;
+        // `verify_pop` verifies under the frozen formats' legacy rule,
+        // `verify_strict`, which rejects the weak key. A lenient verifier
+        // behind that rule makes this test red. The primitive is named here
+        // as the oracle of the lenient path, which no shipped code reaches.
+        #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
         let identity = {
             let mut p = [0u8; 32];
@@ -393,7 +378,7 @@ mod tests {
             .expect("64 bytes");
 
         let exit_id = ExitId::from_bytes(exit_id_bytes);
-        let key = SigningKey::from_bytes(&seed);
+        let key = warrenguard_suite::frozen::frozen_signing_key(&seed);
         let sig = sign_pop(&key, &exit_id, &encap);
         assert_eq!(
             sig.0, expected_sig,

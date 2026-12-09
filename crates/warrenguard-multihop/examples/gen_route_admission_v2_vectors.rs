@@ -14,6 +14,9 @@
 //! Writes a single JSON object to the path given, or to stdout. The seeds are part of the frozen
 //! contract; the signing seed, anchor secret, serial and exit ids are those
 //! of `vectors/route_admission_v1.json`, so the derived identifiers repeat.
+// A vector generator derives with the primitive itself, so the replay checks
+// the suite's wrapper against an independent derivation.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 #[cfg(not(feature = "pq-hpke"))]
 fn main() {

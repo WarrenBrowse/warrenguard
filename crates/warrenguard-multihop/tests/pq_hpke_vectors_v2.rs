@@ -11,6 +11,9 @@
 //!
 //! Only compiled with `--features pq-hpke`.
 #![cfg(feature = "pq-hpke")]
+// The vector signs and verifies with the primitive itself, an oracle the
+// suite's wrapper cannot move.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;

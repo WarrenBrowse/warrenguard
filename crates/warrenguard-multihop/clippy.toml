@@ -1,0 +1,42 @@
+# Clippy reads this file instead of the workspace one for this crate, so the
+# first two entries repeat the workspace's rule on starting a tool.
+#
+# The rest keeps the primitives out of this crate: warrenguard-suite owns
+# every one of them, so a key format, a length or a backend changes in one
+# place, and a call here that names a primitive directly fails
+# `cargo clippy -D warnings`. Test modules and vector generators that keep a
+# primitive as an independent oracle carry an explicit
+# `#[allow(clippy::disallowed_types, clippy::disallowed_methods)]`.
+#
+# What this does not see: a primitive reached through a generic bound or a
+# macro of another crate, and a path that does not resolve in the current
+# build (clippy only warns about it). The import ratchet of the workspace
+# (scripts/crypto-inventory-check.sh) covers the dependency itself: a
+# primitive crate imported again by shipped code here shows up as an
+# undeclared import.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "start an operating-system tool through warrenguard_systool::SystemTool, which never reads the caller's PATH" },
+    { path = "tokio::process::Command::new", reason = "start an operating-system tool through warrenguard_systool::SystemTool, which never reads the caller's PATH" },
+    { path = "hpke::setup_sender", reason = "seal through warrenguard_suite::seal::classical, the owner of the primitives" },
+    { path = "hpke::setup_receiver", reason = "open through warrenguard_suite::seal::classical, the owner of the primitives" },
+    { path = "hpke::single_shot_seal", reason = "seal through warrenguard_suite::seal::classical, the owner of the primitives" },
+    { path = "hpke::single_shot_open", reason = "open through warrenguard_suite::seal::classical, the owner of the primitives" },
+    { path = "hpke::single_shot_seal_in_place_detached", reason = "seal through warrenguard_suite::seal::classical, the owner of the primitives" },
+    { path = "hpke::single_shot_open_in_place_detached", reason = "open through warrenguard_suite::seal::classical, the owner of the primitives" },
+    { path = "x25519_dalek::x25519", reason = "the hybrid seal lives in warrenguard_suite::seal::hybrid, the owner of the primitives" },
+]
+disallowed-types = [
+    { path = "ed25519_dalek::SigningKey", reason = "sign through warrenguard_suite::frozen::FrozenSigner, the owner of the primitives" },
+    { path = "ed25519_dalek::VerifyingKey", reason = "verify through warrenguard_suite::frozen::FrozenVerifier, the owner of the primitives" },
+    { path = "ed25519_dalek::Signature", reason = "verify through warrenguard_suite::frozen::FrozenVerifier, the owner of the primitives" },
+    { path = "chacha20poly1305::ChaCha20Poly1305", reason = "seal a packet through warrenguard_suite::seal::packet, the owner of the primitives" },
+    { path = "hkdf::Hkdf", reason = "derive through warrenguard_suite::seal::kdf, the owner of the primitives" },
+    { path = "sha2::Sha256", reason = "hash through warrenguard_suite::seal::kdf::digest, the owner of the primitives" },
+    { path = "sha3::Sha3_256", reason = "the hybrid seal lives in warrenguard_suite::seal::hybrid, the owner of the primitives" },
+    { path = "x25519_dalek::PublicKey", reason = "the hybrid seal lives in warrenguard_suite::seal::hybrid, the owner of the primitives" },
+    { path = "x25519_dalek::EphemeralSecret", reason = "the hybrid seal lives in warrenguard_suite::seal::hybrid, the owner of the primitives" },
+    { path = "ml_kem::kem::EncapsulationKey", reason = "decode through warrenguard_suite::kem_key, the owner of the primitives" },
+    { path = "ml_kem::kem::DecapsulationKey", reason = "the hybrid seal lives in warrenguard_suite::seal::hybrid, the owner of the primitives" },
+    { path = "hpke::aead::AeadCtxS", reason = "use warrenguard_suite::seal::classical::SenderContext, the owner of the primitives" },
+    { path = "hpke::aead::AeadCtxR", reason = "use warrenguard_suite::seal::classical::ReceiverContext, the owner of the primitives" },
+]
