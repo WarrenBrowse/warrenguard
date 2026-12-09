@@ -42,7 +42,10 @@ use ed25519_dalek::SigningKey;
 use parking_lot::Mutex;
 use quinn::Endpoint;
 use warrenguard_identity::derive_node_key;
-use warrenguard_multihop::{ExitId, KemSuite, WarrenKemPrivateKey, XWingRecipientSecretKey};
+use warrenguard_multihop::exit_string::ExitString;
+use warrenguard_multihop::{
+    ExitId, KemSuite, SigAlg, WarrenKemPrivateKey, XWingRecipientSecretKey,
+};
 use warrenguard_multihop_server::ip_pool::IpAllocator;
 use warrenguard_multihop_server::multihop::{
     ExitTerminateCtx, derive_exit_xwing_from_identity, derive_x25519_ikm_from_ed25519,
@@ -341,6 +344,45 @@ fn multihop_seal_line(accepted: &[KemSuite], separate_multihop_key: bool) -> Str
     format!("seal suites       {}{why}\n", ids.join(" "))
 }
 
+/// The line `serve` prints after the seal line: the exit string a client
+/// pastes, carrying the exit id, the identity key, and the key of every seal
+/// suite in `accepted` (the suites the exit terminates, strongest first).
+/// Built by the engine's writer, so a client reads it with
+/// [`ExitString::read`] and nothing else.
+fn multihop_exit_string_line(
+    exit_id: ExitId,
+    identity_key: &[u8],
+    classical_key: &[u8],
+    pq_encapsulation_key: Option<&[u8]>,
+    accepted: &[KemSuite],
+) -> Result<String> {
+    let mut seal_keys = Vec::with_capacity(accepted.len());
+    for &suite in accepted {
+        let key = if suite == KemSuite::FROZEN_CLASSICAL {
+            classical_key.to_vec()
+        } else if suite == KemSuite::FROZEN_HYBRID {
+            // The hybrid key is its post-quantum half then the classical key,
+            // the encoding the suite gives its public key.
+            let lattice = pq_encapsulation_key
+                .context("the exit terminates the hybrid seal without its key")?;
+            [lattice, classical_key].concat()
+        } else {
+            bail!(
+                "the exit terminates seal suite {}, which serve cannot list yet",
+                suite.text_id()
+            );
+        };
+        seal_keys.push((suite, key));
+    }
+    let exit = ExitString::new(
+        exit_id,
+        vec![(SigAlg::FROZEN_FORMATS, identity_key.to_vec())],
+        seal_keys,
+    )
+    .context("build the exit string")?;
+    Ok(format!("exit string       {}\n", exit.write()))
+}
+
 /// The terminate context of a self-hosted exit: admit-all (no allowlist), no
 /// token admitter, no DAITA, one IPv4 pool, and the post-quantum seal when
 /// the exit has one. Spawns the context's TUN pump, so it runs inside the
@@ -430,21 +472,29 @@ async fn serve_multihop(
 
     // A self-host serve has no control-plane. The terminator loops until the
     // endpoint closes.
-    let ctx = multihop_exit_ctx(
-        exit_priv,
+    let (pq_secret, pq_encapsulation_key) = match pq_seal {
+        Some((secret, encapsulation_key)) => (Some(secret), Some(encapsulation_key)),
+        None => (None, None),
+    };
+    let ctx = multihop_exit_ctx(exit_priv, exit_id, tun, ip_allocator, pq_secret);
+    let classical_key =
+        hex::decode(&x25519_pubkey_hex).context("decode the multi-hop pubkey just encoded")?;
+    let exit_string_line = multihop_exit_string_line(
         exit_id,
-        tun,
-        ip_allocator,
-        pq_seal.map(|(secret, _)| secret),
-    );
+        &rpk,
+        &classical_key,
+        pq_encapsulation_key.as_deref(),
+        &ctx.accepted_seal_suites(),
+    )?;
 
     // This print is the point of the mode: it hands the operator the four
-    // values a client needs to dial this self-hosted node. The seal line
-    // follows them, so a reader of the four stays unchanged.
+    // values a client needs to dial this self-hosted node. The seal line and
+    // the exit string follow them, so a reader of the four stays unchanged.
     print!(
-        "{}{}",
+        "{}{}{}",
         multihop_identity_block(&exit_id, &x25519_pubkey_hex, &rpk, listen),
         multihop_seal_line(&ctx.accepted_seal_suites(), separate_multihop_key),
+        exit_string_line,
     );
 
     serve_multihop_with_ctx(endpoint, ctx)
@@ -881,6 +931,88 @@ mod tests {
 
         serve.abort();
         drop(conn);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_prints_an_exit_string_that_lists_every_seal_suite_it_terminates() {
+        use warrenguard_transport_core::FakeTun;
+
+        let signing_key = derive_node_key(&[0x52u8; 32]);
+        let exit_id = ExitId::from_bytes([0xAB; 16]);
+        let identity_key = signing_key.verifying_key().to_bytes();
+        for separate_multihop_key in [false, true] {
+            // The keys and the terminate context exactly as `serve` builds
+            // them, with and without a separate multi-hop key file.
+            let ikm = derive_x25519_ikm_from_ed25519(&signing_key);
+            let (exit_priv, exit_pub) = derive_x25519_keypair(&ikm).expect("keypair");
+            let (pq_secret, pq_encapsulation_key) =
+                match multihop_pq_seal(&signing_key, separate_multihop_key).expect("derives") {
+                    Some((secret, key)) => (Some(secret), Some(key)),
+                    None => (None, None),
+                };
+            let allocator = build_multihop_ip_allocator(
+                Ipv4Addr::new(10, 68, 0, 0),
+                24,
+                Ipv4Addr::new(10, 68, 0, 1),
+            )
+            .expect("/24 pool builds");
+            // The hybrid key the context decapsulates with, taken from its
+            // own secret rather than rebuilt the way `serve` builds it.
+            let decapsulated_with = pq_secret.as_ref().map(|secret| {
+                [secret.mlkem768_ek_bytes(), secret.x25519_pubkey().to_vec()].concat()
+            });
+            let ctx = multihop_exit_ctx(exit_priv, exit_id, FakeTun::new(), allocator, pq_secret);
+            let terminated = ctx.accepted_seal_suites();
+            let classical_key = hex::decode(format_x25519_pubkey_hex(&exit_pub)).expect("hex");
+
+            let line = multihop_exit_string_line(
+                exit_id,
+                &identity_key,
+                &classical_key,
+                pq_encapsulation_key.as_deref(),
+                &terminated,
+            )
+            .expect("serve's own keys make an exit string");
+
+            let pasted = line
+                .strip_prefix("exit string")
+                .expect("the line is labelled");
+            let read = ExitString::read(pasted).expect("a client reads the printed string");
+            assert_eq!(
+                read.seal_keys().map(|(suite, _)| suite).collect::<Vec<_>>(),
+                terminated,
+                "every suite the exit terminates, and only those, strongest first"
+            );
+            assert_eq!(read.exit_id(), exit_id);
+            assert_eq!(
+                read.identity_key(SigAlg::FROZEN_FORMATS),
+                Some(identity_key.as_slice())
+            );
+            assert_eq!(
+                read.seal_key(KemSuite::FROZEN_CLASSICAL),
+                Some(classical_key.as_slice())
+            );
+            if separate_multihop_key {
+                assert_eq!(terminated, vec![KemSuite::FROZEN_CLASSICAL]);
+            } else {
+                assert!(
+                    terminated.contains(&KemSuite::FROZEN_HYBRID),
+                    "an identity-derived exit terminates the hybrid seal"
+                );
+                let hybrid = read
+                    .seal_key(KemSuite::FROZEN_HYBRID)
+                    .expect("the hybrid key is listed");
+                assert_eq!(
+                    Some(hybrid),
+                    decapsulated_with.as_deref(),
+                    "the hybrid key is the one the exit decapsulates with"
+                );
+                assert_eq!(
+                    read.hybrid_encapsulation_key(),
+                    pq_encapsulation_key.as_deref()
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

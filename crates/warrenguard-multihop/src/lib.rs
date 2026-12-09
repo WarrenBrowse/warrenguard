@@ -47,6 +47,10 @@ pub mod dial;
 pub mod directory_chain_v3;
 mod errors;
 mod exit_descriptor;
+// The paste format of a self-hosted exit. It checks a hybrid seal key with
+// its decoder, so it needs the post-quantum seal compiled in.
+#[cfg(feature = "pq-hpke")]
+pub mod exit_string;
 mod freshness;
 mod lease_refresh;
 mod node_attestation;
@@ -132,7 +136,7 @@ pub use session::{
 };
 pub use setup::{IpAssignment, SetupError, ip_assignment_from_setup_plaintext};
 pub use token_refusal::TokenRejectCode;
-pub use warrenguard_suite::{FloorChange, KemSuite, KemSuiteError, SealFloor};
+pub use warrenguard_suite::{FloorChange, KemSuite, KemSuiteError, SealFloor, SigAlg};
 
 /// The suites this build seals a session with, the input of
 /// [`SealFloor::negotiate`] on the sending side. The post-quantum suite
