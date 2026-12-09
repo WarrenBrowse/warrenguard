@@ -288,11 +288,21 @@ mod crypto {
     };
     use crate::session::ExitId;
     use crate::xwing::{
-        XWING_MLKEM_CT_LEN, XWING_MLKEM_EK_LEN, XWingCiphertext, XWingRecipientPublicKey,
-        XWingRecipientSecretKey, xwing_decapsulate, xwing_encapsulate,
+        XWING_MLKEM_CT_LEN, XWING_MLKEM_EK_LEN, XWING_X25519_LEN, XWingCiphertext,
+        XWingRecipientPublicKey, XWingRecipientSecretKey, xwing_decapsulate, xwing_encapsulate,
     };
 
     const NONCE_ZERO: [u8; 12] = [0u8; 12];
+
+    /// Length of the API signing key secret the route KEM key derives from.
+    const SIGNING_SECRET_LEN: usize = 32;
+
+    /// Length of the shared secret the KEM yields, and of the AEAD key
+    /// derived from it.
+    const SHARED_SECRET_LEN: usize = 32;
+
+    /// Length of each encapsulation seed a reproducible seal takes.
+    const SEAL_SEED_LEN: usize = 32;
 
     /// The control plane's published post-quantum route KEM public key, with
     /// its key id.
@@ -317,11 +327,11 @@ mod crypto {
             if bytes.len() != ROUTE_ADMISSION_V2_SUITE.public_key_len() {
                 return Err(RouteSealError::InvalidPublicKey);
             }
-            let (mlkem, x25519) = bytes.split_at(XWING_MLKEM_EK_LEN);
-            let x25519: [u8; 32] = x25519
+            let (lattice_half, classical_half) = bytes.split_at(XWING_MLKEM_EK_LEN);
+            let classical_half: [u8; XWING_X25519_LEN] = classical_half
                 .try_into()
                 .map_err(|_| RouteSealError::InvalidPublicKey)?;
-            let pk = XWingRecipientPublicKey::from_descriptor_bytes(mlkem, &x25519)
+            let pk = XWingRecipientPublicKey::from_descriptor_bytes(lattice_half, &classical_half)
                 .map_err(|_| RouteSealError::InvalidPublicKey)?;
             Ok(Self { key_id, pk })
         }
@@ -371,7 +381,10 @@ mod crypto {
         /// # Errors
         ///
         /// [`RouteSealError::ReservedKeyId`] for key id `0`.
-        pub fn derive(signing_secret: &[u8; 32], key_id: u8) -> Result<Self, RouteSealError> {
+        pub fn derive(
+            signing_secret: &[u8; SIGNING_SECRET_LEN],
+            key_id: u8,
+        ) -> Result<Self, RouteSealError> {
             if key_id == 0 {
                 return Err(RouteSealError::ReservedKeyId);
             }
@@ -434,7 +447,7 @@ mod crypto {
                 return Err(RouteSealError::UnknownKeyId);
             }
             let (ct_m, ct_x) = blob.kem_ciphertext().split_at(XWING_MLKEM_CT_LEN);
-            let ct_x: [u8; 32] = ct_x.try_into().map_err(|_| RouteSealError::Open)?;
+            let ct_x: [u8; XWING_X25519_LEN] = ct_x.try_into().map_err(|_| RouteSealError::Open)?;
             let ct =
                 XWingCiphertext::from_wire_parts(ct_m, ct_x).map_err(|_| RouteSealError::Open)?;
             let ss = xwing_decapsulate(&self.sk, &ct).map_err(|_| RouteSealError::Open)?;
@@ -463,8 +476,11 @@ mod crypto {
         }
     }
 
-    fn cipher(shared_secret: &[u8; 32], label: &[u8]) -> Result<ChaCha20Poly1305, RouteSealError> {
-        let mut key = Zeroizing::new([0u8; 32]);
+    fn cipher(
+        shared_secret: &[u8; SHARED_SECRET_LEN],
+        label: &[u8],
+    ) -> Result<ChaCha20Poly1305, RouteSealError> {
+        let mut key = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
         Hkdf::<Sha256>::new(Some(&[]), shared_secret)
             .expand(label, &mut key[..])
             .map_err(|_| RouteSealError::Seal)?;
@@ -476,8 +492,8 @@ mod crypto {
         label: &[u8],
         bound: &[u8],
         secret: &RouteAnchorSecret,
-        m_seed: &[u8; 32],
-        eph_x_seed: &[u8; 32],
+        m_seed: &[u8; SEAL_SEED_LEN],
+        eph_x_seed: &[u8; SEAL_SEED_LEN],
     ) -> Result<SealedToApiV2, RouteSealError> {
         let (ct, ss) =
             xwing_encapsulate(&kem.pk, m_seed, eph_x_seed).map_err(|_| RouteSealError::Seal)?;
@@ -558,8 +574,8 @@ mod crypto {
         secret: &RouteAnchorSecret,
         anchor: bool,
         bound: &[u8],
-        m_seed: &[u8; 32],
-        eph_x_seed: &[u8; 32],
+        m_seed: &[u8; SEAL_SEED_LEN],
+        eph_x_seed: &[u8; SEAL_SEED_LEN],
     ) -> Result<SealedToApiV2, RouteSealError> {
         let label = if anchor {
             ROUTE_ANCHOR_INFO_V2

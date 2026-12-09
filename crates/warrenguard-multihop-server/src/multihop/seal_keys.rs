@@ -33,20 +33,20 @@ use warrenguard_multihop::{PqExitSession, WarrenMultihopFrameV2, XWingRecipientS
 /// Built by the exit binary from the generation before the one it serves.
 #[derive(Clone)]
 pub struct PreviousSealKeys {
-    x25519: Arc<WarrenKemPrivateKey>,
+    classical: Arc<WarrenKemPrivateKey>,
     #[cfg(feature = "pq-hpke")]
-    xwing: Option<Arc<XWingRecipientSecretKey>>,
+    post_quantum: Option<Arc<XWingRecipientSecretKey>>,
     until: SystemTime,
 }
 
 impl PreviousSealKeys {
     /// The previous classical seal key, opened until `until`.
     #[must_use]
-    pub fn new(x25519: WarrenKemPrivateKey, until: SystemTime) -> Self {
+    pub fn new(classical: WarrenKemPrivateKey, until: SystemTime) -> Self {
         Self {
-            x25519: Arc::new(x25519),
+            classical: Arc::new(classical),
             #[cfg(feature = "pq-hpke")]
-            xwing: None,
+            post_quantum: None,
             until,
         }
     }
@@ -54,8 +54,8 @@ impl PreviousSealKeys {
     /// The previous post-quantum seal key, opened until the same deadline.
     #[cfg(feature = "pq-hpke")]
     #[must_use]
-    pub fn with_xwing(mut self, secret: Arc<XWingRecipientSecretKey>) -> Self {
-        self.xwing = Some(secret);
+    pub fn with_post_quantum(mut self, secret: Arc<XWingRecipientSecretKey>) -> Self {
+        self.post_quantum = Some(secret);
         self
     }
 
@@ -100,6 +100,7 @@ impl ClassicalSealKeys {
     }
 
     /// The previous generation, whatever its deadline.
+    #[cfg(feature = "pq-hpke")]
     pub(crate) fn previous(&self) -> Option<&PreviousSealKeys> {
         self.previous.as_ref()
     }
@@ -122,7 +123,7 @@ impl ClassicalSealKeys {
         if current.open(frame).is_ok() {
             return Ok(current);
         }
-        match ExitSession::new(&previous.x25519, &frame.encapsulated_key, exit_id) {
+        match ExitSession::new(&previous.classical, &frame.encapsulated_key, exit_id) {
             Ok(older) if older.open(frame).is_ok() => Ok(older),
             _ => Ok(current),
         }
@@ -147,7 +148,7 @@ pub(crate) fn pq_session_for(
     let session = PqExitSession::new(current, &frame.encapsulated_key, &frame.pq_ct, exit_id)?;
     let Some(older_key) = previous
         .filter(|p| p.live_at(now))
-        .and_then(|p| p.xwing.as_ref())
+        .and_then(|p| p.post_quantum.as_ref())
     else {
         return Ok(session);
     };

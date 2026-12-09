@@ -39,9 +39,10 @@ use tokio::sync::watch;
 use warrenguard_daita::daita::{DaitaEvent, DaitaState};
 use warrenguard_multihop::{
     EncapsulatedKeyBytes, ExitId, ExitSession, KemSuite, MULTIHOP_FRAME_MAX_OVERHEAD,
-    MultihopError, ReplayWindow, RouteBlob, WARREN_MH_DRAINING, WARREN_MH_LEASE_EXPIRED,
-    WARREN_MH_REJECTED, WarrenControlMessage, WarrenKemPrivateKey, WarrenKemPublicKey,
-    WarrenMultihopFrame, decode_frame, encode_control, encode_frame, test_support::pubkey_to_bytes,
+    MultihopError, ROUTE_SERIAL_LEN, ReplayWindow, RouteBlob, WARREN_MH_DRAINING,
+    WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED, WarrenControlMessage, WarrenKemPrivateKey,
+    WarrenKemPublicKey, WarrenMultihopFrame, decode_frame, encode_control, encode_frame,
+    test_support::pubkey_to_bytes,
 };
 #[cfg(feature = "pq-hpke")]
 use warrenguard_multihop::{
@@ -1124,7 +1125,7 @@ async fn process_setup_frame(
     let prefer_ipv4: Option<[u8; 4]>;
     // Set only for an admitted route session: its route serial and the
     // locator it presented, retained for the deployer's renewal.
-    let mut route: Option<([u8; 32], RouteBlob)> = None;
+    let mut route: Option<([u8; ROUTE_SERIAL_LEN], RouteBlob)> = None;
     (
         sticky_pubkey,
         wants_ipv6,
@@ -1770,12 +1771,15 @@ const CLASSICAL_SEAL_GENERATION_INFO: &[u8] = b"warren/exit/multihop-x25519/gene
 #[cfg(feature = "pq-hpke")]
 const PQ_SEAL_GENERATION_INFO: &[u8] = b"warren/exit/multihop-mlkem768/generation/v1";
 
-fn generation_ikm(signing_key: &SigningKey, prefix: &[u8], generation: u32) -> [u8; 32] {
+/// Length of a seal key IKM, the HKDF output a seal key is derived from.
+const SEAL_IKM_LEN: usize = 32;
+
+fn generation_ikm(signing_key: &SigningKey, prefix: &[u8], generation: u32) -> [u8; SEAL_IKM_LEN] {
     let mut info = Vec::with_capacity(prefix.len() + 4);
     info.extend_from_slice(prefix);
     info.extend_from_slice(&generation.to_be_bytes());
     let hk = Hkdf::<Sha256>::new(None, &signing_key.to_bytes());
-    let mut ikm = [0u8; 32];
+    let mut ikm = [0u8; SEAL_IKM_LEN];
     hk.expand(&info, &mut ikm)
         .expect("HKDF-Expand 32 bytes always succeeds with sha256");
     ikm
@@ -1786,7 +1790,7 @@ fn generation_ikm(signing_key: &SigningKey, prefix: &[u8], generation: u32) -> [
 /// key is the X25519 half of the post-quantum one, so a generation names
 /// both. Generation 0 is [`derive_x25519_ikm_from_ed25519`].
 #[must_use]
-pub fn derive_classical_seal_ikm(signing_key: &SigningKey, generation: u32) -> [u8; 32] {
+pub fn derive_classical_seal_ikm(signing_key: &SigningKey, generation: u32) -> [u8; SEAL_IKM_LEN] {
     if generation == 0 {
         return derive_x25519_ikm_from_ed25519(signing_key);
     }
@@ -11441,7 +11445,7 @@ mod tests {
         .with_xwing_secret(Arc::new(current_xwing))
         .with_previous_seal_keys(
             PreviousSealKeys::new(previous_x25519, previous_until)
-                .with_xwing(Arc::new(previous_xwing)),
+                .with_post_quantum(Arc::new(previous_xwing)),
         );
         let ExitHarness {
             addr,

@@ -6,7 +6,7 @@
 # lower it in the commit that lowers the count. An `open` line is an overrun
 # that existed when it was written, with its cause and its fix; it may only
 # shrink, and the workspace check stays red while one exists.
-ratchet warrenguard algorithm-names 59 fixed-lengths 187
+ratchet warrenguard algorithm-names 59 fixed-lengths 179
 owner   warrenguard/crates/warrenguard-suite/src/family.rs  suite registry (R1)
 owner   warrenguard/crates/warrenguard-suite/src/kem.rs  suite registry (R1)
 owner   warrenguard/crates/warrenguard-suite/src/lib.rs  suite registry (R1)
@@ -29,4 +29,3 @@ owner   warrenguard/crates/warrenguard-tls/src/name.rs  TLS providers and key-ex
 owner   warrenguard/crates/warrenguard-tls/src/resolver.rs  TLS providers and key-exchange groups (R1)
 owner   warrenguard/crates/warrenguard-tls/src/verifier.rs  TLS providers and key-exchange groups (R1)
 owner   warrenguard/crates/warrenguard-multihop/src/static_kem.rs  KEM suites behind the registry for a static recipient (R1)
-open    warrenguard fixed-lengths 6  six literal lengths over the 2026-12-05 baseline: four token serials declared [u8; 32] in warrenguard-connect-proxy/src/tunnels.rs and warrenguard-masque/src/connection.rs (fix: TOKEN_SERIAL_LEN, warrenguard-server/src/exit/session_token.rs), two not traced yet (--ratchet-detail)

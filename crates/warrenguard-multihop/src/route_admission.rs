@@ -47,6 +47,10 @@ pub const ROUTE_ANCHOR_SECRET_LEN: usize = 32;
 /// the token input).
 pub const ROUTE_TOKEN_SERIAL_LEN: usize = 32;
 
+/// Length of a [`RouteSerial`], the key a route exit holds a route session
+/// under.
+pub const ROUTE_SERIAL_LEN: usize = 32;
+
 /// Length of a [`SealedToApi`] on the wire: key id, `enc`, ciphertext and tag.
 pub const SEALED_TO_API_LEN: usize = 1 + SEALED_TO_API_ENC_LEN + SEALED_TO_API_CT_LEN;
 
@@ -278,18 +282,18 @@ impl core::fmt::Debug for RouteAnchorRef {
 /// `r`, the per (anchor, exit) route serial the control plane hands the route
 /// exit. The route exit keys its session on it, so it never reaches a log.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RouteSerial([u8; 32]);
+pub struct RouteSerial([u8; ROUTE_SERIAL_LEN]);
 
 impl RouteSerial {
     /// Wrap known bytes (the control plane's answer to a route open).
     #[must_use]
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+    pub fn from_bytes(bytes: [u8; ROUTE_SERIAL_LEN]) -> Self {
         Self(bytes)
     }
 
-    /// The 32 bytes.
+    /// The bytes.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
+    pub fn as_bytes(&self) -> &[u8; ROUTE_SERIAL_LEN] {
         &self.0
     }
 }

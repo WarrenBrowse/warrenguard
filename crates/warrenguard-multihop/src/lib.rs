@@ -117,10 +117,10 @@ pub use route_admission::{
     ROUTE_ADMISSION_V2_SUITE, RouteBlob, RouteKem, SealedToApiV2, sealed_to_api_v2_len,
 };
 pub use route_admission::{
-    ROUTE_ANCHOR_SECRET_LEN, ROUTE_TOKEN_SERIAL_LEN, RouteAnchorRef, RouteAnchorSecret,
-    RouteAnchorStatus, RouteEndReason, RouteKemPublicKey, RouteKemSecretKey, RouteRejectCode,
-    RouteSealError, RouteSerial, SEALED_TO_API_LEN, SealedToApi, seal_route_anchor,
-    seal_route_locator, session_token_serial,
+    ROUTE_ANCHOR_SECRET_LEN, ROUTE_SERIAL_LEN, ROUTE_TOKEN_SERIAL_LEN, RouteAnchorRef,
+    RouteAnchorSecret, RouteAnchorStatus, RouteEndReason, RouteKemPublicKey, RouteKemSecretKey,
+    RouteRejectCode, RouteSealError, RouteSerial, SEALED_TO_API_LEN, SealedToApi,
+    seal_route_anchor, seal_route_locator, session_token_serial,
 };
 #[cfg(feature = "pq-hpke")]
 pub use route_admission::{

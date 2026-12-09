@@ -20,9 +20,9 @@ use quinn::{Connection, SendDatagramError, VarInt};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use warrenguard_multihop::{
-    LeaseRefreshStatus, RouteAnchorParts, RouteAnchorStatus, RouteBlob, RouteEndReason,
-    RouteRejectCode, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED, WarrenControlMessage,
-    encode_control,
+    LeaseRefreshStatus, ROUTE_SERIAL_LEN, RouteAnchorParts, RouteAnchorStatus, RouteBlob,
+    RouteEndReason, RouteRejectCode, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED,
+    WarrenControlMessage, encode_control,
 };
 use warrenguard_server::{
     AnchorVerdict, RouteAdmission, RouteAdmitter, SessionTokenAdmitter, TOKEN_SERIAL_LEN,
@@ -40,6 +40,9 @@ use crate::metrics::{AnchorRequestResult, RouteTeardown, route_admission_metrics
 /// ends are rare; a full queue drops the message, which the client's retry
 /// schedule (or the exit's next renewal tick) covers.
 pub(super) const CONTROL_QUEUE: usize = 16;
+
+/// Length of the digest an anchor request is recognised by when repeated.
+const REQUEST_DIGEST_LEN: usize = 32;
 
 /// A session calls its control plane at most once per this interval for its
 /// anchor, whatever the client sends (doc 107 section 9.1).
@@ -228,7 +231,7 @@ pub(super) struct AnchorSlot {
     last_call: Option<Instant>,
     /// Digest of the last request that reached the control plane, and its
     /// verdict: a byte-identical repeat is answered from it.
-    last: Option<([u8; 32], AnchorVerdict)>,
+    last: Option<([u8; REQUEST_DIGEST_LEN], AnchorVerdict)>,
     /// Epoch lease refresh state, see the `lease` submodule.
     pub(super) lease: super::lease::LeaseSlot,
 }
@@ -253,10 +256,10 @@ pub(super) struct RegistryRouteState {
     pub(super) anchors: Mutex<HashMap<[u8; TOKEN_SERIAL_LEN], AnchorSlot>>,
     /// Locator each live route session presented, retained so the deployer
     /// can re-submit it after its control plane restarted.
-    locators: Mutex<HashMap<[u8; 32], Zeroizing<Vec<u8>>>>,
+    locators: Mutex<HashMap<[u8; ROUTE_SERIAL_LEN], Zeroizing<Vec<u8>>>>,
     /// Route serials the policy ended, so their teardown is not also counted
     /// as a plain close.
-    ended_by_policy: Mutex<HashSet<[u8; 32]>>,
+    ended_by_policy: Mutex<HashSet<[u8; ROUTE_SERIAL_LEN]>>,
     end_observer: OnceLock<RouteSessionEndObserver>,
 }
 
@@ -296,7 +299,7 @@ impl RegistryRouteState {
         self.control.lock().clone()
     }
 
-    pub(super) fn retain_locator(&self, route_serial: [u8; 32], locator: &RouteBlob) {
+    pub(super) fn retain_locator(&self, route_serial: [u8; ROUTE_SERIAL_LEN], locator: &RouteBlob) {
         self.locators
             .lock()
             .insert(route_serial, Zeroizing::new(locator.to_bytes()));
@@ -305,7 +308,7 @@ impl RegistryRouteState {
     /// Forget a route whose last connection ended, and count its teardown.
     /// Called under the `live` lock, so a session registering the same key
     /// cannot lose its fresh state to it.
-    pub(super) fn forget_route(&self, route_serial: &[u8; 32]) {
+    pub(super) fn forget_route(&self, route_serial: &[u8; ROUTE_SERIAL_LEN]) {
         self.locators.lock().remove(route_serial);
         if !self.ended_by_policy.lock().remove(route_serial) {
             route_admission_metrics().record_teardown(RouteTeardown::Close);
@@ -393,7 +396,7 @@ impl AnchorContext {
         index: u8,
         count: u8,
         bytes: &[u8],
-    ) -> Option<([u8; 32], AnchorRequestFrame)> {
+    ) -> Option<([u8; REQUEST_DIGEST_LEN], AnchorRequestFrame)> {
         let request = self.parts.lock().accept(request_id, index, count, bytes)?;
         let mut digest = Sha256::new();
         digest.update(b"warren/route-anchor-request/v2");
@@ -404,7 +407,7 @@ impl AnchorContext {
         Some((digest.finalize().into(), request.into()))
     }
 
-    fn submit_digest(&self, digest: [u8; 32], frame: AnchorRequestFrame) {
+    fn submit_digest(&self, digest: [u8; REQUEST_DIGEST_LEN], frame: AnchorRequestFrame) {
         let (Some(registry), Some(SessionKey::TokenSerial(serial)), Some(route)) =
             (self.registry.as_ref(), self.key, self.route.as_ref())
         else {
@@ -465,7 +468,7 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
     fn handle_anchor_request(
         self: &Arc<Self>,
         key_serial: [u8; TOKEN_SERIAL_LEN],
-        digest: [u8; 32],
+        digest: [u8; REQUEST_DIGEST_LEN],
         frame: AnchorRequestFrame,
         reply: ControlTx,
         token_admitter: Option<Arc<dyn SessionTokenAdmitter>>,
@@ -683,7 +686,7 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
     /// Route serials of the route sessions holding at least one live
     /// connection: the route list of the deployer's renewal batch.
     #[must_use]
-    pub fn live_route_serials(&self) -> Vec<[u8; 32]> {
+    pub fn live_route_serials(&self) -> Vec<[u8; ROUTE_SERIAL_LEN]> {
         self.live
             .lock()
             .keys()
@@ -696,7 +699,7 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
 
     /// Whether a route session under `route_serial` holds a live connection.
     #[must_use]
-    pub fn is_route_serial_live(&self, route_serial: &[u8; 32]) -> bool {
+    pub fn is_route_serial_live(&self, route_serial: &[u8; ROUTE_SERIAL_LEN]) -> bool {
         self.live
             .lock()
             .contains_key(&SessionKey::Route(WarrenPubkey::from_bytes(*route_serial)))
@@ -717,7 +720,7 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
     /// for the deployer to re-submit when its renewal reports the route
     /// unknown (a restarted control plane). `None` once the session ended.
     #[must_use]
-    pub fn route_locator(&self, route_serial: &[u8; 32]) -> Option<RouteBlob> {
+    pub fn route_locator(&self, route_serial: &[u8; ROUTE_SERIAL_LEN]) -> Option<RouteBlob> {
         self.route
             .locators
             .lock()
@@ -729,7 +732,7 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
     /// (its anchor is gone): every connection gets `RouteEnded{reason}` and
     /// is then closed with the opaque policy close. Returns how many
     /// connections were ended. Idempotent.
-    pub fn end_route(&self, route_serial: &[u8; 32], reason: RouteEndReason) -> usize
+    pub fn end_route(&self, route_serial: &[u8; ROUTE_SERIAL_LEN], reason: RouteEndReason) -> usize
     where
         C: Clone,
     {
