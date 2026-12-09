@@ -44,6 +44,7 @@ use warrenguard_wire::SessionToken;
 
 use crate::bundle::{MAX_BONDED_CONNECTIONS, MultiHopBundle};
 use crate::ip_assign::{IpAssignChannel, IpAssignSpec};
+use crate::node_identity::NodeIdentities;
 use warrenguard_transport_core::{
     warren_transport_config_client_multihop_with_idle_cover,
     warren_transport_config_client_with_idle_cover,
@@ -835,6 +836,9 @@ pub struct MultiHopSupervisor {
     /// exit that really predates the dated request and refuses the account
     /// costs one extra round trip, not a loop.
     exits_retried_dated_setup: parking_lot::Mutex<std::collections::HashSet<ExitId>>,
+    /// The identity each dialed node must prove in band, by relay id; empty
+    /// unless `with_node_identities` (feature `node-proof`) filled it.
+    node_identities: Arc<NodeIdentities>,
 }
 
 /// Consecutive watchdog-forced redials, each of a session whose ENTIRE life
@@ -971,8 +975,23 @@ impl MultiHopSupervisor {
             exits_predating_token_detail: parking_lot::Mutex::new(std::collections::HashSet::new()),
             exits_predating_dated_setup: parking_lot::Mutex::new(std::collections::HashSet::new()),
             exits_retried_dated_setup: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            node_identities: Arc::default(),
         };
         (supervisor, rx)
+    }
+
+    /// Require each node this supervisor dials to prove the identity
+    /// `identities` holds for the relay id of its descriptor, with the node
+    /// proof `/v2` (see [`MultiHopClient::with_node_identity`]): the primary,
+    /// every bonded secondary, every overlap redial and every node a
+    /// [`SupervisorHandle::migrate_to`] names. A node the book does not name
+    /// is dialed as before. A refusal is [`MultiHopError::RelayIdentity`].
+    /// Call before [`Self::run`].
+    #[cfg(feature = "node-proof")]
+    #[must_use]
+    pub fn with_node_identities(mut self, identities: NodeIdentities) -> Self {
+        self.node_identities = Arc::new(identities);
+        self
     }
 
     /// Admit this supervisor's sessions under `admission` instead of the
@@ -1879,7 +1898,13 @@ impl MultiHopSupervisor {
     /// report about this one (a refusal, the RTT samples, the circuit an
     /// overlap swap landed on) names the circuit it actually dialled.
     async fn connect_once(&self, target: &CircuitTarget) -> Result<MultiHopClient, MultiHopError> {
-        Self::dial_target(&self.config, target, self.config.bind_addr).await
+        Self::dial_target(
+            &self.config,
+            &self.node_identities,
+            target,
+            self.config.bind_addr,
+        )
+        .await
     }
 
     /// Dial one fresh session to `target`, sealed with the strongest suite it
@@ -1889,8 +1914,12 @@ impl MultiHopSupervisor {
     /// by the primary dial ([`Self::connect_once`], itself the overlap re-dial
     /// and cold-retry path) and each bonded secondary ([`Self::dial_secondary`])
     /// so a make-before-break swap never downgrades a live PQ circuit.
+    ///
+    /// The dialed node is asked for the identity `identities` holds for its
+    /// relay id (see `with_node_identities`), whichever path dials it.
     async fn dial_target(
         config: &SupervisorConfig,
+        identities: &NodeIdentities,
         target: &CircuitTarget,
         bind_addr: std::net::SocketAddr,
     ) -> Result<MultiHopClient, MultiHopError> {
@@ -1920,7 +1949,7 @@ impl MultiHopSupervisor {
         #[cfg(not(feature = "pq-hpke"))]
         let client = Self::dial_classical_seal(config, target, bind_addr).await?;
         client.enforce_tls_kx_floor(config.min_tls_kx)?;
-        Ok(client)
+        Ok(identities.bind(client, &target.relay.relay_id))
     }
 
     /// The dial of [`Self::dial_target`] for a session sealed with the
@@ -2342,8 +2371,11 @@ impl MultiHopSupervisor {
     /// hint, which another exit may hand out as well, so a secondary sent to
     /// a target that moved during the primary's setup can pass the sticky
     /// check and leave one bond spanning two exits.
+    // Independent inputs of each secondary's dial, threaded straight through.
+    #[allow(clippy::too_many_arguments)]
     async fn bond_secondaries(
         config: &SupervisorConfig,
+        identities: &Arc<NodeIdentities>,
         admission: SessionAdmission,
         target: &CircuitTarget,
         primary_spec: IpAssignSpec,
@@ -2354,6 +2386,7 @@ impl MultiHopSupervisor {
         let mut dials = tokio::task::JoinSet::new();
         for index in 1..want {
             let config = config.clone();
+            let identities = Arc::clone(identities);
             let target = target.clone();
             let admission = admission.clone();
             // Every bonded connection presents the token the primary was
@@ -2362,6 +2395,7 @@ impl MultiHopSupervisor {
             dials.spawn(async move {
                 let secondary = Self::dial_secondary(
                     &config,
+                    &identities,
                     admission,
                     &target,
                     index,
@@ -2422,18 +2456,21 @@ impl MultiHopSupervisor {
         }
         let weak = Arc::downgrade(bundle);
         let config = self.config.clone();
+        let identities = Arc::clone(&self.node_identities);
         let admission = self.admission.clone();
         let target = dialled.clone();
         tokio::spawn(async move {
             let mut dials = tokio::task::JoinSet::new();
             for index in 1..want {
                 let config = config.clone();
+                let identities = Arc::clone(&identities);
                 let target = target.clone();
                 let admission = admission.clone();
                 // The primary's admitted token (shared serial -> same IP).
                 dials.spawn(async move {
                     Self::dial_secondary(
                         &config,
+                        &identities,
                         admission,
                         &target,
                         index,
@@ -2515,6 +2552,7 @@ impl MultiHopSupervisor {
             clients.extend(
                 Self::bond_secondaries(
                     &self.config,
+                    &self.node_identities,
                     self.admission.clone(),
                     dialled,
                     primary_spec,
@@ -2795,8 +2833,11 @@ impl MultiHopSupervisor {
     /// own setup-stream `IpAssign` must match the primary's sticky
     /// allocation: a mismatch means the exit cannot fan its downlink to
     /// this connection, so it is closed and skipped.
+    // Independent inputs of one dial and its setup, threaded straight through.
+    #[allow(clippy::too_many_arguments)]
     async fn dial_secondary(
         config: &SupervisorConfig,
+        identities: &NodeIdentities,
         admission: SessionAdmission,
         target: &CircuitTarget,
         index: usize,
@@ -2811,7 +2852,7 @@ impl MultiHopSupervisor {
         }
         let bind_addr = secondary_bind_addr(config.bind_addr);
         for attempt in 0..2u8 {
-            let result = Self::dial_target(config, target, bind_addr).await;
+            let result = Self::dial_target(config, identities, target, bind_addr).await;
             let client = match result {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
@@ -5136,13 +5177,54 @@ mod run_tests {
         let mut config = config_with_fake_exit(&exit, &operational_key);
         config.min_tls_kx = KxFloor::Hybrid;
         let target = circuit_to(&exit, exit.relay.relay_id, &operational_key);
-        let client = MultiHopSupervisor::dial_target(&config, &target, config.bind_addr)
-            .await
-            .expect("an exit that accepts the hybrid passes the floor");
+        let client = MultiHopSupervisor::dial_target(
+            &config,
+            &NodeIdentities::default(),
+            &target,
+            config.bind_addr,
+        )
+        .await
+        .expect("an exit that accepts the hybrid passes the floor");
         assert_eq!(
             client.tls_kx_group(),
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
+    }
+
+    /// The book reaches every dial through `dial_target`: the node it names
+    /// must prove its identity, and the fake exit, which predates the node
+    /// proof, is refused; the same exit entered under a relay id the book does
+    /// not name is dialed as before.
+    #[cfg(feature = "node-proof")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_supervisor_asks_each_dialed_node_for_the_identity_its_book_holds() {
+        let operational_key = SigningKey::from_bytes(&[0x7A; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x7B; 16]));
+        let config = config_with_fake_exit(&exit, &operational_key);
+        let named = circuit_to(&exit, [0x01; 16], &operational_key);
+        let unnamed = circuit_to(&exit, [0x02; 16], &operational_key);
+        let mut book = NodeIdentities::new();
+        book.insert([0x01; 16], crate::node_identity::test_keys::identity_of(7));
+
+        let client = MultiHopSupervisor::dial_target(&config, &book, &named, config.bind_addr)
+            .await
+            .expect("the handshake itself succeeds");
+        let err = client
+            .setup_over_stream(Some(&config.client_signing), false, false)
+            .await
+            .expect_err("a node that does not prove the identity the book holds");
+        assert!(
+            matches!(err, MultiHopError::RelayIdentity(_)),
+            "got {err:?}"
+        );
+
+        let client = MultiHopSupervisor::dial_target(&config, &book, &unnamed, config.bind_addr)
+            .await
+            .expect("dial");
+        client
+            .setup_over_stream(Some(&config.client_signing), false, false)
+            .await
+            .expect("a node the book does not name is asked for no proof");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5153,9 +5235,14 @@ mod run_tests {
         let config = config_with_fake_exit(&exit, &operational_key);
         assert_eq!(config.min_tls_kx, KxFloor::default());
         let target = circuit_to(&exit, exit.relay.relay_id, &operational_key);
-        let client = MultiHopSupervisor::dial_target(&config, &target, config.bind_addr)
-            .await
-            .expect("the default floor admits a classical exit");
+        let client = MultiHopSupervisor::dial_target(
+            &config,
+            &NodeIdentities::default(),
+            &target,
+            config.bind_addr,
+        )
+        .await
+        .expect("the default floor admits a classical exit");
         assert_eq!(client.tls_kx_group(), Some(rustls::NamedGroup::X25519));
     }
 
@@ -7559,6 +7646,7 @@ mod run_tests {
 
         let secondary = MultiHopSupervisor::dial_secondary(
             &config,
+            &NodeIdentities::default(),
             SessionAdmission::TokensOnly,
             &CircuitTarget::from_config(&config),
             1,
@@ -7593,6 +7681,7 @@ mod run_tests {
 
         let secondary = MultiHopSupervisor::dial_secondary(
             &config,
+            &NodeIdentities::default(),
             SessionAdmission::TokensOrWallet,
             &CircuitTarget::from_config(&config),
             1,

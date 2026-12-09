@@ -151,8 +151,9 @@ jobs:
       # Same reasoning for the PQ multihop client datapath (rekey / resend-until-ack
       # state machine, epoch bootstrap ping) and for the system-VPN pump bodies
       # behind `system-vpn` (drain advisory interception, reconnect-window drops,
-      # IpAssign reassign loop): otherwise only clippy ever sees them.
-      - run: cargo nextest run --locked -p warrenguard-transport --features pq-hpke,system-vpn --retries 2
+      # IpAssign reassign loop): otherwise only clippy ever sees them. The
+      # client's read of the node proof `/v2` sits behind `node-proof`.
+      - run: cargo nextest run --locked -p warrenguard-transport --features pq-hpke,system-vpn,node-proof --retries 2
       # Every fleet exit build enables pq-hpke, which compiles the `/v2`
       # termination path in the exit datapath; without this run its tests
       # only ever pass clippy.

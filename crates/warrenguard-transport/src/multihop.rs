@@ -865,6 +865,12 @@ pub struct MultiHopClient {
     /// or sends any data; a node emits the proof only to a peer that
     /// has proven it is a Warren client, so it cannot be sent before the frame.
     relay_auth_pubkey: Option<WarrenPubkey>,
+    /// The identity key set the dialed node must prove with the node proof
+    /// `/v2`, read right after the `/v1` relay proof, in both TLS modes.
+    /// `None`: no proof is read (a node the deployer knows only by its TLS
+    /// key). See [`Self::with_node_identity`].
+    #[cfg(feature = "node-proof")]
+    node_identity: Option<crate::node_identity::NodeIdentity>,
     /// The exit's IP allocation, captured as a side effect of a successful
     /// [`Self::setup_over_stream`] whose reply decodes to
     /// [`WarrenControlMessage::IpAssign`]. `None` before setup, or if the
@@ -1707,6 +1713,8 @@ impl MultiHopClient {
             pending_old_epoch_ttl: PENDING_OLD_EPOCH_TTL,
             metrics: MultiHopMetrics::default(),
             relay_auth_pubkey,
+            #[cfg(feature = "node-proof")]
+            node_identity: None,
             assignment: Mutex::new(None),
             acked_epochs: AtomicU64::new(1),
             rekey_bootstrap_last_sent: Mutex::new(None),
@@ -1806,12 +1814,29 @@ impl MultiHopClient {
             pending_old_epoch_ttl: PENDING_OLD_EPOCH_TTL,
             metrics: MultiHopMetrics::default(),
             relay_auth_pubkey,
+            #[cfg(feature = "node-proof")]
+            node_identity: None,
             assignment: Mutex::new(None),
             acked_epochs: AtomicU64::new(0),
             rekey_bootstrap_last_sent: Mutex::new(None),
             #[cfg(test)]
             lose_rekey_bootstraps: std::sync::atomic::AtomicU32::new(0),
         })
+    }
+
+    /// Require the dialed node to prove `identity` with the node proof `/v2`
+    /// on this connection: [`Self::setup_over_stream`] and its variants read
+    /// it once the setup frame is on the wire, after the `/v1` relay proof in
+    /// X.509 cover-domain mode, and before they read the reply. No proof, a
+    /// `/v1` proof alone, a proof made on another connection or by another
+    /// key set closes the connection and fails the setup with
+    /// [`MultiHopError::RelayIdentity`], the verdict of a failed `/v1` proof.
+    /// A client never given an identity reads no proof.
+    #[cfg(feature = "node-proof")]
+    #[must_use]
+    pub fn with_node_identity(mut self, identity: crate::node_identity::NodeIdentity) -> Self {
+        self.node_identity = Some(identity);
+        self
     }
 
     /// Closes this session's connection when the key exchange its TLS
@@ -2800,6 +2825,14 @@ impl MultiHopClient {
         // valid cover cert, never to the on-path censor.
         if let Some(relay_pubkey) = self.relay_auth_pubkey {
             Self::verify_relay_proof(&self.conn, &relay_pubkey).await?;
+        }
+        // Then the node proof `/v2`, in both TLS modes, on the same grounds:
+        // the node emits it once the setup frame showed a Warren client, and
+        // the TLS key alone carries no trust for a node whose identity is a
+        // composite key set. Its stream opens after the `/v1` one.
+        #[cfg(feature = "node-proof")]
+        if let Some(identity) = &self.node_identity {
+            identity.require_proof(&self.conn).await?;
         }
 
         let reply = recv
@@ -6558,6 +6591,323 @@ mod tests {
                 pair.client.assignment().is_none(),
                 "a Rejected setup reply must leave assignment() at None, never panic"
             );
+        }
+    }
+
+    /// The node proof `/v2`, client side: a fake node reads the setup frame,
+    /// sends the `/v1` relay proof in cover-domain mode, then whatever the
+    /// case calls for on the `/v2` stream, then answers the setup.
+    #[cfg(feature = "node-proof")]
+    mod node_proof {
+        use super::*;
+
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use warrenguard_multihop::test_support::{derive_exit_keypair, pubkey_to_bytes};
+        use warrenguard_tls::node_proof::{
+            NODE_PROOF_HEDGE_LEN, node_proof_binding, sign_node_proof,
+        };
+
+        use crate::node_identity::NodeIdentity;
+        use crate::node_identity::test_keys::{identity_of, node_key};
+
+        const COVER_DOMAIN: &str = "cover.node-proof.test";
+        const EXIT_ID: [u8; 16] = [0x4e; 16];
+
+        #[derive(Clone, Copy, Debug)]
+        enum TlsMode {
+            RawKey,
+            CoverDomain,
+        }
+
+        /// What the node does on one connection once it read the setup frame.
+        #[derive(Clone, Copy)]
+        enum NodeSends {
+            /// No `/v2` proof (the `/v1` one still goes in cover-domain mode).
+            NoProof,
+            /// A `/v2` proof by the key set of this seed, over this connection.
+            ProofBy(u8),
+            /// The `/v2` proof the node sent on its previous connection.
+            PreviousProof,
+            /// Close with this application code before any proof.
+            Closes(u32),
+        }
+
+        struct FakeNode {
+            addr: SocketAddr,
+            mode: TlsMode,
+            tls_key: SigningKey,
+            ca_der: Vec<u8>,
+            _endpoint: Endpoint,
+        }
+
+        /// A node answering one connection per entry of `script`, in order.
+        fn spawn_fake_node(mode: TlsMode, script: Vec<NodeSends>) -> FakeNode {
+            let tls_key = SigningKey::from_bytes(&[0x4f; 32]);
+            let (ca_der, leaf_der, leaf_key_der) = mint_cover_ca_and_leaf(COVER_DOMAIN);
+            let server_cfg = match mode {
+                TlsMode::RawKey => warrenguard_tls::make_server_config(
+                    &tls_key,
+                    default_crypto_provider(),
+                    &[ALPN_H3],
+                ),
+                TlsMode::CoverDomain => warrenguard_tls::make_server_config_x509(
+                    vec![CertificateDer::from(leaf_der)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der)),
+                    default_crypto_provider(),
+                    &[ALPN_H3],
+                ),
+            }
+            .expect("server config");
+            let endpoint =
+                Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).expect("node binds");
+            let addr = endpoint.local_addr().expect("node addr");
+            let accept = endpoint.clone();
+            let relay_key = tls_key.clone();
+            tokio::spawn(async move {
+                let mut previous: Option<Vec<u8>> = None;
+                for step in script {
+                    let Some(incoming) = accept.accept().await else {
+                        return;
+                    };
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    previous = serve_one(&conn, mode, &relay_key, step, previous).await;
+                    tokio::spawn(async move { conn.closed().await });
+                }
+            });
+            FakeNode {
+                addr,
+                mode,
+                tls_key,
+                ca_der,
+                _endpoint: endpoint,
+            }
+        }
+
+        /// One connection of the fake node. Returns the `/v2` proof it sent.
+        async fn serve_one(
+            conn: &Connection,
+            mode: TlsMode,
+            relay_key: &SigningKey,
+            step: NodeSends,
+            previous: Option<Vec<u8>>,
+        ) -> Option<Vec<u8>> {
+            let (mut send, mut recv) = conn.accept_bi().await.expect("setup stream");
+            let bytes = recv
+                .read_to_end(MAX_MULTIHOP_SETUP_FRAME_BYTES)
+                .await
+                .expect("setup frame");
+            if let NodeSends::Closes(code) = step {
+                conn.close(quinn::VarInt::from_u32(code), b"");
+                return None;
+            }
+            if matches!(mode, TlsMode::CoverDomain) {
+                let cb = channel_binding(conn).expect("channel binding");
+                let proof = warrenguard_multihop::encode_relay_auth_proof(
+                    &warrenguard_tls::sign_relay_auth(relay_key, &cb),
+                );
+                let (mut proof_send, _) = conn.open_bi().await.expect("v1 proof stream");
+                proof_send.write_all(&proof).await.expect("v1 proof");
+                let _ = proof_send.finish();
+            }
+            let sent = match step {
+                NodeSends::NoProof | NodeSends::Closes(_) => None,
+                NodeSends::ProofBy(seed) => {
+                    let binding = node_proof_binding(conn).expect("binding");
+                    Some(
+                        sign_node_proof(&[(&node_key(seed), [3; NODE_PROOF_HEDGE_LEN])], &binding)
+                            .expect("signs"),
+                    )
+                }
+                NodeSends::PreviousProof => Some(previous.expect("a previous proof")),
+            };
+            if let Some(wire) = &sent {
+                let (mut proof_send, _) = conn.open_bi().await.expect("v2 proof stream");
+                proof_send.write_all(wire).await.expect("v2 proof");
+                let _ = proof_send.finish();
+            }
+            let frame = decode_frame(&bytes).expect("v1 setup frame");
+            let (exit_priv, _) = derive_exit_keypair(&[0x99; 32]);
+            let exit_session = warrenguard_multihop::ExitSession::new(
+                &exit_priv,
+                &frame.encapsulated_key,
+                ExitId::from_bytes(EXIT_ID),
+            )
+            .expect("exit session");
+            exit_session.open(&frame).expect("setup opens");
+            let reply = encode_control(&WarrenControlMessage::IpAssign {
+                ipv4: [10, 78, 0, 2],
+                prefix_len: 24,
+                gateway_ipv4: [10, 78, 0, 1],
+                ipv6: None,
+                prefix_len_v6: 0,
+                gateway_ipv6: None,
+                daita_spec: None,
+            })
+            .expect("reply");
+            let sealed = exit_session
+                .seal_response(&reply, frame.epoch, frame.seq)
+                .expect("seal reply");
+            // The client may have refused the node and closed already.
+            let _ = send
+                .write_all(&encode_frame(&sealed).expect("reply frame"))
+                .await;
+            let _ = send.finish();
+            sent
+        }
+
+        /// Dial `node` and build the client over the connection, asked for
+        /// `identity` when given one.
+        async fn dial(node: &FakeNode, identity: Option<NodeIdentity>) -> MultiHopClient {
+            let (client_cfg, sni, relay_auth) = match node.mode {
+                TlsMode::RawKey => (
+                    make_client_config(default_crypto_provider(), &[ALPN_H3]).expect("client cfg"),
+                    warrenguard_tls::name::encode(WarrenPubkey::from_bytes(
+                        node.tls_key.verifying_key().to_bytes(),
+                    )),
+                    None,
+                ),
+                TlsMode::CoverDomain => {
+                    let mut roots = rustls::RootCertStore::empty();
+                    roots
+                        .add(CertificateDer::from(node.ca_der.clone()))
+                        .expect("test CA");
+                    (
+                        make_client_config_webpki(roots, default_crypto_provider(), &[ALPN_H3])
+                            .expect("client cfg"),
+                        COVER_DOMAIN.to_owned(),
+                        Some(WarrenPubkey::from_bytes(
+                            node.tls_key.verifying_key().to_bytes(),
+                        )),
+                    )
+                }
+            };
+            let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client");
+            endpoint.set_default_client_config(client_cfg);
+            let conn = endpoint
+                .connect(node.addr, &sni)
+                .expect("connect builds")
+                .await
+                .expect("handshake");
+            let (_, exit_pub) = derive_exit_keypair(&[0x99; 32]);
+            let client = MultiHopClient::from_established_connection(
+                endpoint,
+                conn,
+                ExitId::from_bytes(EXIT_ID),
+                &pubkey_to_bytes(&exit_pub),
+                relay_auth,
+            )
+            .expect("client");
+            match identity {
+                Some(identity) => client.with_node_identity(identity),
+                None => client,
+            }
+        }
+
+        async fn setup(client: &MultiHopClient) -> Result<Vec<u8>, MultiHopError> {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                client.setup_over_stream(None, false, false),
+            )
+            .await
+            .expect("the setup ends")
+        }
+
+        fn assert_refused(client: &MultiHopClient, result: Result<Vec<u8>, MultiHopError>) {
+            let err = result.expect_err("the node must be refused");
+            assert!(
+                matches!(err, MultiHopError::RelayIdentity(_)),
+                "got {err:?}"
+            );
+            assert!(
+                client.assignment().is_none(),
+                "the setup reply must not be read"
+            );
+            assert!(
+                matches!(
+                    client.conn.close_reason(),
+                    Some(quinn::ConnectionError::LocallyClosed)
+                ),
+                "the client closes a node that does not prove its identity"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_node_presenting_the_pinned_tls_key_without_the_bound_proof_is_refused() {
+            // Raw key mode: the TLS key is the pinned one and nothing else
+            // comes. Cover-domain mode: the `/v1` proof by the pinned key
+            // comes, and only it.
+            for mode in [TlsMode::RawKey, TlsMode::CoverDomain] {
+                let node = spawn_fake_node(mode, vec![NodeSends::NoProof]);
+                let client = dial(&node, Some(identity_of(7))).await;
+                assert_refused(&client, setup(&client).await);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_proof_replayed_on_another_connection_is_refused() {
+            let node = spawn_fake_node(
+                TlsMode::RawKey,
+                vec![NodeSends::ProofBy(7), NodeSends::PreviousProof],
+            );
+            let first = dial(&node, Some(identity_of(7))).await;
+            setup(&first)
+                .await
+                .expect("the proof made on its own connection is accepted");
+            let second = dial(&node, Some(identity_of(7))).await;
+            assert_refused(&second, setup(&second).await);
+        }
+
+        #[tokio::test]
+        async fn a_proof_by_another_key_set_is_refused() {
+            for mode in [TlsMode::RawKey, TlsMode::CoverDomain] {
+                let node = spawn_fake_node(mode, vec![NodeSends::ProofBy(8)]);
+                let client = dial(&node, Some(identity_of(7))).await;
+                assert_refused(&client, setup(&client).await);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_node_proving_its_key_set_is_accepted_in_both_tls_modes() {
+            for mode in [TlsMode::RawKey, TlsMode::CoverDomain] {
+                let node = spawn_fake_node(mode, vec![NodeSends::ProofBy(7)]);
+                let client = dial(&node, Some(identity_of(7))).await;
+                setup(&client)
+                    .await
+                    .unwrap_or_else(|e| panic!("{mode:?}: the proving node is refused: {e:?}"));
+                assert!(client.assignment().is_some(), "{mode:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_client_given_no_node_identity_reads_no_proof() {
+            // A node that predates the proof sends none, and a client that
+            // was handed no identity must not wait for one; a node that sends
+            // one to such a client is not refused either.
+            for mode in [TlsMode::RawKey, TlsMode::CoverDomain] {
+                for step in [NodeSends::NoProof, NodeSends::ProofBy(8)] {
+                    let node = spawn_fake_node(mode, vec![step]);
+                    let client = dial(&node, None).await;
+                    setup(&client)
+                        .await
+                        .unwrap_or_else(|e| panic!("{mode:?}: refused: {e:?}"));
+                    assert!(client.assignment().is_some(), "{mode:?}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_node_that_closes_before_its_proof_keeps_its_close_code() {
+            // A drained node refuses the session with its close code; the
+            // proof read must not turn that into an identity failure, or the
+            // supervisor would redial the drained node instead of reselecting.
+            let node =
+                spawn_fake_node(TlsMode::RawKey, vec![NodeSends::Closes(WARREN_MH_DRAINING)]);
+            let client = dial(&node, Some(identity_of(7))).await;
+            let err = setup(&client).await.expect_err("a drained node");
+            assert!(matches!(err, MultiHopError::SetupClosed(_)), "got {err:?}");
+            assert_eq!(err.dial_refusal(), Some(DialRefusedHop::Entry));
         }
     }
 }

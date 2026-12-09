@@ -43,6 +43,9 @@ socket2 = { workspace = true }
 # but never the system-VPN pump) does not pull the privileged killswitch-os/pfctl
 # closure. System-VPN consumers enable `system-vpn`.
 warrenguard-route-split = { path = "../warrenguard-route-split", optional = true }
+# The identity key set and policy row of the node proof `/v2` (feature
+# `node-proof`).
+warrenguard-suite = { path = "../warrenguard-suite", features = ["signatures"], optional = true }
 quinn = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -88,6 +91,11 @@ system-vpn = ["dep:warrenguard-route-split"]
 # classical `/v1` DHKEM(X25519) session stays the production default until the
 # PQ path is real-exit validated.
 pq-hpke = ["warrenguard-multihop/pq-hpke"]
+# The node proof `/v2`: a client given a node's identity key set refuses that
+# node unless it proves the set in band on the dialed connection. Off by
+# default so a datapath build that never verifies a node links no signature
+# backend; a client that reads a node's identity from its directory turns it on.
+node-proof = ["dep:warrenguard-suite", "warrenguard-tls/node-proof"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

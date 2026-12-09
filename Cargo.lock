@@ -4152,6 +4152,7 @@ dependencies = [
  "warrenguard-route-split",
  "warrenguard-server",
  "warrenguard-socket-bypass",
+ "warrenguard-suite",
  "warrenguard-tcp-fallback",
  "warrenguard-tls",
  "warrenguard-transport-core",

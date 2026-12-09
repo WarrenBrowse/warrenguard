@@ -44,6 +44,8 @@ mod rekey_continuity_tests;
 // Single home of the "host moved to another network" detection (route/source
 // change watcher); consumers react through their own redial machinery.
 pub mod network_monitor;
+// The node identity a client requires its dialed node to prove in band.
+mod node_identity;
 pub mod redial_policy;
 // Route admission by anchor: the main session's anchor and the route
 // sessions admitted on it.
@@ -74,6 +76,8 @@ pub use dial_target::reachable_entries;
 #[cfg(target_os = "ios")]
 pub use ios_tun::IosTun;
 pub use ip_assign::{IpAssignChannel, IpAssignSpec};
+#[cfg(feature = "node-proof")]
+pub use node_identity::{NodeIdentities, NodeIdentity};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use real_tun::RealTun;
 // The seal floor of `SupervisorConfig::min_suite`, re-exported so a consumer
