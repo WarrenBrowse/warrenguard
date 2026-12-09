@@ -11,7 +11,7 @@
 //! reader does not know is still covered and simply not used.
 //!
 //! - [`WARREN_PKI_ROOT_OPERATIONAL_V3`] `|| {keys}`: the operational key set
-//!   the root certifies. It may hold an [`SigAlg::Ed25519Legacy`] key: the
+//!   the root certifies. It may hold a [`SigAlg::FROZEN_FORMATS`] key: the
 //!   operational key of the `/v1` and `/v2` descriptors, which a node's
 //!   per-descriptor Ed25519 signatures still verify against, so a consumer
 //!   that re-verifies a descriptor at dial time reads the same key from a
@@ -48,13 +48,30 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use warrenguard_suite::signature::{
-    AnchorKey, KeyError, KeyPurpose, PublicKey, SetRefusal, SignatureSet, SigningKey, TrustAnchor,
-    Verification, evaluate,
+    AnchorKey, Hedge, KeyError, KeyPurpose, PublicKey, SetRefusal, SignatureSet, SigningKey,
+    TrustAnchor, Verification, evaluate,
 };
 use warrenguard_suite::{KemSuite, PolicyRow, SigAlg};
 
 use crate::exit_descriptor::{ExitDescriptorSigned, MLKEM768_ENCAPS_KEY_LEN};
 use crate::relay::RelayDescriptorSigned;
+
+/// An identity key of the frozen formats, as the `/v1` and `/v2` handshakes
+/// pin it.
+pub type FrozenIdentityKey = [u8; SigAlg::FROZEN_FORMATS.public_key_len()];
+
+/// A classical seal key, as the frozen exit descriptors carry it.
+pub type FrozenClassicalSealKey = [u8; KemSuite::FROZEN_CLASSICAL.public_key_len()];
+
+/// Length of the post-quantum half of a frozen hybrid seal key, the part
+/// the `/v2` exit descriptor carries in a field of its own: the hybrid key
+/// is that half followed by the classical key.
+const FROZEN_POST_QUANTUM_HALF_LEN: usize =
+    KemSuite::FROZEN_HYBRID.public_key_len() - KemSuite::FROZEN_CLASSICAL.public_key_len();
+
+// The descriptor's own length constant and the registry's must name one
+// length, or a `/v2` exit would split into a `/v3` key of another size.
+const _: () = assert!(FROZEN_POST_QUANTUM_HALF_LEN == MLKEM768_ENCAPS_KEY_LEN);
 
 /// Context of the root certifying the operational key set.
 pub const WARREN_PKI_ROOT_OPERATIONAL_V3: &[u8] = b"warren/multihop/v3/root-signs-operational";
@@ -220,27 +237,27 @@ impl NodeDescriptorV3 {
         {
             return Err(ChainV3Error::NodeMismatch);
         }
-        let x25519 = exit.exit_x25519_multihop_pubkey.to_vec();
+        let classical = exit.exit_x25519_multihop_pubkey.to_vec();
         let mut seal_keys = Vec::with_capacity(2);
-        if let Some(mlkem) = &exit.exit_mlkem768_pubkey {
-            if mlkem.len() != MLKEM768_ENCAPS_KEY_LEN {
+        if let Some(post_quantum_half) = &exit.exit_mlkem768_pubkey {
+            if post_quantum_half.len() != FROZEN_POST_QUANTUM_HALF_LEN {
                 return Err(ChainV3Error::InconsistentSealKeys);
             }
-            let mut xwing = mlkem.clone();
-            xwing.extend_from_slice(&x25519);
+            let mut hybrid = post_quantum_half.clone();
+            hybrid.extend_from_slice(&classical);
             seal_keys.push(TypedKey {
-                id: KemSuite::XWing768.id(),
-                public_key: xwing,
+                id: KemSuite::FROZEN_HYBRID.id(),
+                public_key: hybrid,
             });
         }
         seal_keys.push(TypedKey {
-            id: KemSuite::Dhkem.id(),
-            public_key: x25519,
+            id: KemSuite::FROZEN_CLASSICAL.id(),
+            public_key: classical,
         });
         Ok(Self {
             node_id: relay.relay_id,
             identity_keys: vec![TypedKey {
-                id: SigAlg::Ed25519Legacy.id(),
+                id: SigAlg::FROZEN_FORMATS.id(),
                 public_key: relay.relay_ed25519_pubkey.to_vec(),
             }],
             seal_keys,
@@ -307,10 +324,10 @@ impl NodeDescriptorV3 {
     ///
     /// [`ChainV3Error::NoLegacyIdentity`] when the set holds no Ed25519 key
     /// of the right length.
-    pub fn legacy_identity(&self) -> Result<[u8; 32], ChainV3Error> {
+    pub fn legacy_identity(&self) -> Result<FrozenIdentityKey, ChainV3Error> {
         self.identity_keys
             .iter()
-            .find(|key| key.id == SigAlg::Ed25519Legacy.id())
+            .find(|key| key.id == SigAlg::FROZEN_FORMATS.id())
             .and_then(|key| key.public_key.as_slice().try_into().ok())
             .ok_or(ChainV3Error::NoLegacyIdentity)
     }
@@ -349,29 +366,29 @@ impl NodeDescriptorV3 {
             .map(|key| key.public_key.as_slice())
     }
 
-    /// The X25519 key and the optional ML-KEM key the `/v2` exit descriptor
-    /// carries for these seal keys.
+    /// The classical seal key and the optional post-quantum half the `/v2`
+    /// exit descriptor carries for these seal keys.
     ///
     /// # Errors
     ///
     /// [`ChainV3Error::InconsistentSealKeys`] when the node offers no
-    /// classical key, or the X25519 half of its X-Wing key is another key.
-    pub fn v2_seal_keys(&self) -> Result<([u8; 32], Option<Vec<u8>>), ChainV3Error> {
-        let x25519: [u8; 32] = self
-            .seal_key(KemSuite::Dhkem)
+    /// classical key, or the classical half of its hybrid key is another key.
+    pub fn v2_seal_keys(&self) -> Result<(FrozenClassicalSealKey, Option<Vec<u8>>), ChainV3Error> {
+        let classical: FrozenClassicalSealKey = self
+            .seal_key(KemSuite::FROZEN_CLASSICAL)
             .and_then(|key| key.try_into().ok())
             .ok_or(ChainV3Error::InconsistentSealKeys)?;
-        let mlkem = match self.seal_key(KemSuite::XWing768) {
+        let post_quantum_half = match self.seal_key(KemSuite::FROZEN_HYBRID) {
             None => None,
-            Some(xwing) => {
-                let (mlkem, tail) = xwing.split_at(MLKEM768_ENCAPS_KEY_LEN);
-                if tail != x25519 {
+            Some(hybrid) => {
+                let (post_quantum_half, tail) = hybrid.split_at(FROZEN_POST_QUANTUM_HALF_LEN);
+                if tail != classical {
                     return Err(ChainV3Error::InconsistentSealKeys);
                 }
-                Some(mlkem.to_vec())
+                Some(post_quantum_half.to_vec())
             }
         };
-        Ok((x25519, mlkem))
+        Ok((classical, post_quantum_half))
     }
 }
 
@@ -451,8 +468,8 @@ pub fn verify_operational_cert_v3(
     };
     for key in keys {
         match SigAlg::try_from(key.id) {
-            Ok(SigAlg::Ed25519Legacy) => {
-                let bytes: [u8; 32] = key
+            Ok(SigAlg::FROZEN_FORMATS) => {
+                let bytes: FrozenIdentityKey = key
                     .public_key
                     .as_slice()
                     .try_into()
@@ -473,14 +490,14 @@ pub fn verify_operational_cert_v3(
     Ok(set)
 }
 
-/// Sign `payload` with each signer and its 32 hedging bytes.
+/// Sign `payload` with each signer and its hedging bytes.
 ///
 /// # Errors
 ///
 /// [`ChainV3Error::Signing`] if a backend refuses.
 pub fn sign_v3_payload(
     payload: &[u8],
-    signers: &[(&SigningKey, [u8; 32])],
+    signers: &[(&SigningKey, Hedge)],
 ) -> Result<SignatureSet, ChainV3Error> {
     let mut set = SignatureSet::default();
     for (key, rnd) in signers {

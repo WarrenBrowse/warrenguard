@@ -75,6 +75,17 @@ impl KemSuite {
     /// decision taken here, by name.
     pub const DEFAULT_FLOOR: Self = Self::XWing768;
 
+    /// The suite of the classical seal key the frozen `/v1` and `/v2`
+    /// exit descriptors carry on its own. Frozen with those formats: it
+    /// names what they hold, never a choice a newer document makes.
+    pub const FROZEN_CLASSICAL: Self = Self::Dhkem;
+
+    /// The suite whose key the frozen `/v2` exit descriptor carries in two
+    /// fields: its post-quantum half beside the classical key of
+    /// [`Self::FROZEN_CLASSICAL`], which is the key's classical half.
+    /// Frozen with that format, as [`Self::FROZEN_CLASSICAL`] is.
+    pub const FROZEN_HYBRID: Self = Self::XWing768;
+
     /// Ids held for suites not implemented yet: refused by
     /// [`TryFrom<u16>`](KemSuite::try_from) and never reassigned.
     pub const RESERVED_IDS: [u16; 1] = [0x0003];
