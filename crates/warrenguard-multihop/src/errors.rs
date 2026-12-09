@@ -84,6 +84,15 @@ pub enum MultihopError {
         expected: usize,
     },
 
+    /// A post-quantum public key had the right length but failed the
+    /// acceptance check its standard requires (for ML-KEM, the FIPS 203
+    /// section 7.2 modulus check). Names the field only, never the key.
+    #[error("pq key rejected by its decoder: {field}")]
+    PqKeyRejected {
+        /// Which field was refused (`"mlkem768_ek"`).
+        field: &'static str,
+    },
+
     /// The X-Wing hybrid AEAD seal or open failed (per-packet key export or
     /// the ChaCha20-Poly1305 tag did not verify on the `/v2` datapath). The
     /// opaque analogue of [`Self::Hpke`] for the post-quantum session, kept

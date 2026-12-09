@@ -22,7 +22,7 @@ pq = ["rustls/aws_lc_rs"]
 # The in-band node identity proof `/v2` (`node_proof`): a node's identity key
 # set signs this connection's exported value (plan rules R16 and R17). Signed
 # once per connection, never per packet.
-node-proof = ["dep:warrenguard-suite", "dep:tokio"]
+node-proof = ["warrenguard-suite/signatures", "dep:tokio"]
 
 [dependencies]
 warrenguard-wire = { path = "../warrenguard-wire" }
@@ -40,7 +40,9 @@ x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 # ring is already rustls's backend here; named directly for its system RNG.
 ring = "0.17"
-warrenguard-suite = { path = "../warrenguard-suite", features = ["signatures"], optional = true }
+# The checked decoder of the client's ML-KEM key (src/kx.rs), the one the seal
+# calls too; `node-proof` adds the signature half.
+warrenguard-suite = { path = "../warrenguard-suite", features = ["pq-kem"] }
 tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]

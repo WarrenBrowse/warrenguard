@@ -25,7 +25,7 @@ test-helpers = []
 # wire structs that merely carry a signed ML-KEM key (the `/v2` exit
 # descriptor field and its signing payload) are NOT gated here: a
 # classical-only build must still parse and correctly reject a PQ descriptor.
-pq-hpke = ["dep:ml-kem", "dep:kem", "dep:sha3"]
+pq-hpke = ["dep:ml-kem", "dep:kem", "dep:sha3", "warrenguard-suite/pq-kem"]
 
 # The `/v3` directory chain (`directory_chain_v3`): signature sets over the
 # operational certificate and the node list. Verification runs at directory

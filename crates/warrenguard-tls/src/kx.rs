@@ -31,8 +31,7 @@
 use kem::Decapsulate;
 use ml_kem::kem::{DecapsulationKey, EncapsulationKey};
 use ml_kem::{
-    B32, Ciphertext, EncapsulateDeterministic, Encoded, EncodedSizeUser, KemCore, MlKem768,
-    MlKem768Params,
+    B32, Ciphertext, EncapsulateDeterministic, EncodedSizeUser, KemCore, MlKem768, MlKem768Params,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
@@ -228,18 +227,11 @@ impl X25519Secret {
     }
 }
 
-/// Parses the client's encapsulation key and runs the FIPS 203 section 7.2
-/// modulus check: every 12-bit coefficient must already be reduced mod q, which
-/// holds exactly when decoding then re-encoding returns the input bytes.
-/// ml-kem 0.2 reduces silently on decode, so the check is done here.
+/// Parses the client's encapsulation key through the engine's one checked
+/// decoder (FIPS 203 section 7.2), the one the post-quantum seal calls, so the
+/// group and the seal refuse the same bytes.
 fn checked_encapsulation_key(bytes: &[u8]) -> Result<EncapsulationKey<MlKem768Params>, Error> {
-    let encoded = Encoded::<EncapsulationKey<MlKem768Params>>::try_from(bytes)
-        .map_err(|_| INVALID_KEY_SHARE)?;
-    let key = EncapsulationKey::<MlKem768Params>::from_bytes(&encoded);
-    if key.as_bytes() != encoded {
-        return Err(INVALID_KEY_SHARE);
-    }
-    Ok(key)
+    warrenguard_suite::kem_key::checked_encapsulation_key(bytes).map_err(|_| INVALID_KEY_SHARE)
 }
 
 fn concat_secret(mlkem: &[u8], x25519: &[u8]) -> SharedSecret {

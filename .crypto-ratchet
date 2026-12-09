@@ -10,6 +10,7 @@ ratchet warrenguard algorithm-names 59 fixed-lengths 179
 owner   warrenguard/crates/warrenguard-suite/src/family.rs  suite registry (R1)
 owner   warrenguard/crates/warrenguard-suite/src/kem.rs  suite registry (R1)
 owner   warrenguard/crates/warrenguard-suite/src/lib.rs  suite registry (R1)
+owner   warrenguard/crates/warrenguard-suite/src/kem_key.rs  checked KEM key decoders (R1)
 owner   warrenguard/crates/warrenguard-suite/src/policy.rs  suite registry (R1)
 owner   warrenguard/crates/warrenguard-suite/src/sig.rs  suite registry (R1)
 owner   warrenguard/crates/warrenguard-suite/src/token.rs  suite registry (R1)

@@ -31,11 +31,11 @@
 use kem::Decapsulate;
 use ml_kem::kem::{DecapsulationKey, EncapsulationKey};
 use ml_kem::{
-    B32, Ciphertext, EncapsulateDeterministic, Encoded, EncodedSizeUser, KemCore, MlKem768,
-    MlKem768Params,
+    B32, Ciphertext, EncapsulateDeterministic, EncodedSizeUser, KemCore, MlKem768, MlKem768Params,
 };
 use sha3::digest::{ExtendableOutput, XofReader};
 use sha3::{Digest, Sha3_256, Shake256};
+use warrenguard_suite::kem_key::{EncapsulationKeyError, checked_encapsulation_key};
 use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -173,21 +173,24 @@ impl XWingRecipientPublicKey {
     /// # Errors
     ///
     /// [`MultihopError::PqKeyLength`] if the ML-KEM key is not
-    /// [`XWING_MLKEM_EK_LEN`] bytes.
+    /// [`XWING_MLKEM_EK_LEN`] bytes, [`MultihopError::PqKeyRejected`] if it
+    /// fails the FIPS 203 section 7.2 modulus check.
     pub fn from_descriptor_bytes(
         mlkem768_ek: &[u8],
         x25519_pubkey: &[u8; 32],
     ) -> Result<Self, MultihopError> {
-        let enc =
-            Encoded::<EncapsulationKey<MlKem768Params>>::try_from(mlkem768_ek).map_err(|_| {
-                MultihopError::PqKeyLength {
-                    field: "mlkem768_ek",
-                    got: mlkem768_ek.len(),
-                    expected: XWING_MLKEM_EK_LEN,
-                }
-            })?;
+        let ek_m = checked_encapsulation_key(mlkem768_ek).map_err(|e| match e {
+            EncapsulationKeyError::Length { got, expected } => MultihopError::PqKeyLength {
+                field: "mlkem768_ek",
+                got,
+                expected,
+            },
+            _ => MultihopError::PqKeyRejected {
+                field: "mlkem768_ek",
+            },
+        })?;
         Ok(Self {
-            ek_m: EncapsulationKey::<MlKem768Params>::from_bytes(&enc),
+            ek_m,
             pk_x: *x25519_pubkey,
         })
     }
@@ -607,6 +610,37 @@ mod tests {
             ss_exit.as_bytes(),
             "client (published key) and exit (derived secret) must agree on the hybrid secret"
         );
+    }
+
+    /// FIPS 203 section 7.2: an encapsulation key whose 12-bit coefficient is
+    /// not reduced mod q = 3329 is refused, as the TLS group refuses it. The
+    /// `ml-kem` crate reduces such a coefficient on decode and reports no
+    /// error, so a length check alone would seal to a different key than the
+    /// one the descriptor carries.
+    #[test]
+    fn a_seal_key_with_a_coefficient_at_or_above_q_is_refused() {
+        let (_sk, pk) = XWingRecipientSecretKey::from_ikm(b"unreduced-ikm", &[0x19u8; 32]);
+        let valid = pk.mlkem768_ek_bytes();
+        let pk_x = *pk.x25519_pubkey();
+        assert!(XWingRecipientPublicKey::from_descriptor_bytes(&valid, &pk_x).is_ok());
+
+        // Coefficient 0 is the low 12 bits of the first three bytes, little
+        // endian: byte 0 and the low nibble of byte 1.
+        for (low, high) in [(0x01u8, 0x0Du8), (0xFF, 0x0F)] {
+            let mut unreduced = valid.clone();
+            unreduced[0] = low;
+            unreduced[1] = (unreduced[1] & 0xF0) | high;
+            assert!(
+                matches!(
+                    XWingRecipientPublicKey::from_descriptor_bytes(&unreduced, &pk_x),
+                    Err(MultihopError::PqKeyRejected {
+                        field: "mlkem768_ek"
+                    })
+                ),
+                "coefficient {:#05x} must be refused",
+                u16::from(low) | (u16::from(high) << 8)
+            );
+        }
     }
 
     fn hex_lit(s: &str) -> [u8; 32] {

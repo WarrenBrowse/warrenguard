@@ -15,12 +15,16 @@
 //! The registries carry no cryptographic code. The `signatures` feature adds
 //! [`signature`]: the backends, the RFC 10073 composites, key derivation,
 //! signature sets and succession statements. A datapath crate leaves it off.
+//! The `pq-kem` feature adds [`kem_key`], the one checked decoder of a
+//! post-quantum encapsulation key.
 
 #![forbid(unsafe_code)]
 
 pub mod family;
 pub mod floor;
 pub mod kem;
+#[cfg(feature = "pq-kem")]
+pub mod kem_key;
 pub mod policy;
 #[cfg(feature = "session")]
 pub mod session;
