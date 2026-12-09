@@ -3233,9 +3233,14 @@ fn secondary_bind_addr(primary: std::net::SocketAddr) -> std::net::SocketAddr {
 fn dial_seal(target: &CircuitTarget, min_suite: KemSuite) -> Result<Option<&[u8]>, MultiHopError> {
     let key = target.exit_mlkem768_pubkey.as_deref();
     let offer = warrenguard_multihop::exit_seal_offer(key);
-    match SealFloor::compiled(min_suite)
-        .negotiate(warrenguard_multihop::SEALABLE_SUITES.iter().copied(), offer)
-    {
+    // This crate's own feature decides what it seals: in a workspace build
+    // another crate can turn on the engine's `pq-hpke` (feature unification)
+    // while this one is built without the X-Wing seal path.
+    let sealable = warrenguard_multihop::SEALABLE_SUITES
+        .iter()
+        .copied()
+        .filter(|suite| cfg!(feature = "pq-hpke") || *suite == KemSuite::Dhkem);
+    match SealFloor::compiled(min_suite).negotiate(sealable, offer) {
         None => Err(MultiHopError::PostQuantumUnavailable),
         Some(KemSuite::Dhkem) => Ok(None),
         Some(_) => Ok(key),
