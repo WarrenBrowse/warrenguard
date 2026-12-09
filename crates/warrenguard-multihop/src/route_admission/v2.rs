@@ -319,7 +319,9 @@ mod crypto {
         /// # Errors
         ///
         /// [`RouteSealError::ReservedKeyId`] for key id `0`,
-        /// [`RouteSealError::InvalidPublicKey`] for a key of another length.
+        /// [`RouteSealError::InvalidPublicKey`] for a key of another length,
+        /// or whose post-quantum half fails its decoder (FIPS 203 section
+        /// 7.2).
         pub fn new(key_id: u8, bytes: &[u8]) -> Result<Self, RouteSealError> {
             if key_id == 0 {
                 return Err(RouteSealError::ReservedKeyId);
@@ -671,6 +673,18 @@ mod tests {
         assert_eq!(
             RouteKemPublicKeyV2::new(0, &bytes).err(),
             Some(RouteSealError::ReservedKeyId)
+        );
+    }
+
+    #[test]
+    fn a_published_key_whose_post_quantum_half_fails_its_decoder_is_refused() {
+        let mut bytes = key().public_key().to_bytes();
+        // Coefficient 0 of the post-quantum half set to q = 3329.
+        bytes[0] = 0x01;
+        bytes[1] = (bytes[1] & 0xF0) | 0x0D;
+        assert_eq!(
+            RouteKemPublicKeyV2::new(1, &bytes).err(),
+            Some(RouteSealError::InvalidPublicKey)
         );
     }
 

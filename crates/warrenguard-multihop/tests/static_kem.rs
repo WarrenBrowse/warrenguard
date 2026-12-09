@@ -114,6 +114,19 @@ fn malformed_lengths_are_typed_refusals() {
 }
 
 #[test]
+fn a_public_key_that_fails_its_decoder_is_refused_as_rejected_not_as_a_length() {
+    let secret = StaticKemSecretKey::from_key_material(KemSuite::XWing768, &[3; 32]).expect("key");
+    let mut bytes = secret.public_key().to_bytes();
+    // Coefficient 0 of the post-quantum half set to q = 3329.
+    bytes[0] = 0x01;
+    bytes[1] = (bytes[1] & 0xF0) | 0x0D;
+    assert_eq!(
+        StaticKemPublicKey::decode(KemSuite::XWing768, &bytes).err(),
+        Some(StaticKemError::PublicKeyRejected)
+    );
+}
+
+#[test]
 fn the_classical_suite_is_not_offered_for_a_static_recipient() {
     assert_eq!(
         StaticKemSecretKey::from_key_material(KemSuite::Dhkem, &[3; 32]).err(),

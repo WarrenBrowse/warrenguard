@@ -17,6 +17,7 @@
 use zeroize::ZeroizeOnDrop;
 
 use crate::KemSuite;
+use crate::errors::MultihopError;
 use crate::xwing::{
     XWING_X25519_LEN, XWingCiphertext, XWingRecipientPublicKey, XWingRecipientSecretKey,
     xwing_decapsulate, xwing_encapsulate,
@@ -42,6 +43,10 @@ pub enum StaticKemError {
     /// A public key of another length than the suite's.
     #[error("public key has the wrong length for its suite")]
     PublicKeyLength,
+    /// A public key of the right length that fails its suite's decoder
+    /// (for ML-KEM, the FIPS 203 section 7.2 modulus check).
+    #[error("public key fails its suite's decoder")]
+    PublicKeyRejected,
     /// A ciphertext of another length than the suite's.
     #[error("ciphertext has the wrong length for its suite")]
     CiphertextLength,
@@ -92,7 +97,8 @@ impl StaticKemPublicKey {
     /// # Errors
     ///
     /// [`StaticKemError::UnsupportedSuite`] for a suite not offered here,
-    /// [`StaticKemError::PublicKeyLength`] for another length.
+    /// [`StaticKemError::PublicKeyLength`] for another length,
+    /// [`StaticKemError::PublicKeyRejected`] for a key its decoder refuses.
     pub fn decode(suite: KemSuite, bytes: &[u8]) -> Result<Self, StaticKemError> {
         require_offered(suite)?;
         if bytes.len() != suite.public_key_len() {
@@ -102,8 +108,11 @@ impl StaticKemPublicKey {
         let pk_x: [u8; 32] = pk_x
             .try_into()
             .map_err(|_| StaticKemError::PublicKeyLength)?;
-        let inner = XWingRecipientPublicKey::from_descriptor_bytes(ek_m, &pk_x)
-            .map_err(|_| StaticKemError::PublicKeyLength)?;
+        let inner =
+            XWingRecipientPublicKey::from_descriptor_bytes(ek_m, &pk_x).map_err(|e| match e {
+                MultihopError::PqKeyRejected { .. } => StaticKemError::PublicKeyRejected,
+                _ => StaticKemError::PublicKeyLength,
+            })?;
         Ok(Self { suite, inner })
     }
 
