@@ -11,7 +11,7 @@ use sha2::Digest;
 use subtle::ConstantTimeEq as _;
 use warrenguard_token::{
     AUTHENTICATOR_LEN, IssuerPublicKey, IssuerSecretKey, TOKEN_INPUT_LEN, TOKEN_LEN,
-    TOKEN_TYPE_BLIND_RSA, Token, TokenChallenge,
+    TOKEN_TYPE_BLIND_RSA, Token, TokenChallenge, TokenError, TokenSuite,
 };
 
 fn seeded() -> StdRng {
@@ -348,6 +348,56 @@ fn blind_sign_rejects_wrong_size_request() {
 #[test]
 fn token_type_constant_is_0x0002() {
     assert_eq!(TOKEN_TYPE_BLIND_RSA, 0x0002);
+}
+
+#[test]
+fn an_unknown_token_suite_is_refused_and_the_known_one_reads_its_modulus_from_the_registry() {
+    let spki = issuer().public_key().to_spki();
+    for refused in [0x0000, 0x0001, 0x0003, 0xffff] {
+        assert!(
+            matches!(
+                IssuerPublicKey::for_token_type(refused, &spki),
+                Err(TokenError::UnknownSuite)
+            ),
+            "token type {refused:#06x} names no suite of the registry"
+        );
+    }
+
+    let suite = TokenSuite::try_from(TOKEN_TYPE_BLIND_RSA).expect("the frozen type is registered");
+    let pk = IssuerPublicKey::for_token_type(suite.id(), &spki).expect("a key of the suite");
+    assert_eq!(pk.suite(), suite);
+    assert_eq!(pk.to_spki(), spki);
+    assert_eq!(AUTHENTICATOR_LEN, suite.authenticator_len());
+    assert_eq!(TOKEN_LEN, suite.token_len());
+
+    // Larger, since blind-rsa-signatures itself refuses a modulus under 2048
+    // bits: only the registry's size can refuse this key.
+    let larger = blind_rsa_signatures::KeyPairSha384PSSDeterministic::generate(
+        &mut seeded(),
+        suite.modulus_bits() + 1024,
+    )
+    .expect("keygen")
+    .pk
+    .to_spki()
+    .expect("spki");
+    assert!(
+        matches!(
+            IssuerPublicKey::for_token_type(suite.id(), &larger),
+            Err(TokenError::InvalidKey)
+        ),
+        "a modulus of another size than the registry's is not a key of the suite"
+    );
+}
+
+#[test]
+fn a_token_names_the_suite_its_type_is() {
+    let sk = issuer();
+    let pk = sk.public_key();
+    let token = mint(&sk, &pk, [12u8; 32], "api.warrenbrowse.com");
+    let bytes = token.serialize();
+    let on_the_wire = u16::from_be_bytes([bytes[0], bytes[1]]);
+    assert_eq!(TokenSuite::try_from(on_the_wire), Ok(token.suite()));
+    assert_eq!(token.suite(), pk.suite());
 }
 
 // ---- helpers --------------------------------------------------------------

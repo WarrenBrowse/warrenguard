@@ -15,6 +15,9 @@ pub enum Family {
     P384,
     /// Hash functions alone (SLH-DSA).
     HashFunctions,
+    /// Integer factorization (RSA, the blind signature of the anonymous
+    /// tokens).
+    IntegerFactorization,
     /// A fictitious post-quantum family of the agility drill (plan rule
     /// R10), in test builds only: no security claim.
     #[cfg(feature = "agility-drill")]
@@ -37,11 +40,12 @@ pub enum FamilyClass {
 
 impl Family {
     /// Every family this build knows.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Curve25519,
         Self::ModuleLattices,
         Self::P384,
         Self::HashFunctions,
+        Self::IntegerFactorization,
     ];
 
     /// The stable text id.
@@ -52,6 +56,7 @@ impl Family {
             Self::ModuleLattices => "module_lattices",
             Self::P384 => "p384",
             Self::HashFunctions => "hash_functions",
+            Self::IntegerFactorization => "integer_factorization",
             #[cfg(feature = "agility-drill")]
             Self::DrillPostQuantum => "drill_post_quantum",
             #[cfg(feature = "agility-drill")]
@@ -77,7 +82,7 @@ impl Family {
     #[must_use]
     pub const fn class(self) -> FamilyClass {
         match self {
-            Self::Curve25519 | Self::P384 => FamilyClass::Classical,
+            Self::Curve25519 | Self::P384 | Self::IntegerFactorization => FamilyClass::Classical,
             Self::ModuleLattices | Self::HashFunctions => FamilyClass::PostQuantum,
             #[cfg(feature = "agility-drill")]
             Self::DrillClassical => FamilyClass::Classical,
@@ -131,6 +136,7 @@ mod tests {
     fn the_curves_are_classical_and_lattices_and_hashes_are_not() {
         assert_eq!(Family::Curve25519.class(), FamilyClass::Classical);
         assert_eq!(Family::P384.class(), FamilyClass::Classical);
+        assert_eq!(Family::IntegerFactorization.class(), FamilyClass::Classical);
         assert_eq!(Family::ModuleLattices.class(), FamilyClass::PostQuantum);
         assert_eq!(Family::HashFunctions.class(), FamilyClass::PostQuantum);
     }

@@ -3,7 +3,8 @@
 //! This crate implements the generic Privacy Pass token machinery for
 //! **token type `0x0002`** (publicly verifiable, RFC 9578), whose issuance
 //! uses **RSABSSA-SHA384-PSS-Deterministic** blind RSA signatures (RFC 9474).
-//! It carries no Warren-specific policy: epochs, per-account quotas and
+//! The token type is a [`TokenSuite`] id, and the modulus size and every
+//! length are read from that registry. It carries no Warren-specific policy: epochs, per-account quotas and
 //! subscription checks are the deployer's business (the deployer's own
 //! issuer and verifier services). The point of the split is that the
 //! wire format and the cryptographic verification live here, once, and are
@@ -49,6 +50,9 @@ pub use token::{
     AUTHENTICATOR_LEN, CHALLENGE_DIGEST_LEN, NONCE_LEN, TOKEN_INPUT_LEN, TOKEN_KEY_ID_LEN,
     TOKEN_LEN, Token, TokenSerial,
 };
+/// The registry a token type and its modulus size are read from, re-exported
+/// so a consumer of the tokens needs no other dependency to name a suite.
+pub use warrenguard_suite::{TokenSuite, TokenSuiteError};
 
 /// Errors returned by the Privacy Pass token machinery.
 ///
@@ -67,9 +71,13 @@ pub enum TokenError {
     #[error("token wire encoding is malformed")]
     MalformedToken,
     /// An issuer key could not be parsed or serialized (bad DER/SPKI, or a
-    /// modulus outside the supported 2048..=4096-bit range).
+    /// modulus of another size than its token suite's).
     #[error("issuer key is invalid")]
     InvalidKey,
+    /// A token type names no suite of the `TokenSuite` registry this build
+    /// implements (unknown or reserved).
+    #[error("token type is not a known token suite")]
+    UnknownSuite,
     /// A blinded request or blind signature had the wrong size for the issuer
     /// modulus, or the blind-RSA operation failed.
     #[error("blind signature operation failed")]

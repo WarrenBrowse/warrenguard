@@ -1,12 +1,14 @@
 //! The `TokenChallenge` structure (RFC 9577 SS2.1) and its digest.
 
 use sha2::{Digest, Sha256};
+use warrenguard_suite::TokenSuite;
 
 use crate::TokenError;
 
 /// Privacy Pass token type for publicly-verifiable blind-RSA tokens
-/// (RFC 9578 SS8.2.1). This crate implements only this type.
-pub const TOKEN_TYPE_BLIND_RSA: u16 = 0x0002;
+/// (RFC 9578 SS8.2.1): the id of [`TokenSuite::ISSUED`], the one suite
+/// whose token layout this crate implements.
+pub const TOKEN_TYPE_BLIND_RSA: u16 = TokenSuite::ISSUED.id();
 
 /// A `TokenChallenge` (RFC 9577 SS2.1). It names the issuer and the redemption
 /// context that a token is bound to; its SHA-256 digest is embedded in every

@@ -2,6 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
+use warrenguard_suite::TokenSuite;
 
 use crate::{TokenError, challenge::TOKEN_TYPE_BLIND_RSA};
 
@@ -11,8 +12,9 @@ pub const NONCE_LEN: usize = 32;
 pub const CHALLENGE_DIGEST_LEN: usize = 32;
 /// Length of the issuer key id (SHA-256 of the SPKI).
 pub const TOKEN_KEY_ID_LEN: usize = 32;
-/// Length of the blind-RSA authenticator (2048-bit modulus = 256 bytes).
-pub const AUTHENTICATOR_LEN: usize = 256;
+/// Length of the blind-RSA authenticator: the modulus of
+/// [`TokenSuite::ISSUED`], read from the registry.
+pub const AUTHENTICATOR_LEN: usize = TokenSuite::ISSUED.authenticator_len();
 /// Length of the signed pre-image: `token_type || nonce || challenge_digest ||
 /// token_key_id`. This is the message the issuer blind-signs.
 pub const TOKEN_INPUT_LEN: usize = 2 + NONCE_LEN + CHALLENGE_DIGEST_LEN + TOKEN_KEY_ID_LEN;
@@ -123,10 +125,17 @@ impl Token {
         }
     }
 
-    /// The token type (always [`TOKEN_TYPE_BLIND_RSA`]).
+    /// The token type: the id of [`Token::suite`].
     #[must_use]
     pub fn token_type(&self) -> u16 {
-        TOKEN_TYPE_BLIND_RSA
+        self.suite().id()
+    }
+
+    /// The suite this token was minted under, the one whose layout
+    /// [`Token::parse`] reads.
+    #[must_use]
+    pub fn suite(&self) -> TokenSuite {
+        TokenSuite::ISSUED
     }
 
     /// The embedded challenge digest.

@@ -11,15 +11,15 @@ use rsa::traits::PublicKeyParts;
 use rsa::{BoxedUint, PublicKey};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use warrenguard_suite::TokenSuite;
 use zeroize::Zeroizing;
 
 use crate::TokenError;
-use crate::token::{AUTHENTICATOR_LEN, TOKEN_KEY_ID_LEN, Token};
+use crate::token::{TOKEN_KEY_ID_LEN, Token};
 
-/// Fixed RSA modulus for token type `0x0002`: 2048 bits (256-byte
-/// authenticator). The whole crate's fixed token length depends on this, so
-/// keys of any other size are rejected on load.
-const MODULUS_BITS: usize = 2048;
+/// The suite of a key read or generated without a token type: the frozen
+/// type `0x0002`, whose fixed token layout this crate implements.
+const FROZEN_SUITE: TokenSuite = TokenSuite::ISSUED;
 
 /// The issuer key id: `SHA-256(SubjectPublicKeyInfo)` with the RSASSA-PSS
 /// algorithm identifier (RFC 9578 SS8.2.1). Every token carries it so a
@@ -58,6 +58,7 @@ impl core::fmt::Debug for IssuerKeyId {
 #[derive(Clone)]
 pub struct IssuerPublicKey {
     pub(crate) inner: PublicKeySha384PSSDeterministic,
+    suite: TokenSuite,
     key_id: IssuerKeyId,
     spki: Vec<u8>,
 }
@@ -69,29 +70,59 @@ impl core::fmt::Debug for IssuerPublicKey {
 }
 
 impl IssuerPublicKey {
-    fn from_inner(inner: PublicKeySha384PSSDeterministic) -> Result<Self, TokenError> {
-        // Enforce the 2048-bit invariant the fixed token length rests on.
-        if inner.components().n().len() != AUTHENTICATOR_LEN {
+    fn from_inner(
+        suite: TokenSuite,
+        inner: PublicKeySha384PSSDeterministic,
+    ) -> Result<Self, TokenError> {
+        // The modulus is the suite's, read from the registry: the token
+        // length rests on it.
+        if inner.components().n().len() * 8 != suite.modulus_bits() {
             return Err(TokenError::InvalidKey);
         }
         let spki = inner.to_spki().map_err(|_| TokenError::InvalidKey)?;
         let key_id = IssuerKeyId(Sha256::digest(&spki).into());
         Ok(Self {
             inner,
+            suite,
             key_id,
             spki,
         })
     }
 
-    /// Parses a public key from its RSASSA-PSS `SubjectPublicKeyInfo` DER (the
-    /// form published in the issuer directory).
+    /// Parses a public key of the frozen token type `0x0002` from its
+    /// RSASSA-PSS `SubjectPublicKeyInfo` DER. A key read from a document that
+    /// names its token type goes through [`Self::for_token_type`].
     ///
     /// # Errors
-    /// [`TokenError::InvalidKey`] on malformed DER or a non-2048-bit modulus.
+    /// [`TokenError::InvalidKey`] on malformed DER or a modulus of another
+    /// size than the suite's.
     pub fn from_spki(spki: &[u8]) -> Result<Self, TokenError> {
+        Self::from_spki_of(FROZEN_SUITE, spki)
+    }
+
+    /// Parses a public key published under `token_type` (the `token_type` of
+    /// the issuer directory, a [`TokenSuite`] id): the type must name a suite
+    /// of the registry, and the modulus must be that suite's size.
+    ///
+    /// # Errors
+    /// [`TokenError::UnknownSuite`] when the type names no implemented suite;
+    /// [`TokenError::InvalidKey`] on malformed DER or a modulus of another
+    /// size than the suite's.
+    pub fn for_token_type(token_type: u16, spki: &[u8]) -> Result<Self, TokenError> {
+        let suite = TokenSuite::try_from(token_type).map_err(|_| TokenError::UnknownSuite)?;
+        Self::from_spki_of(suite, spki)
+    }
+
+    fn from_spki_of(suite: TokenSuite, spki: &[u8]) -> Result<Self, TokenError> {
         let inner =
             PublicKeySha384PSSDeterministic::from_spki(spki).map_err(|_| TokenError::InvalidKey)?;
-        Self::from_inner(inner)
+        Self::from_inner(suite, inner)
+    }
+
+    /// The suite this key signs tokens of; its id is the token type.
+    #[must_use]
+    pub fn suite(&self) -> TokenSuite {
+        self.suite
     }
 
     /// The RSASSA-PSS `SubjectPublicKeyInfo` DER for this key.
@@ -116,10 +147,10 @@ impl IssuerPublicKey {
     /// challenge digest.
     ///
     /// # Errors
-    /// [`TokenError::VerificationFailed`] if the key id mismatches or the
-    /// signature does not verify.
+    /// [`TokenError::VerificationFailed`] if the token is of another suite,
+    /// the key id mismatches or the signature does not verify.
     pub fn verify_token(&self, token: &Token) -> Result<(), TokenError> {
-        if !token.key_id_matches(self.key_id.as_bytes()) {
+        if token.suite() != self.suite || !token.key_id_matches(self.key_id.as_bytes()) {
             return Err(TokenError::VerificationFailed);
         }
         let sig = Signature(token.authenticator().to_vec());
@@ -164,13 +195,17 @@ impl core::fmt::Debug for IssuerSecretKey {
 }
 
 impl IssuerSecretKey {
-    fn from_inner(inner: SecretKeySha384PSSDeterministic) -> Result<Self, TokenError> {
+    fn from_inner(
+        suite: TokenSuite,
+        inner: SecretKeySha384PSSDeterministic,
+    ) -> Result<Self, TokenError> {
         let pk = inner.public_key().map_err(|_| TokenError::InvalidKey)?;
-        let public = IssuerPublicKey::from_inner(pk)?;
+        let public = IssuerPublicKey::from_inner(suite, pk)?;
         Ok(Self { inner, public })
     }
 
-    /// Generates a fresh 2048-bit issuer key.
+    /// Generates a fresh issuer key of the frozen token type `0x0002`, its
+    /// modulus size read from the registry.
     ///
     /// RSA keygen is expensive; do it once at issuer provisioning, persist the
     /// DER ([`IssuerSecretKey::to_der`]) and reload it.
@@ -178,19 +213,20 @@ impl IssuerSecretKey {
     /// # Errors
     /// [`TokenError::InvalidKey`] if keygen fails.
     pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Result<Self, TokenError> {
-        let kp = KeyPairSha384PSSDeterministic::generate(rng, MODULUS_BITS)
+        let kp = KeyPairSha384PSSDeterministic::generate(rng, FROZEN_SUITE.modulus_bits())
             .map_err(|_| TokenError::InvalidKey)?;
-        Self::from_inner(kp.sk)
+        Self::from_inner(FROZEN_SUITE, kp.sk)
     }
 
-    /// Loads a secret key from PKCS#8 DER.
+    /// Loads a secret key of the frozen token type `0x0002` from PKCS#8 DER.
     ///
     /// # Errors
-    /// [`TokenError::InvalidKey`] on malformed DER or a non-2048-bit modulus.
+    /// [`TokenError::InvalidKey`] on malformed DER or a modulus of another
+    /// size than the suite's.
     pub fn from_der(der: &[u8]) -> Result<Self, TokenError> {
         let inner =
             SecretKeySha384PSSDeterministic::from_der(der).map_err(|_| TokenError::InvalidKey)?;
-        Self::from_inner(inner)
+        Self::from_inner(FROZEN_SUITE, inner)
     }
 
     /// Exports the secret key as PKCS#8 DER, in a zeroizing buffer.
@@ -238,7 +274,7 @@ impl IssuerSecretKey {
         rng: &mut R,
         blinded_request: &[u8],
     ) -> Result<Vec<u8>, TokenError> {
-        if blinded_request.len() != AUTHENTICATOR_LEN {
+        if blinded_request.len() != self.public.suite.authenticator_len() {
             return Err(TokenError::BlindOperation);
         }
         let sig: BlindSignature = self
@@ -281,6 +317,7 @@ impl IssuerSecretKey {
 mod tests {
     use super::*;
     use crate::TokenChallenge;
+    use crate::token::AUTHENTICATOR_LEN;
     use rand::rngs::StdRng;
     use rand::{SeedableRng, TryRng};
 

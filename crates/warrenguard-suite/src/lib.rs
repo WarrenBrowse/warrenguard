@@ -3,12 +3,13 @@
 //! Every format that names an algorithm names it by a `u16` id from one of the
 //! registries here, so a new algorithm is a new id rather than a new format,
 //! and every implementation (this engine, the sibling-language SDKs) agrees on
-//! the numbers through the frozen vectors `vectors/kem_suite_v1.json` and
-//! `vectors/sig_suite_v1.json`.
+//! the numbers through the frozen vectors `vectors/kem_suite_v1.json`,
+//! `vectors/sig_suite_v1.json` and `vectors/token_suite_v1.json`.
 //!
 //! One module per registry: the key-encapsulation suites ([`kem`]), the
-//! signature suites ([`sig`]) and the policies over them ([`policy`]), and the
-//! primitive families they rest on ([`family`]). A consumer reads every length
+//! signature suites ([`sig`]) and the policies over them ([`policy`]), the
+//! anonymous-token suites ([`token`]), and the primitive families they rest
+//! on ([`family`]). A consumer reads every length
 //! from the registry and never writes one as a constant.
 //!
 //! The registries carry no cryptographic code. The `signatures` feature adds
@@ -25,8 +26,10 @@ pub mod session;
 pub mod sig;
 #[cfg(feature = "signatures")]
 pub mod signature;
+pub mod token;
 
 pub use family::{Family, FamilyClass};
 pub use kem::{KemSuite, KemSuiteError};
 pub use policy::{Narrowing, PolicyError, PolicyRow, Requirement, SigPolicy};
 pub use sig::{SigAlg, SigAlgError};
+pub use token::{TokenSuite, TokenSuiteError};

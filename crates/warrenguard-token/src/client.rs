@@ -89,7 +89,7 @@ impl IssuerPublicKey {
         state: ClientState,
         blind_signature: &[u8],
     ) -> Result<Token, TokenError> {
-        if blind_signature.len() != AUTHENTICATOR_LEN {
+        if blind_signature.len() != self.suite().authenticator_len() {
             return Err(TokenError::BlindOperation);
         }
         let token_input =

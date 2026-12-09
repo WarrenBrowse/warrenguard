@@ -4114,6 +4114,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "thiserror",
+ "warrenguard-suite",
  "zeroize",
 ]
 
