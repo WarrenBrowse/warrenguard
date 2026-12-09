@@ -722,8 +722,10 @@ fn hybrid_only_any_cert_client(alpn: &[u8]) -> ClientConfig {
 fn live_exit_tcp_negotiates_the_hybrid_with_a_hybrid_only_client() {
     use std::net::TcpStream;
 
+    // The exit's carrier acceptor offers `http/1.1` alone and refuses a
+    // client that lists only `h2` with `no_application_protocol`.
     let mut conn = ClientConnection::new(
-        Arc::new(hybrid_only_any_cert_client(b"h2")),
+        Arc::new(hybrid_only_any_cert_client(b"http/1.1")),
         ServerName::try_from(COVER_NAME).expect("server name"),
     )
     .expect("client conn");
