@@ -1,9 +1,11 @@
-# Post-quantum TLS key exchange on exits (`X25519MLKEM768`)
+# Post-quantum TLS key exchange (`X25519MLKEM768`)
 
-Status (2026-12-05): the engine provides a pure-Rust `X25519MLKEM768` group and
-an exit server provider that accepts it. No exit uses it until its binary passes
-`exit_server_crypto_provider()` to its TLS server builders; clients are
-unchanged and still offer only classical groups.
+Status (2026-12-08): the engine provides a pure-Rust `X25519MLKEM768` group, an
+exit server provider that accepts it (exits pass it to their TLS servers since
+warren-core `de096eba`), and, since this revision, a client list that offers it
+first: every engine client built on `default_crypto_provider()` sends the hybrid
+key share beside an `X25519` one. A client can require the hybrid with
+`KxFloor::Hybrid`, off by default (section "Clients").
 
 ## Why
 
@@ -55,8 +57,8 @@ in-flight client state has no `Debug` implementation.
 
 The group also implements `hybrid_component`, so a client that lists it before
 `X25519` sends both key shares (as Chrome does) and completes with the classical
-one when the server picks `X25519`. No client provider in the engine lists it
-today.
+one when the server picks `X25519`. The engine's client list does exactly that
+(section "Clients").
 
 ## The exit provider
 
@@ -91,10 +93,124 @@ been benchmarked yet. The test
 `client_order_decides_when_the_client_lists_x25519_before_the_hybrid` pins that
 rule so a rustls change to it is noticed.
 
-Do not hand this provider to a client: it would offer the 1216-byte hybrid key
-share first, which changes the ClientHello size and its fingerprint inputs.
-Clients keep `default_crypto_provider()` until that change is made on purpose,
-with the JA4 test (`crates/warrenguard-tls/tests/ja4_fingerprint.rs`) re-run.
+Clients take `default_crypto_provider()`, whose list is shorter (section
+"Clients"). The relay's inbound server and the `warrenguard serve` multi-hop
+endpoint take this provider too, so they keep every classical group they
+accepted before and add the hybrid.
+
+## Clients
+
+```rust
+warrenguard_tls::default_crypto_provider() // ring, CLIENT_KX_GROUPS
+warrenguard_tls::CLIENT_KX_GROUPS          // [X25519MLKEM768, X25519]
+warrenguard_tls::pq_crypto_provider()      // feature `pq`: same list, aws-lc-rs
+```
+
+Every engine client builds its rustls config from `default_crypto_provider()`:
+the QUIC dial to the entry relay (RPK and X.509 modes), the outer cover TLS of
+the TCP carrier, the relay's dial to an exit, the MASQUE client. The list is
+pinned in code (rustls 0.23.48 would otherwise put `secp384r1` first) and the
+`pq` provider takes the same list from aws-lc-rs; the test
+`kx_list_is_identical_under_both_providers` (run in CI with `--features pq`)
+holds them equal.
+
+On the wire, read back from a captured Initial
+(`client_hello_offers_hybrid_then_x25519`): `supported_groups` is
+`[0x11ec, 0x001d]` and `key_share` carries a 1216-byte hybrid share then a
+32-byte `X25519` share, the `X25519` half of the hybrid one sent again on its own
+(rustls `hybrid_component`), the shape Chrome sends since version 131. An exit
+that accepts the hybrid takes it in one round trip; an exit built before it
+takes the `X25519` share, also in one round trip, at the security every client
+had before.
+
+### Fingerprint
+
+`crates/warrenguard-tls/tests/ja4_fingerprint.rs` stays green with both pinned
+strings unchanged (RPK `q13d0312h3_55b375c5d22e_28e663e2d6d5`, WebPKI
+`q13d0311h3_55b375c5d22e_387675cfb458`), run on 2026-12-08: JA4 hashes cipher
+suites, extension types and signature algorithms, and the change adds no
+extension. What changes is the ClientHello length, which now spans two Initial
+datagrams on its own, as a browser's does. The forced Initial fragmentation
+still splits it validly (`initial_still_splits_with_the_hybrid_key_share` in
+`warrenguard-relay`): the first Initial carries at most the 64-byte first
+fragment and no SNI, every datagram decrypts, and the flight reassembles into
+the ClientHello with both key shares.
+
+### The floor
+
+```rust
+warrenguard_tls::KxFloor            // Classical (default) | Hybrid
+warrenguard_tls::negotiated_kx_group(&quinn::Connection) -> Option<NamedGroup>
+warrenguard_tls::enforce_kx_floor(&quinn::Connection, KxFloor) // for a client that dials QUIC itself
+SupervisorConfig::min_tls_kx        // warrenguard-transport
+MultiHopClient::tls_kx_group()      // the group of a live session, for a status line
+```
+
+A rustls server follows the client's group order, so an exit cannot impose the
+hybrid; the client is the one place it can be required. After every dial the
+supervisor reads the group the handshake settled on (QUIC exposes it through
+the warren-quinn fork's `HandshakeData::negotiated_key_exchange_group`, fork
+delta 12, readable in every build since `v0.11.19-fork.19`). Under
+`KxFloor::Hybrid` a connection that settled on a classical group is closed by
+the client before anything is sent over it, and the dial fails with
+`MultiHopError::TlsKeyExchangeBelowFloor`, whose verdict is
+`Fatal(FatalCause::ExitUpdateRequired)`: a custom exit, whose build its owner
+chooses, is refused with a reason the app renders as an update of that exit.
+
+The floor is a retirement step: it is set per environment by the consumer, once
+the exits' handshake counter shows every exit of that environment negotiating
+the hybrid. `KxFloor::default()` is `Classical` and admits any group. The
+refusal ends the run at the first node instead of reselecting: with the floor
+on, every fleet node already negotiates the hybrid, so the node that does not
+is a custom exit, and no other target stands in for it. A bonded secondary
+dial does not retry it either.
+
+There is no key-exchange fallback on the tunnel. A handshake that fails with
+the hybrid offered falls down the transport ladder (QUIC, then the TCP
+carrier), and the carrier's cover TLS offers the same list
+(`the_carrier_offers_the_same_key_exchange_as_the_quic_dial`); nothing redials
+with a classical-only offer.
+
+### HTTPS builders
+
+```rust
+warrenguard_tls::https_client_config(roots, alpns)             // a server Warren runs
+warrenguard_tls::third_party_https_client_config(roots, alpns) // a third party's server
+```
+
+A list is set by who holds the other end. `https_client_config` is for the API
+and its fallback hosts: TLS 1.3, `CLIENT_KX_GROUPS`, no session resumption (a
+ticket would let a server link a client's connections across time and
+addresses), SNI on (a caller dialing without it sets `enable_sni` on the
+result). `third_party_https_client_config` is for a tax authority, a VAT
+registry or a payment provider: the hybrid, then `secp384r1`, `X25519` and
+`secp256r1` (`THIRD_PARTY_KX_GROUPS`), the protocol versions the rustls build
+supports, resumption at the rustls default. Tests: `tests/https_builders.rs`
+(a local server with the Warren edges' set negotiates the hybrid, a server
+limited to the NIST curves is reached by the third-party builder with
+`secp384r1` and refused by the Warren one).
+
+### Cost
+
+Measured in process on 2026-12-09 (Apple Silicon, release build,
+`tests/handshake_cost.rs`, run with `--release -- --ignored --nocapture`). The
+server is `exit_server_crypto_provider()` in both rows; "before" is a client on
+the ring default list (`X25519`, `secp256r1`, `secp384r1`), "after" is
+`default_crypto_provider()`.
+
+| | before | after |
+|---|---|---|
+| ClientHello record | 233 B | 1451 B |
+| first QUIC flight | 1 datagram, 1200 B | 2 datagrams, 2400 B |
+| in-memory TLS 1.3 handshake, both sides, median of 400 | 234 us | 399 us |
+| loopback QUIC handshake, median of 60 | 0.91 ms | 1.51 ms |
+
+The hybrid costs about 0.17 ms of CPU per handshake for both ends together
+and one more Initial datagram. It changes the handshake only: the cipher
+suites, and so the packet protection of every datagram after it, are the ring
+defaults they were, so the data plane is unchanged. The test asserts the
+ClientHello grows by at least the 1184-byte ML-KEM key, so a list that silently
+lost the hybrid fails it.
 
 ## Verification
 
@@ -111,7 +227,15 @@ only:
   point;
 - an `#[ignore]`d live test: a client offering only this group completes a
   handshake with `api.beta.warrenbrowse.com:443` (Caddy, Go `crypto/tls`), or
-  the host named by `WARRENGUARD_PQ_TLS_LIVE_HOST`. Passed on 2026-12-05.
+  the host named by `WARRENGUARD_PQ_TLS_LIVE_HOST`. Passed on 2026-12-05;
+- two `#[ignore]`d live tests against an exit by address
+  (`WARRENGUARD_PQ_TLS_LIVE_EXIT=ip:port`, required), over TCP and over QUIC,
+  with a client offering only the hybrid and reading the negotiated group
+  back: `live_exit_tcp_negotiates_the_hybrid_with_a_hybrid_only_client` and
+  `live_exit_quic_negotiates_the_hybrid_with_a_hybrid_only_client`. Both
+  passed on 2026-12-09 against two staging exits, and the api.beta test passed
+  the same day. The TCP test offers `http/1.1`, the one ALPN the exit's
+  carrier acceptor serves.
 
 Measured by hand on 2026-12-05: OpenSSL 4.1.0 `s_client -tls1_3 -groups
 X25519MLKEM768` (and `X25519MLKEM768:X25519`) negotiates `X25519MLKEM768`
