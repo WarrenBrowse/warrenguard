@@ -43,6 +43,7 @@ use warrenguard_tls::KxFloor;
 use warrenguard_wire::SessionToken;
 
 use crate::bundle::{MAX_BONDED_CONNECTIONS, MultiHopBundle};
+use crate::client_floors::SharedClientFloors;
 use crate::ip_assign::{IpAssignChannel, IpAssignSpec};
 use crate::node_identity::NodeIdentities;
 use warrenguard_transport_core::{
@@ -508,9 +509,26 @@ pub struct SupervisorConfig {
     /// the one node that does not is a custom exit, and no other target can
     /// stand in for it.
     pub min_tls_kx: KxFloor,
+    /// Floors raised at run time by verified signed documents, read on every
+    /// dial: a dial seals and settles its key exchange at the higher of
+    /// [`Self::min_suite`] and the shared seal floor, and of
+    /// [`Self::min_tls_kx`] and the shared key-exchange floor, so a raise
+    /// applied while the supervisor runs reaches its next dial, primary,
+    /// bonded secondary or overlap redial. `None` dials at the two fields
+    /// alone.
+    pub signed_floors: Option<SharedClientFloors>,
 }
 
 impl SupervisorConfig {
+    /// The seal floor and the key-exchange floor a dial starts now: each
+    /// field raised by [`Self::signed_floors`] where it holds a higher floor.
+    #[must_use]
+    pub fn dial_floors(&self) -> (KemSuite, KxFloor) {
+        let floors = crate::ClientFloors::compiled(self.min_suite, self.min_tls_kx)
+            .raised_by(self.signed_floors.as_ref());
+        (floors.seal(), floors.tls_kx())
+    }
+
     /// The time a dated setup request carries now.
     fn setup_unix_secs(&self) -> u64 {
         self.setup_clock
@@ -1923,7 +1941,8 @@ impl MultiHopSupervisor {
         target: &CircuitTarget,
         bind_addr: std::net::SocketAddr,
     ) -> Result<MultiHopClient, MultiHopError> {
-        let pq_seal_key = dial_seal(target, config.min_suite)?;
+        let (min_suite, min_tls_kx) = config.dial_floors();
+        let pq_seal_key = dial_seal(target, min_suite)?;
         // Without the `pq-hpke` feature the target offers no ML-KEM key to seal with.
         #[cfg(not(feature = "pq-hpke"))]
         debug_assert!(pq_seal_key.is_none());
@@ -1935,7 +1954,7 @@ impl MultiHopSupervisor {
                     target.exit_id,
                     &target.exit_x25519_multihop_pubkey,
                     Some(mlkem768_ek),
-                    config.min_suite,
+                    min_suite,
                     &config.operational_pubkey,
                     &config.client_signing,
                     bind_addr,
@@ -1948,7 +1967,7 @@ impl MultiHopSupervisor {
         };
         #[cfg(not(feature = "pq-hpke"))]
         let client = Self::dial_classical_seal(config, target, bind_addr).await?;
-        client.enforce_tls_kx_floor(config.min_tls_kx)?;
+        client.enforce_tls_kx_floor(min_tls_kx)?;
         Ok(identities.bind(client, &target.relay.relay_id))
     }
 
@@ -3521,6 +3540,7 @@ mod tests {
             setup_clock: None,
             min_suite: KemSuite::Dhkem,
             min_tls_kx: KxFloor::Classical,
+            signed_floors: None,
         }
     }
 
@@ -4369,6 +4389,7 @@ mod run_tests {
             setup_clock: None,
             min_suite: KemSuite::Dhkem,
             min_tls_kx: KxFloor::Classical,
+            signed_floors: None,
         }
     }
 
@@ -5167,6 +5188,107 @@ mod run_tests {
         assert!(
             exit.setup_requests.lock().is_empty(),
             "nothing is sent over a connection below the floor"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_signed_key_exchange_floor_raise_reaches_the_next_dial_and_a_later_drop_does_not() {
+        let operational_key = SigningKey::from_bytes(&[0x5A; 32]);
+        let exit =
+            spawn_classical_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x5B; 16]));
+        let floors = SharedClientFloors::new(crate::ClientFloors::compiled(
+            KemSuite::Dhkem,
+            KxFloor::Classical,
+        ));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        config.signed_floors = Some(floors.clone());
+        let target = circuit_to(&exit, exit.relay.relay_id, &operational_key);
+        let identities = NodeIdentities::default();
+        let dial =
+            || MultiHopSupervisor::dial_target(&config, &identities, &target, config.bind_addr);
+
+        dial()
+            .await
+            .expect("before any signed floor a classical exit is dialed");
+
+        assert!(floors.apply_signed(None, Some("hybrid")).raised());
+        let Err(refused) = dial().await else {
+            panic!("the raise reaches the next dial of the same configuration");
+        };
+        assert!(
+            matches!(refused, MultiHopError::TlsKeyExchangeBelowFloor),
+            "got {refused:?}"
+        );
+
+        assert!(!floors.apply_signed(None, Some("classical")).raised());
+        let Err(still_refused) = dial().await else {
+            panic!("a later document naming the classical floor lowers nothing");
+        };
+        assert!(
+            matches!(still_refused, MultiHopError::TlsKeyExchangeBelowFloor),
+            "got {still_refused:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_signed_seal_floor_raise_refuses_the_next_dial_to_an_exit_below_it() {
+        let operational_key = SigningKey::from_bytes(&[0x5E; 32]);
+        let exit = spawn_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x5F; 16]));
+        let floors = SharedClientFloors::new(crate::ClientFloors::compiled(
+            KemSuite::Dhkem,
+            KxFloor::Classical,
+        ));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        config.signed_floors = Some(floors.clone());
+        // The target publishes no post-quantum seal key.
+        let target = circuit_to(&exit, exit.relay.relay_id, &operational_key);
+
+        assert!(
+            floors
+                .apply_signed(Some(KemSuite::XWing768.id()), None)
+                .raised()
+        );
+        let Err(refused) = MultiHopSupervisor::dial_target(
+            &config,
+            &NodeIdentities::default(),
+            &target,
+            config.bind_addr,
+        )
+        .await
+        else {
+            panic!("an exit offering only the classical seal is below the raised floor");
+        };
+        assert!(
+            matches!(refused, MultiHopError::PostQuantumUnavailable),
+            "got {refused:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_signed_floor_below_the_configured_one_never_lowers_a_dial() {
+        let operational_key = SigningKey::from_bytes(&[0x5C; 32]);
+        let exit =
+            spawn_classical_fake_multihop_exit(&operational_key, ExitId::from_bytes([0x5D; 16]));
+        let mut config = config_with_fake_exit(&exit, &operational_key);
+        config.min_tls_kx = KxFloor::Hybrid;
+        config.signed_floors = Some(SharedClientFloors::new(crate::ClientFloors::compiled(
+            KemSuite::Dhkem,
+            KxFloor::Classical,
+        )));
+        let target = circuit_to(&exit, exit.relay.relay_id, &operational_key);
+        let Err(refused) = MultiHopSupervisor::dial_target(
+            &config,
+            &NodeIdentities::default(),
+            &target,
+            config.bind_addr,
+        )
+        .await
+        else {
+            panic!("the configured floor holds under a lower shared one");
+        };
+        assert!(
+            matches!(refused, MultiHopError::TlsKeyExchangeBelowFloor),
+            "got {refused:?}"
         );
     }
 
@@ -7929,6 +8051,7 @@ mod route_run_tests {
             setup_clock: None,
             min_suite: KemSuite::Dhkem,
             min_tls_kx: KxFloor::Classical,
+            signed_floors: None,
         }
     }
 

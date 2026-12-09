@@ -4137,6 +4137,8 @@ dependencies = [
  "rand_core 0.9.5",
  "rcgen",
  "rustls",
+ "serde",
+ "serde_json",
  "socket2",
  "thiserror",
  "tokio",

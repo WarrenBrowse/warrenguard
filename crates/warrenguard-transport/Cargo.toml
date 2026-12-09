@@ -110,6 +110,9 @@ ed25519-dalek = { workspace = true }
 rcgen = { workspace = true }
 # Captures the level of what a pump logs, for the tests that bound log volume.
 tracing-subscriber = { workspace = true }
+# Reads the shared golden vectors (tests/client_floor_vectors.rs).
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 # Resolve the loopback interface index (safe wrapper, no `unsafe`, which this
 # crate forbids) to drive the real IP_BOUND_IF carrier-bypass dial test on macOS.

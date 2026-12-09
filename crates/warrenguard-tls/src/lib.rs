@@ -130,7 +130,14 @@ pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// the only place the hybrid can be required. Requiring it is a retirement
 /// step, switched on per environment once every exit negotiates the hybrid,
 /// so the default admits any group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// A client's floor starts at a compiled value and only ever rises, as the
+/// seal floor does (`warrenguard_suite::SealFloor`): [`KxFloor::raise`] for a
+/// runtime setting, [`KxFloor::raise_signed`] for the floor a verified signed
+/// document names. A value at or below the floor is ignored, so an old signed
+/// statement replayed after a raise lowers nothing. The order of the variants
+/// is the order of strength.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[non_exhaustive]
 pub enum KxFloor {
     /// Any group the client offered is accepted (the default).
@@ -141,7 +148,71 @@ pub enum KxFloor {
     Hybrid,
 }
 
+/// What raising a [`KxFloor`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KxFloorChange {
+    /// The floor rose from `from` to `to`.
+    Raised {
+        /// The floor before.
+        from: KxFloor,
+        /// The floor now.
+        to: KxFloor,
+    },
+    /// The value was at or below the floor and was ignored.
+    Kept,
+}
+
+/// A signed document named a key-exchange floor this build does not know.
+/// The floor is unchanged: a build that cannot read a stronger floor is an
+/// outdated build, never one that falls back to a weaker floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("a signed document names a TLS key exchange floor this build does not know")]
+pub struct UnknownKxFloor;
+
 impl KxFloor {
+    /// Every floor, weakest first.
+    pub const ALL: [Self; 2] = [Self::Classical, Self::Hybrid];
+
+    /// The name a signed document carries for this floor.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Classical => "classical",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    /// The floor a signed document names, matched exactly.
+    ///
+    /// # Errors
+    /// [`UnknownKxFloor`] for any other name.
+    pub fn from_name(name: &str) -> Result<Self, UnknownKxFloor> {
+        Self::ALL
+            .into_iter()
+            .find(|floor| floor.name() == name)
+            .ok_or(UnknownKxFloor)
+    }
+
+    /// Raise the floor to `to`, from a runtime setting; a value at or below
+    /// the floor is ignored.
+    pub fn raise(&mut self, to: Self) -> KxFloorChange {
+        if to <= *self {
+            return KxFloorChange::Kept;
+        }
+        let from = core::mem::replace(self, to);
+        KxFloorChange::Raised { from, to }
+    }
+
+    /// Raise the floor to the one a verified signed document names; a floor
+    /// at or below the current one is ignored.
+    ///
+    /// # Errors
+    /// [`UnknownKxFloor`] for a name this build does not know; the floor is
+    /// unchanged.
+    pub fn raise_signed(&mut self, name: &str) -> Result<KxFloorChange, UnknownKxFloor> {
+        Ok(self.raise(Self::from_name(name)?))
+    }
     /// Whether a connection that negotiated `group` meets this floor. `None`
     /// (no key exchange completed, which never holds on an established TLS
     /// 1.3 connection) meets only the classical floor.
@@ -633,6 +704,59 @@ mod tests {
         ] {
             assert!(!KxFloor::Hybrid.admits(group), "{group:?}");
         }
+    }
+
+    #[test]
+    fn a_signed_floor_raise_is_applied_and_a_signed_floor_drop_is_ignored() {
+        let mut floor = KxFloor::Classical;
+
+        assert_eq!(
+            floor.raise_signed("hybrid"),
+            Ok(KxFloorChange::Raised {
+                from: KxFloor::Classical,
+                to: KxFloor::Hybrid
+            })
+        );
+        assert_eq!(floor, KxFloor::Hybrid);
+
+        assert_eq!(
+            floor.raise_signed("classical"),
+            Ok(KxFloorChange::Kept),
+            "a signed statement naming a lower floor, an old one replayed, lowers nothing"
+        );
+        assert_eq!(
+            floor.raise_signed("hybrid"),
+            Ok(KxFloorChange::Kept),
+            "the floor already held is no change"
+        );
+        assert_eq!(floor, KxFloor::Hybrid);
+        assert!(!floor.admits(Some(rustls::NamedGroup::X25519)));
+    }
+
+    #[test]
+    fn a_signed_floor_naming_an_unknown_key_exchange_is_refused_and_keeps_the_floor() {
+        let mut floor = KxFloor::Classical;
+        for name in ["", "Hybrid", "HYBRID", "hybrid ", "pq", "1"] {
+            assert_eq!(floor.raise_signed(name), Err(UnknownKxFloor), "{name:?}");
+        }
+        assert_eq!(floor, KxFloor::Classical);
+    }
+
+    #[test]
+    fn a_setting_raises_the_key_exchange_floor_and_never_lowers_it() {
+        let mut floor = KxFloor::Hybrid;
+        assert_eq!(floor.raise(KxFloor::Classical), KxFloorChange::Kept);
+        assert_eq!(floor.raise(KxFloor::Hybrid), KxFloorChange::Kept);
+        assert_eq!(floor, KxFloor::Hybrid);
+    }
+
+    #[test]
+    fn every_key_exchange_floor_round_trips_through_its_signed_name() {
+        for floor in KxFloor::ALL {
+            assert_eq!(KxFloor::from_name(floor.name()), Ok(floor));
+        }
+        assert_eq!(KxFloor::Classical.name(), "classical");
+        assert_eq!(KxFloor::Hybrid.name(), "hybrid");
     }
 
     #[test]

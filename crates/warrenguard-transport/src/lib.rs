@@ -12,6 +12,9 @@ pub mod bundle;
 // transport-agnostic scheduler plus a TUN-routed datapath probe, so every
 // client detects "QUIC alive but exit forwards nothing" with the same debounce
 // and escalation semantics instead of reimplementing them.
+// The seal and key-exchange floors a client dials under, raised by signed
+// documents and read on every dial.
+mod client_floors;
 // Single home of the client drain-reaction anti-stampede policy (ADR 36):
 // the advisory type plus the jitter/cooldown/avoid-TTL decisions every client
 // tier consumes instead of re-deciding its own constants.
@@ -72,6 +75,7 @@ pub mod udp_hostility;
 
 #[cfg(target_os = "android")]
 pub use android_tun::AndroidTun;
+pub use client_floors::{ClientFloors, SharedClientFloors, SignedFloorOutcome};
 pub use dial_target::reachable_entries;
 #[cfg(target_os = "ios")]
 pub use ios_tun::IosTun;
@@ -82,10 +86,10 @@ pub use node_identity::{NodeIdentities, NodeIdentity};
 pub use real_tun::RealTun;
 // The seal floor of `SupervisorConfig::min_suite`, re-exported so a consumer
 // setting it does not reach into `warrenguard-multihop`.
-pub use warrenguard_multihop::{FloorChange, KemSuite, SealFloor};
+pub use warrenguard_multihop::{FloorChange, KemSuite, KemSuiteError, SealFloor};
 // The key-exchange floor of `SupervisorConfig::min_tls_kx`, re-exported so a
 // consumer setting it does not reach into `warrenguard-tls`.
-pub use warrenguard_tls::KxFloor;
+pub use warrenguard_tls::{KxFloor, KxFloorChange, UnknownKxFloor};
 // The engine's supervisor-facing reconnect verdict, re-exported so a consumer
 // naming it through the transport crate does not reach into `warrenguard-wire`.
 pub use warrenguard_wire::{FatalCause, Retryability};
