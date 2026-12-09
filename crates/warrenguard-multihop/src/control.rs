@@ -61,6 +61,11 @@ pub const CONTROL_VERSION_V3: u8 = 0x03;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ControlError {
+    /// A route anchor registration that would need more than
+    /// [`ROUTE_ANCHOR_MAX_PARTS`] parts.
+    #[error("route anchor registration too large for {ROUTE_ANCHOR_MAX_PARTS} parts")]
+    TooManyParts,
+
     /// The plaintext started with [`CONTROL_FIRST_BYTE`] but was shorter
     /// than the 2-byte header (marker + version). Treated as malformed
     /// since a legitimate sender always emits at least these two bytes.
@@ -540,6 +545,140 @@ pub enum WarrenControlMessage {
         /// The new epoch, one above the epoch of the frame carrying this.
         new_epoch: u32,
     },
+
+    /// Client -> exit, setup stream (discriminant 22). An
+    /// [`Self::IpRequestRouteDated`] whose locator is sealed under route
+    /// admission `v2` ([`crate::route_admission::SealedToApiV2`]), the same
+    /// fields in the same order. An exit that predates it decodes nothing
+    /// and answers the plain [`Self::Rejected`], which a client reads as an
+    /// exit without route admission.
+    IpRequestRouteV2Dated {
+        /// As [`Self::IpRequestRoute::prefer_ipv4`].
+        prefer_ipv4: Option<[u8; 4]>,
+        /// As [`Self::IpRequestRoute::wants_ipv6`].
+        wants_ipv6: bool,
+        /// The anchor secret sealed under `v2` for this exit.
+        route_locator: crate::route_admission::SealedToApiV2,
+        /// As [`Self::IpRequestRoute::wants_daita`].
+        wants_daita: bool,
+        /// The client's wall clock, Unix seconds.
+        client_unix_secs: u64,
+    },
+
+    /// Client -> exit, **uplink datagram** on a main session (discriminant
+    /// 23). One part of a [`RouteAnchorRequestV2`]: a `v2` anchor
+    /// registration carries a post-quantum ciphertext, which with a token
+    /// does not fit one datagram on the smallest path the engine serves, so
+    /// it travels in [`ROUTE_ANCHOR_PART_LEN`]-byte parts the exit puts back
+    /// together ([`RouteAnchorParts`]). Answered, like
+    /// [`Self::RouteAnchorRequest`], by [`Self::RouteAnchorAck`]; a deployed
+    /// exit drops every uplink control datagram, so an old exit never
+    /// answers.
+    RouteAnchorRequestPart {
+        /// Names one registration: a part of another id starts over.
+        request_id: u16,
+        /// This part's place, from `0`.
+        index: u8,
+        /// How many parts the registration has.
+        count: u8,
+        /// The part's bytes of the encoded [`RouteAnchorRequestV2`].
+        bytes: Vec<u8>,
+    },
+}
+
+/// Largest part of a [`RouteAnchorRequestV2`] in one
+/// [`WarrenControlMessage::RouteAnchorRequestPart`]: with the control
+/// header and a `/v2` data frame around it, a part stays far below the
+/// datagram a path at the engine's minimum tunnel MTU carries.
+pub const ROUTE_ANCHOR_PART_LEN: usize = 600;
+
+/// Most parts one registration may have, which bounds what an exit holds
+/// per connection while it waits for the rest.
+pub const ROUTE_ANCHOR_MAX_PARTS: u8 = 4;
+
+/// A route admission `v2` anchor registration: the anchor secret sealed to
+/// the control plane with the serial of the token the main session holds,
+/// and a fresh token after a `needs token` ack, as in
+/// [`WarrenControlMessage::RouteAnchorRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteAnchorRequestV2 {
+    /// The anchor secret sealed under `v2`.
+    pub sealed_anchor: crate::route_admission::SealedToApiV2,
+    /// A fresh session token, only after a `needs token` ack.
+    pub session_token: Option<SessionToken>,
+}
+
+impl RouteAnchorRequestV2 {
+    /// The registration as the datagrams that carry it, under `request_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::Decode`] if postcard fails to encode it, and
+    /// [`ControlError::TooManyParts`] past [`ROUTE_ANCHOR_MAX_PARTS`].
+    pub fn to_parts(&self, request_id: u16) -> Result<Vec<WarrenControlMessage>, ControlError> {
+        let body = postcard::to_stdvec(self).map_err(ControlError::Decode)?;
+        let chunks: Vec<&[u8]> = body.chunks(ROUTE_ANCHOR_PART_LEN).collect();
+        let count = u8::try_from(chunks.len())
+            .ok()
+            .filter(|count| *count <= ROUTE_ANCHOR_MAX_PARTS)
+            .ok_or(ControlError::TooManyParts)?;
+        Ok(chunks
+            .into_iter()
+            .zip(0u8..)
+            .map(
+                |(bytes, index)| WarrenControlMessage::RouteAnchorRequestPart {
+                    request_id,
+                    index,
+                    count,
+                    bytes: bytes.to_vec(),
+                },
+            )
+            .collect())
+    }
+}
+
+/// The parts of one [`RouteAnchorRequestV2`] an exit has received on a
+/// connection. A part of another request id, or one that disagrees on the
+/// count, starts over: a client sends one registration at a time and
+/// resends every part until it is answered, so a lost part costs one
+/// resend.
+#[derive(Debug, Default)]
+pub struct RouteAnchorParts {
+    request_id: u16,
+    count: u8,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+impl RouteAnchorParts {
+    /// Take one part; the registration once every part is in. A part that
+    /// cannot belong to any registration (no parts, too many, an index past
+    /// the count, an oversized part) is dropped and changes nothing.
+    pub fn accept(
+        &mut self,
+        request_id: u16,
+        index: u8,
+        count: u8,
+        bytes: &[u8],
+    ) -> Option<RouteAnchorRequestV2> {
+        if count == 0
+            || count > ROUTE_ANCHOR_MAX_PARTS
+            || index >= count
+            || bytes.len() > ROUTE_ANCHOR_PART_LEN
+        {
+            return None;
+        }
+        if self.parts.is_empty() || self.request_id != request_id || self.count != count {
+            self.request_id = request_id;
+            self.count = count;
+            self.parts = vec![None; usize::from(count)];
+        }
+        self.parts[usize::from(index)] = Some(bytes.to_vec());
+        if self.parts.iter().any(Option::is_none) {
+            return None;
+        }
+        let body: Vec<u8> = self.parts.drain(..).flatten().flatten().collect();
+        postcard::from_bytes(&body).ok()
+    }
 }
 
 impl WarrenControlMessage {
@@ -570,6 +709,8 @@ impl WarrenControlMessage {
             Self::IpRequestRouteDated { .. } => "IpRequestRouteDated",
             Self::SetupRefused { .. } => "SetupRefused",
             Self::SessionRekey { .. } => "SessionRekey",
+            Self::IpRequestRouteV2Dated { .. } => "IpRequestRouteV2Dated",
+            Self::RouteAnchorRequestPart { .. } => "RouteAnchorRequestPart",
         }
     }
 
@@ -585,6 +726,9 @@ impl WarrenControlMessage {
                 client_unix_secs, ..
             }
             | Self::IpRequestRouteDated {
+                client_unix_secs, ..
+            }
+            | Self::IpRequestRouteV2Dated {
                 client_unix_secs, ..
             } => Some(*client_unix_secs),
             _ => None,
@@ -1307,6 +1451,164 @@ mod tests {
         assert_eq!(
             bytes, expected,
             "SessionRekey is tag 21, the raw 32-byte key, then the epoch as a varint"
+        );
+    }
+
+    // ---- Route admission v2 (appended variants 22 and 23) ----
+
+    use crate::route_admission::{ROUTE_ADMISSION_V2_SUITE, SealedToApiV2, sealed_to_api_v2_len};
+
+    fn blob_v2(fill: u8) -> SealedToApiV2 {
+        let mut bytes = vec![fill; sealed_to_api_v2_len(ROUTE_ADMISSION_V2_SUITE)];
+        bytes[..2].copy_from_slice(&u16::from(ROUTE_ADMISSION_V2_SUITE).to_be_bytes());
+        SealedToApiV2::from_slice(&bytes).expect("a v2 blob")
+    }
+
+    #[test]
+    fn ip_request_route_v2_dated_is_the_dated_route_request_with_a_v2_locator_under_tag_22() {
+        let t = 1_800_000_003;
+        let locator = blob_v2(0x3D);
+        let bytes = encode_control(&WarrenControlMessage::IpRequestRouteV2Dated {
+            prefer_ipv4: None,
+            wants_ipv6: true,
+            route_locator: locator.clone(),
+            wants_daita: false,
+            client_unix_secs: t,
+        })
+        .unwrap();
+        let mut expected = vec![0xC0, 0x03, 0x16, 0x00, 0x01];
+        let len = locator.as_bytes().len();
+        expected.extend_from_slice(&[0x80 | (len & 0x7F) as u8, (len >> 7) as u8]);
+        expected.extend_from_slice(locator.as_bytes());
+        expected.push(0x00);
+        expected.extend_from_slice(&postcard::to_stdvec(&t).unwrap());
+        assert_eq!(
+            bytes, expected,
+            "tag 22, then the route request with the v2 locator length-prefixed, then the time"
+        );
+        let decoded = try_decode_control(&bytes).unwrap().unwrap();
+        assert_eq!(decoded.setup_unix_secs(), Some(t));
+    }
+
+    #[test]
+    fn a_v2_route_request_carrying_a_v1_locator_does_not_decode() {
+        let mut bytes = vec![0xC0, 0x03, 0x16, 0x00, 0x00, SEALED_TO_API_LEN as u8];
+        bytes.extend_from_slice(&[0x42; SEALED_TO_API_LEN]);
+        bytes.extend_from_slice(&[0x00, 0x00]);
+        assert!(try_decode_control(&bytes).is_err());
+    }
+
+    fn anchor_v2(with_token: bool) -> RouteAnchorRequestV2 {
+        RouteAnchorRequestV2 {
+            sealed_anchor: blob_v2(0x5A),
+            session_token: with_token
+                .then_some(SessionToken([0xCD; warrenguard_wire::SESSION_TOKEN_LEN])),
+        }
+    }
+
+    #[test]
+    fn a_v2_anchor_with_a_token_travels_in_parts_that_each_fit_the_smallest_path() {
+        // warrenguard_config::TUNNEL_MIN_MTU, the smallest inner packet a
+        // path carries: a part sealed in a data frame stays at or under it.
+        const TUNNEL_MIN_MTU: usize = 1200;
+        let request = anchor_v2(true);
+        let parts = request.to_parts(7).unwrap();
+        assert_eq!(
+            parts.len(),
+            3,
+            "1171 + 354 bytes and framing make three parts"
+        );
+        for part in &parts {
+            let datagram = encode_control(part).unwrap();
+            assert!(
+                datagram.len() + crate::MULTIHOP_FRAME_V2_DATA_MAX_OVERHEAD <= TUNNEL_MIN_MTU,
+                "a part datagram of {} bytes must fit the minimum tunnel MTU",
+                datagram.len()
+            );
+        }
+        let mut slot = RouteAnchorParts::default();
+        let mut done = None;
+        for part in parts.iter().rev() {
+            let WarrenControlMessage::RouteAnchorRequestPart {
+                request_id,
+                index,
+                count,
+                bytes,
+            } = part
+            else {
+                panic!("a part");
+            };
+            assert!(done.is_none(), "complete only once every part is in");
+            done = slot.accept(*request_id, *index, *count, bytes);
+        }
+        assert_eq!(done, Some(request));
+    }
+
+    #[test]
+    fn a_part_of_another_registration_starts_the_reassembly_over() {
+        let first = anchor_v2(true).to_parts(1).unwrap();
+        let second = anchor_v2(false).to_parts(2).unwrap();
+        let part = |msg: &WarrenControlMessage| match msg {
+            WarrenControlMessage::RouteAnchorRequestPart {
+                request_id,
+                index,
+                count,
+                bytes,
+            } => (*request_id, *index, *count, bytes.clone()),
+            _ => panic!("a part"),
+        };
+        let mut slot = RouteAnchorParts::default();
+        let (id, index, count, bytes) = part(&first[0]);
+        assert_eq!(slot.accept(id, index, count, &bytes), None);
+        let mut done = None;
+        for msg in &second {
+            let (id, index, count, bytes) = part(msg);
+            done = slot.accept(id, index, count, &bytes);
+        }
+        assert_eq!(done, Some(anchor_v2(false)), "the newer registration wins");
+        let (id, index, count, bytes) = part(&first[1]);
+        assert_eq!(
+            slot.accept(id, index, count, &bytes),
+            None,
+            "a late part of the old registration completes nothing"
+        );
+    }
+
+    #[test]
+    fn an_impossible_part_is_dropped() {
+        let mut slot = RouteAnchorParts::default();
+        assert_eq!(slot.accept(1, 0, 0, &[1]), None, "no parts");
+        assert_eq!(slot.accept(1, 2, 2, &[1]), None, "index past the count");
+        assert_eq!(
+            slot.accept(1, 0, ROUTE_ANCHOR_MAX_PARTS + 1, &[1]),
+            None,
+            "too many parts"
+        );
+        assert_eq!(
+            slot.accept(1, 0, 1, &[0; ROUTE_ANCHOR_PART_LEN + 1]),
+            None,
+            "an oversized part"
+        );
+        assert_eq!(
+            slot.accept(1, 0, 1, &[0xFF]),
+            None,
+            "a complete body that is not a registration"
+        );
+    }
+
+    #[test]
+    fn route_anchor_request_part_wire_layout_is_frozen() {
+        let bytes = encode_control(&WarrenControlMessage::RouteAnchorRequestPart {
+            request_id: 300,
+            index: 1,
+            count: 3,
+            bytes: vec![0xEE, 0xEF],
+        })
+        .unwrap();
+        assert_eq!(
+            bytes,
+            vec![0xC0, 0x03, 0x17, 0xAC, 0x02, 0x01, 0x03, 0x02, 0xEE, 0xEF],
+            "tag 23, the request id as a varint, index, count, then the bytes"
         );
     }
 

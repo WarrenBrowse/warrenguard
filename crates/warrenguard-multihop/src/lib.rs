@@ -79,7 +79,8 @@ pub use close_codes::{
     WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED,
 };
 pub use control::{
-    CONTROL_FIRST_BYTE, CONTROL_VERSION_V3, ControlError, PopSignature, WarrenControlMessage,
+    CONTROL_FIRST_BYTE, CONTROL_VERSION_V3, ControlError, PopSignature, ROUTE_ANCHOR_MAX_PARTS,
+    ROUTE_ANCHOR_PART_LEN, RouteAnchorParts, RouteAnchorRequestV2, WarrenControlMessage,
     encode_control, try_decode_control,
 };
 pub use errors::MultihopError;
@@ -113,10 +114,17 @@ pub use relay::{
 };
 pub use replay::{REPLAY_WINDOW_SIZE, ReplayWindow};
 pub use route_admission::{
+    ROUTE_ADMISSION_V2_SUITE, RouteBlob, RouteKem, SealedToApiV2, sealed_to_api_v2_len,
+};
+pub use route_admission::{
     ROUTE_ANCHOR_SECRET_LEN, ROUTE_TOKEN_SERIAL_LEN, RouteAnchorRef, RouteAnchorSecret,
     RouteAnchorStatus, RouteEndReason, RouteKemPublicKey, RouteKemSecretKey, RouteRejectCode,
     RouteSealError, RouteSerial, SEALED_TO_API_LEN, SealedToApi, seal_route_anchor,
     seal_route_locator, session_token_serial,
+};
+#[cfg(feature = "pq-hpke")]
+pub use route_admission::{
+    RouteKemPublicKeyV2, RouteKemSecretKeyV2, seal_route_anchor_v2, seal_route_locator_v2,
 };
 pub use session::{
     ClientSession, ExitId, ExitSession, WARREN_AAD_TOTAL_LEN, WarrenAead, WarrenKdf, WarrenKem,
@@ -124,7 +132,18 @@ pub use session::{
 };
 pub use setup::{IpAssignment, SetupError, ip_assignment_from_setup_plaintext};
 pub use token_refusal::TokenRejectCode;
-pub use warrenguard_suite::{KemSuite, KemSuiteError};
+pub use warrenguard_suite::{FloorChange, KemSuite, KemSuiteError, SealFloor};
+
+/// The suites this build seals a session with, the input of
+/// [`SealFloor::negotiate`] on the sending side. The post-quantum suite
+/// needs the `pq-hpke` feature.
+#[cfg(feature = "pq-hpke")]
+pub const SEALABLE_SUITES: &[KemSuite] = &[KemSuite::Dhkem, KemSuite::XWing768];
+/// The suites this build seals a session with, the input of
+/// [`SealFloor::negotiate`] on the sending side. The post-quantum suite
+/// needs the `pq-hpke` feature.
+#[cfg(not(feature = "pq-hpke"))]
+pub const SEALABLE_SUITES: &[KemSuite] = &[KemSuite::Dhkem];
 pub use wire_format::{
     EncapsulatedKeyBytes, MULTIHOP_FRAME_MAX_OVERHEAD, WARREN_HPKE_VERSION, WarrenMultihopFrame,
     decode_frame, encode_frame,

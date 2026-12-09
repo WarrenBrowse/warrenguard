@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod family;
+pub mod floor;
 pub mod kem;
 pub mod policy;
 #[cfg(feature = "session")]
@@ -29,6 +30,7 @@ pub mod signature;
 pub mod token;
 
 pub use family::{Family, FamilyClass};
+pub use floor::{FloorChange, SealFloor};
 pub use kem::{KemSuite, KemSuiteError};
 pub use policy::{Narrowing, PolicyError, PolicyRow, Requirement, SigPolicy};
 pub use sig::{SigAlg, SigAlgError};

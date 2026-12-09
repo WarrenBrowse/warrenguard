@@ -36,7 +36,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use tokio::sync::{Notify, watch};
 use warrenguard_backoff::{Backoff, JitterBackoff};
 use warrenguard_multihop::{
-    ExitId, KemSuite, RejectionReason, RelayDescriptorSigned, WarrenControlMessage,
+    ExitId, KemSuite, RejectionReason, RelayDescriptorSigned, SealFloor, WarrenControlMessage,
 };
 use warrenguard_socket_bypass::SocketBypass;
 use warrenguard_wire::SessionToken;
@@ -2200,6 +2200,7 @@ impl MultiHopSupervisor {
                 prefer_ipv4,
                 config.wants_ipv6,
                 config.enable_daita,
+                config.setup_unix_secs(),
             )
             .map_err(|_| {
                 MultiHopError::RouteRefused(crate::route_anchor::RouteRefusal::AnchorUnavailable)
@@ -3196,10 +3197,10 @@ fn secondary_bind_addr(primary: std::net::SocketAddr) -> std::net::SocketAddr {
 /// that does not decode is refused under every floor.
 fn dial_seal(target: &CircuitTarget, min_suite: KemSuite) -> Result<Option<&[u8]>, MultiHopError> {
     let key = target.exit_mlkem768_pubkey.as_deref();
-    let sealable = warrenguard_multihop::exit_seal_offer(key)
-        .into_iter()
-        .filter(|suite| cfg!(feature = "pq-hpke") || *suite == KemSuite::Dhkem);
-    match KemSuite::strongest_offered_at_or_above(min_suite, sealable) {
+    let offer = warrenguard_multihop::exit_seal_offer(key);
+    match SealFloor::compiled(min_suite)
+        .negotiate(warrenguard_multihop::SEALABLE_SUITES.iter().copied(), offer)
+    {
         None => Err(MultiHopError::PostQuantumUnavailable),
         Some(KemSuite::Dhkem) => Ok(None),
         Some(_) => Ok(key),
@@ -7699,7 +7700,7 @@ mod route_run_tests {
 
     fn anchor(kem: &RouteKemSecretKey) -> RouteAnchorHandle {
         RouteAnchorHandle::new(RouteAnchorConfig {
-            kem: kem.public_key().clone(),
+            kem: kem.public_key().clone().into(),
         })
     }
 
@@ -8120,8 +8121,8 @@ mod route_run_tests {
             panic!("expected one route request, got {seen:?}");
         };
         assert!(
-            kem.open_locator(&SealedToApi::from_bytes(locator), &exit.exit_id)
-                .is_ok(),
+            SealedToApi::from_slice(locator)
+                .is_some_and(|locator| kem.open_locator(&locator, &exit.exit_id).is_ok()),
             "the locator is sealed for the exit dialled"
         );
         assert_eq!(

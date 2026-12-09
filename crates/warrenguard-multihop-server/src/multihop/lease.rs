@@ -468,6 +468,7 @@ mod tests {
             reply: tx,
             token_admitter: tokens.map(|t| t as Arc<dyn SessionTokenAdmitter>),
             route: None,
+            parts: parking_lot::Mutex::default(),
         };
         (registry, ctx, rx, conn)
     }
@@ -681,6 +682,7 @@ mod tests {
                 reply: tx,
                 token_admitter: admitter,
                 route: None,
+                parts: parking_lot::Mutex::default(),
             };
             ctx.submit_lease_refresh(b"request", Some(Box::new(token(0x77))));
             assert_eq!(next_status(&mut rx).await, LeaseRefreshStatus::NotEligible);

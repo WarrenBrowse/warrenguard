@@ -12,7 +12,7 @@
 //! what it hands over: the control plane derives the exit from the caller's
 //! authenticated key, so a locator sealed for another exit cannot open.
 
-use warrenguard_multihop::{RouteAnchorStatus, RouteRejectCode, RouteSerial, SealedToApi};
+use warrenguard_multihop::{RouteAnchorStatus, RouteBlob, RouteRejectCode, RouteSerial};
 
 use super::BoxFuture;
 use super::TOKEN_SERIAL_LEN;
@@ -73,16 +73,18 @@ impl AnchorVerdict {
 ///   release of route leases are driven by the deployer from the session
 ///   registry (live anchor and route serials, route end observer), exactly
 ///   as token leases are.
+/// - Both blobs come in either route admission version ([`RouteBlob`]): the
+///   control plane, which holds the keys, decides which versions it opens.
 pub trait RouteAdmitter: Send + Sync {
     /// Admit or refuse a route session presenting `locator`.
-    fn admit_route<'a>(&'a self, locator: &'a SealedToApi) -> BoxFuture<'a, RouteAdmission>;
+    fn admit_route<'a>(&'a self, locator: &'a RouteBlob) -> BoxFuture<'a, RouteAdmission>;
 
     /// Attach (or re-home) the anchor sealed in `sealed_anchor` to the main
     /// session whose lease serial is `lease_serial`.
     fn anchor<'a>(
         &'a self,
         lease_serial: &'a [u8; TOKEN_SERIAL_LEN],
-        sealed_anchor: &'a SealedToApi,
+        sealed_anchor: &'a RouteBlob,
     ) -> BoxFuture<'a, AnchorVerdict>;
 }
 

@@ -14,8 +14,8 @@ use parking_lot::Mutex;
 use quinn::Endpoint;
 use warrenguard_backoff::Backoff;
 use warrenguard_multihop::{
-    ExitId, RelayDescriptorSigned, RouteAnchorStatus, RouteEndReason, RouteKemSecretKey,
-    RouteRejectCode, SealedToApi, relay_descriptor_signing_payload, session_token_serial,
+    ExitId, RelayDescriptorSigned, RouteAnchorSecret, RouteAnchorStatus, RouteBlob, RouteEndReason,
+    RouteKemSecretKey, RouteRejectCode, relay_descriptor_signing_payload, session_token_serial,
     test_support::pubkey_to_bytes,
 };
 use warrenguard_multihop_server::ip_pool::IpAllocator;
@@ -46,10 +46,37 @@ struct FakeApi {
     anchors: Anchors,
 }
 
+#[cfg(feature = "pq-hpke")]
+fn kem_v2() -> warrenguard_multihop::RouteKemSecretKeyV2 {
+    warrenguard_multihop::RouteKemSecretKeyV2::derive(&[0x71; 32], 1).expect("kem v2")
+}
+
+impl FakeApi {
+    fn open_locator(&self, locator: &RouteBlob) -> Option<RouteAnchorSecret> {
+        match locator {
+            RouteBlob::V1(blob) => self.key.open_locator(blob, &self.exit_id).ok(),
+            #[cfg(feature = "pq-hpke")]
+            RouteBlob::V2(blob) => kem_v2().open_locator(blob, &self.exit_id).ok(),
+            #[cfg(not(feature = "pq-hpke"))]
+            RouteBlob::V2(_) => None,
+        }
+    }
+
+    fn open_anchor(&self, sealed: &RouteBlob, serial: &[u8; 32]) -> Option<RouteAnchorSecret> {
+        match sealed {
+            RouteBlob::V1(blob) => self.key.open_anchor(blob, serial).ok(),
+            #[cfg(feature = "pq-hpke")]
+            RouteBlob::V2(blob) => kem_v2().open_anchor(blob, serial).ok(),
+            #[cfg(not(feature = "pq-hpke"))]
+            RouteBlob::V2(_) => None,
+        }
+    }
+}
+
 impl RouteAdmitter for FakeApi {
-    fn admit_route<'a>(&'a self, locator: &'a SealedToApi) -> BoxFuture<'a, RouteAdmission> {
+    fn admit_route<'a>(&'a self, locator: &'a RouteBlob) -> BoxFuture<'a, RouteAdmission> {
         Box::pin(async move {
-            let Ok(secret) = self.key.open_locator(locator, &self.exit_id) else {
+            let Some(secret) = self.open_locator(locator) else {
                 return RouteAdmission::Refuse(RouteRejectCode::Unspecified);
             };
             let a = secret.anchor_ref();
@@ -66,11 +93,11 @@ impl RouteAdmitter for FakeApi {
     fn anchor<'a>(
         &'a self,
         lease_serial: &'a [u8; 32],
-        sealed_anchor: &'a SealedToApi,
+        sealed_anchor: &'a RouteBlob,
     ) -> BoxFuture<'a, AnchorVerdict> {
         Box::pin(async move {
-            match self.key.open_anchor(sealed_anchor, lease_serial) {
-                Ok(secret) => {
+            match self.open_anchor(sealed_anchor, lease_serial) {
+                Some(secret) => {
                     self.anchors
                         .lock()
                         .insert(*secret.anchor_ref().as_bytes(), *lease_serial);
@@ -79,7 +106,7 @@ impl RouteAdmitter for FakeApi {
                         max_routes: 32,
                     }
                 }
-                Err(_) => AnchorVerdict::status(RouteAnchorStatus::Refused),
+                None => AnchorVerdict::status(RouteAnchorStatus::Refused),
             }
         })
     }
@@ -311,7 +338,7 @@ async fn a_route_is_admitted_on_the_main_sessions_anchor_and_ends_with_it() {
     let main_exit = spawn_exit(0x31, &kem, &anchors, true);
     let route_exit = spawn_exit(0x32, &kem, &anchors, true);
     let anchor = RouteAnchorHandle::new(RouteAnchorConfig {
-        kem: kem.public_key().clone(),
+        kem: kem.public_key().clone().into(),
     });
     let (main, main_reader, _) = run_main(&main_exit, &anchor, vec![0x11]);
     wait_state(&anchor, AnchorState::Anchored { max_routes: 32 }).await;
@@ -359,13 +386,49 @@ async fn a_route_is_admitted_on_the_main_sessions_anchor_and_ends_with_it() {
     route_reader.abort();
 }
 
+/// The same run on route admission `v2`: the main supervisor anchors with
+/// a post-quantum blob in parts, the route supervisor presents a `v2`
+/// locator in the dated `v2` request, both through real exits.
+#[cfg(feature = "pq-hpke")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v2_anchor_admits_a_route_on_real_exits() {
+    let (kem, anchors): (_, Anchors) = (kem(), Arc::default());
+    let main_exit = spawn_exit(0x3A, &kem, &anchors, true);
+    let route_exit = spawn_exit(0x3B, &kem, &anchors, true);
+    let anchor = RouteAnchorHandle::new(RouteAnchorConfig {
+        kem: kem_v2().public_key().clone().into(),
+    });
+    let (main, main_reader, _) = run_main(&main_exit, &anchor, vec![0x1A]);
+    wait_state(&anchor, AnchorState::Anchored { max_routes: 32 }).await;
+
+    let (route, rx) = route_supervisor(&route_exit, &anchor, true);
+    let route_reader = spawn_reader(rx);
+    let route_task = tokio::spawn(route.run());
+    wait_for("the admitted v2 route session", || {
+        route_exit.registry.live_route_session_count() == 1
+    })
+    .await;
+    let r = route_exit.registry.live_route_serials()[0];
+    assert!(
+        matches!(
+            route_exit.registry.route_locator(&r),
+            Some(RouteBlob::V2(_))
+        ),
+        "the route was admitted on a v2 locator"
+    );
+    route_task.abort();
+    main.abort();
+    main_reader.abort();
+    route_reader.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_route_at_an_exit_without_route_admission_is_refused_as_not_offered() {
     let (kem, anchors): (_, Anchors) = (kem(), Arc::default());
     let main_exit = spawn_exit(0x33, &kem, &anchors, true);
     let plain_exit = spawn_exit(0x34, &kem, &anchors, false);
     let anchor = RouteAnchorHandle::new(RouteAnchorConfig {
-        kem: kem.public_key().clone(),
+        kem: kem.public_key().clone().into(),
     });
     let (main, main_reader, _) = run_main(&main_exit, &anchor, vec![0x12]);
     wait_state(&anchor, AnchorState::Anchored { max_routes: 32 }).await;
@@ -392,7 +455,7 @@ async fn the_anchor_follows_the_main_session_across_a_reconnect() {
     let main_exit = spawn_exit(0x35, &kem, &anchors, true);
     let route_exit = spawn_exit(0x36, &kem, &anchors, true);
     let anchor = RouteAnchorHandle::new(RouteAnchorConfig {
-        kem: kem.public_key().clone(),
+        kem: kem.public_key().clone().into(),
     });
     let (main, main_reader, handle) = run_main(&main_exit, &anchor, vec![0x13, 0x14]);
     wait_state(&anchor, AnchorState::Anchored { max_routes: 32 }).await;
@@ -437,7 +500,7 @@ async fn a_stale_lease_is_refreshed_in_place_and_an_expired_one_redials_with_the
     let main_exit = spawn_exit(0x37, &kem, &anchors, true);
     let route_exit = spawn_exit(0x38, &kem, &anchors, true);
     let anchor = RouteAnchorHandle::new(RouteAnchorConfig {
-        kem: kem.public_key().clone(),
+        kem: kem.public_key().clone().into(),
     });
     // The setup, the refresh, then the redial after the expiry each take one
     // stack from the provider.

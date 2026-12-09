@@ -19,7 +19,7 @@ use ed25519_dalek::SigningKey;
 use parking_lot::Mutex;
 use quinn::{Connection, Endpoint};
 use warrenguard_multihop::{
-    ClientSession, ExitId, LeaseRefreshStatus, RouteAnchorSecret, RouteAnchorStatus,
+    ClientSession, ExitId, LeaseRefreshStatus, RouteAnchorSecret, RouteAnchorStatus, RouteBlob,
     RouteKemSecretKey, RouteRejectCode, SealedToApi, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED,
     WarrenControlMessage, WarrenKemPublicKey, decode_frame, encode_control, encode_frame,
     seal_route_anchor, seal_route_locator, try_decode_control,
@@ -40,7 +40,8 @@ const MAX_ROUTES: u16 = 32;
 #[derive(Default)]
 struct Anchors(Mutex<HashMap<[u8; 32], [u8; 32]>>);
 
-/// A fake control plane for one exit: opens with a real route KEM key.
+/// A fake control plane for one exit: opens with a real route KEM key of
+/// each version.
 struct FakeApi {
     key: Arc<RouteKemSecretKey>,
     exit_id: ExitId,
@@ -48,11 +49,38 @@ struct FakeApi {
     route_calls: AtomicUsize,
 }
 
+#[cfg(feature = "pq-hpke")]
+fn kem_v2() -> warrenguard_multihop::RouteKemSecretKeyV2 {
+    warrenguard_multihop::RouteKemSecretKeyV2::derive(&[0x71; 32], 1).expect("kem v2")
+}
+
+impl FakeApi {
+    fn open_locator(&self, locator: &RouteBlob) -> Option<RouteAnchorSecret> {
+        match locator {
+            RouteBlob::V1(blob) => self.key.open_locator(blob, &self.exit_id).ok(),
+            #[cfg(feature = "pq-hpke")]
+            RouteBlob::V2(blob) => kem_v2().open_locator(blob, &self.exit_id).ok(),
+            #[cfg(not(feature = "pq-hpke"))]
+            RouteBlob::V2(_) => None,
+        }
+    }
+
+    fn open_anchor(&self, sealed: &RouteBlob, serial: &[u8; 32]) -> Option<RouteAnchorSecret> {
+        match sealed {
+            RouteBlob::V1(blob) => self.key.open_anchor(blob, serial).ok(),
+            #[cfg(feature = "pq-hpke")]
+            RouteBlob::V2(blob) => kem_v2().open_anchor(blob, serial).ok(),
+            #[cfg(not(feature = "pq-hpke"))]
+            RouteBlob::V2(_) => None,
+        }
+    }
+}
+
 impl RouteAdmitter for FakeApi {
-    fn admit_route<'a>(&'a self, locator: &'a SealedToApi) -> BoxFuture<'a, RouteAdmission> {
+    fn admit_route<'a>(&'a self, locator: &'a RouteBlob) -> BoxFuture<'a, RouteAdmission> {
         Box::pin(async move {
             self.route_calls.fetch_add(1, Ordering::AcqRel);
-            let Ok(secret) = self.key.open_locator(locator, &self.exit_id) else {
+            let Some(secret) = self.open_locator(locator) else {
                 return RouteAdmission::Refuse(RouteRejectCode::Unspecified);
             };
             let a = secret.anchor_ref();
@@ -69,11 +97,11 @@ impl RouteAdmitter for FakeApi {
     fn anchor<'a>(
         &'a self,
         lease_serial: &'a [u8; 32],
-        sealed_anchor: &'a SealedToApi,
+        sealed_anchor: &'a RouteBlob,
     ) -> BoxFuture<'a, AnchorVerdict> {
         Box::pin(async move {
-            match self.key.open_anchor(sealed_anchor, lease_serial) {
-                Ok(secret) => {
+            match self.open_anchor(sealed_anchor, lease_serial) {
+                Some(secret) => {
                     self.anchors
                         .0
                         .lock()
@@ -83,7 +111,7 @@ impl RouteAdmitter for FakeApi {
                         max_routes: MAX_ROUTES,
                     }
                 }
-                Err(_) => AnchorVerdict::status(RouteAnchorStatus::Refused),
+                None => AnchorVerdict::status(RouteAnchorStatus::Refused),
             }
         })
     }
@@ -378,10 +406,86 @@ async fn a_main_session_anchors_and_a_route_on_another_exit_is_admitted() {
         .as_bytes();
     assert_eq!(route_exit.registry.live_route_serials(), vec![r]);
     assert!(route_exit.registry.live_token_serials().is_empty());
-    assert_eq!(route_exit.registry.route_locator(&r), Some(locator));
+    assert_eq!(
+        route_exit.registry.route_locator(&r),
+        Some(RouteBlob::V1(locator))
+    );
     assert!(
         route.closed_with().await.is_none(),
         "the admitted route stays up"
+    );
+}
+
+/// Route admission `v2` end to end over real QUIC connections: the anchor
+/// travels in parts on the main session's datagrams, the locator rides the
+/// setup stream, and the control plane opens both with its X-Wing key.
+#[cfg(feature = "pq-hpke")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v2_anchor_in_parts_and_a_v2_locator_admit_a_route() {
+    let (kem, anchors) = (kem(), Arc::new(Anchors::default()));
+    let main = spawn_exit(0x31, &kem, &anchors, true);
+    let route_exit = spawn_exit(0x32, &kem, &anchors, true);
+    let kem_v2 = kem_v2();
+    let secret = RouteAnchorSecret::generate();
+
+    let mut client = Client::dial(&main).await;
+    let (reply, _) = client.setup(&v7_request(0xC1)).await;
+    assert!(
+        matches!(reply, Some(WarrenControlMessage::IpAssign { .. })),
+        "{reply:?}"
+    );
+    let request = warrenguard_multihop::RouteAnchorRequestV2 {
+        sealed_anchor: warrenguard_multihop::seal_route_anchor_v2(
+            kem_v2.public_key(),
+            &secret,
+            &[0xC1; 32],
+        )
+        .expect("seal"),
+        session_token: None,
+    };
+    for part in request.to_parts(1).expect("parts") {
+        client.send_control(&part);
+    }
+    assert_eq!(
+        client.next_control().await,
+        Some(WarrenControlMessage::RouteAnchorAck {
+            status: RouteAnchorStatus::Bound.code(),
+            max_routes: MAX_ROUTES,
+        }),
+        "the main exit reassembles the v2 anchor and acks bound"
+    );
+
+    let mut route = Client::dial(&route_exit).await;
+    let locator = warrenguard_multihop::seal_route_locator_v2(
+        kem_v2.public_key(),
+        &secret,
+        &route_exit.exit_id,
+    )
+    .expect("seal");
+    let (reply, _) = route
+        .setup(&WarrenControlMessage::IpRequestRouteV2Dated {
+            prefer_ipv4: None,
+            wants_ipv6: false,
+            route_locator: locator.clone(),
+            wants_daita: false,
+            client_unix_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_secs(),
+        })
+        .await;
+    assert!(
+        matches!(reply, Some(WarrenControlMessage::IpAssign { .. })),
+        "a v2 locator of an anchored device is admitted: {reply:?}"
+    );
+    let r = *secret
+        .anchor_ref()
+        .route_serial(&route_exit.exit_id)
+        .as_bytes();
+    assert_eq!(
+        route_exit.registry.route_locator(&r),
+        Some(RouteBlob::V2(locator)),
+        "the v2 locator is retained whole for renewal"
     );
 }
 

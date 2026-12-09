@@ -78,7 +78,7 @@ pub use ip_assign::{IpAssignChannel, IpAssignSpec};
 pub use real_tun::RealTun;
 // The seal floor of `SupervisorConfig::min_suite`, re-exported so a consumer
 // setting it does not reach into `warrenguard-multihop`.
-pub use warrenguard_multihop::KemSuite;
+pub use warrenguard_multihop::{FloorChange, KemSuite, SealFloor};
 // The engine's supervisor-facing reconnect verdict, re-exported so a consumer
 // naming it through the transport crate does not reach into `warrenguard-wire`.
 pub use warrenguard_wire::{FatalCause, Retryability};

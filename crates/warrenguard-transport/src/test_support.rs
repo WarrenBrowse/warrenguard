@@ -524,8 +524,9 @@ pub(crate) struct FakeMultihopExit {
 /// What the fake exit read from one `RouteAnchorRequest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SeenAnchorRequest {
-    /// The sealed anchor, raw.
-    pub(crate) sealed: [u8; warrenguard_multihop::SEALED_TO_API_LEN],
+    /// The sealed anchor, raw, of either version (a `v2` one put back
+    /// together from its parts).
+    pub(crate) sealed: Vec<u8>,
     /// The token presented with it, raw.
     pub(crate) token: Option<[u8; SESSION_TOKEN_LEN]>,
 }
@@ -542,8 +543,8 @@ pub(crate) enum SeenSetupRequest {
     Tokens(Vec<[u8; SESSION_TOKEN_LEN]>),
     /// A v7 `IpRequestV7Detailed` with its tokens in presentation order.
     DetailedTokens(Vec<[u8; SESSION_TOKEN_LEN]>),
-    /// A route `IpRequestRoute` with its locator, raw.
-    Route([u8; warrenguard_multihop::SEALED_TO_API_LEN]),
+    /// A route request of either version with its locator, raw.
+    Route(Vec<u8>),
     /// Anything else, or a plaintext that is no control message.
     Other,
 }
@@ -736,7 +737,10 @@ async fn serve_one_fake_exit_connection(
         Some(
             WarrenControlMessage::IpRequestRoute { route_locator, .. }
             | WarrenControlMessage::IpRequestRouteDated { route_locator, .. },
-        ) => SeenSetupRequest::Route(route_locator.to_bytes()),
+        ) => SeenSetupRequest::Route(route_locator.to_bytes().to_vec()),
+        Some(WarrenControlMessage::IpRequestRouteV2Dated { route_locator, .. }) => {
+            SeenSetupRequest::Route(route_locator.as_bytes().to_vec())
+        }
         _ => SeenSetupRequest::Other,
     };
     let route_refusal = match &seen {
@@ -862,6 +866,7 @@ async fn serve_one_fake_exit_connection(
     let mut reverse_seq = 1u64;
     let mut pushed = behaviour.downlink.subscribe();
     let mut to_leg = behaviour.to_leg.subscribe();
+    let mut anchor_parts = warrenguard_multihop::RouteAnchorParts::default();
     let seal_control = |msg: &WarrenControlMessage, seq: u64| {
         encode_control(msg)
             .ok()
@@ -912,15 +917,34 @@ async fn serve_one_fake_exit_connection(
         let plaintext = decode_frame(&datagram)
             .ok()
             .and_then(|frame| exit_session.open(&frame).ok());
-        if let Some(Ok(Some(WarrenControlMessage::RouteAnchorRequest {
-            sealed_anchor,
-            session_token,
-        }))) = plaintext.as_deref().map(try_decode_control)
-        {
-            behaviour.anchor_requests.lock().push(SeenAnchorRequest {
-                sealed: sealed_anchor.to_bytes(),
-                token: session_token.map(|t| t.0),
-            });
+        let anchor_request =
+            match plaintext.as_deref().map(try_decode_control) {
+                Some(Ok(Some(WarrenControlMessage::RouteAnchorRequest {
+                    sealed_anchor,
+                    session_token,
+                }))) => Some(Some(SeenAnchorRequest {
+                    sealed: sealed_anchor.to_bytes().to_vec(),
+                    token: session_token.map(|t| t.0),
+                })),
+                Some(Ok(Some(WarrenControlMessage::RouteAnchorRequestPart {
+                    request_id,
+                    index,
+                    count,
+                    bytes,
+                }))) => Some(anchor_parts.accept(request_id, index, count, &bytes).map(
+                    |request| SeenAnchorRequest {
+                        sealed: request.sealed_anchor.as_bytes().to_vec(),
+                        token: request.session_token.map(|t| t.0),
+                    },
+                )),
+                _ => None,
+            };
+        if let Some(anchor_request) = anchor_request {
+            // A part that completes nothing yet is read and not answered.
+            let Some(anchor_request) = anchor_request else {
+                continue;
+            };
+            behaviour.anchor_requests.lock().push(anchor_request);
             let answer = behaviour.anchor_script.lock().pop_front().flatten();
             if let Some(status) = answer
                 && let Some(wire) = seal_control(

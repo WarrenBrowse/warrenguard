@@ -20,8 +20,9 @@ use quinn::{Connection, SendDatagramError, VarInt};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use warrenguard_multihop::{
-    LeaseRefreshStatus, RouteAnchorStatus, RouteEndReason, RouteRejectCode, SEALED_TO_API_LEN,
-    SealedToApi, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED, WarrenControlMessage, encode_control,
+    LeaseRefreshStatus, RouteAnchorParts, RouteAnchorStatus, RouteBlob, RouteEndReason,
+    RouteRejectCode, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED, WarrenControlMessage,
+    encode_control,
 };
 use warrenguard_server::{
     AnchorVerdict, RouteAdmission, RouteAdmitter, SessionTokenAdmitter, TOKEN_SERIAL_LEN,
@@ -105,7 +106,7 @@ impl RouteGate {
 
     /// Ask the policy about `locator`, within the local limits: past them, or
     /// past [`ROUTE_CALL_TIMEOUT`], the route is refused as unavailable.
-    pub(super) async fn admit_route(&self, locator: &SealedToApi) -> RouteAdmission {
+    pub(super) async fn admit_route(&self, locator: &RouteBlob) -> RouteAdmission {
         let unavailable = RouteAdmission::Refuse(RouteRejectCode::Unavailable);
         if !self.bucket.lock().try_take(Instant::now()) {
             return unavailable;
@@ -252,7 +253,7 @@ pub(super) struct RegistryRouteState {
     pub(super) anchors: Mutex<HashMap<[u8; TOKEN_SERIAL_LEN], AnchorSlot>>,
     /// Locator each live route session presented, retained so the deployer
     /// can re-submit it after its control plane restarted.
-    locators: Mutex<HashMap<[u8; 32], Zeroizing<[u8; SEALED_TO_API_LEN]>>>,
+    locators: Mutex<HashMap<[u8; 32], Zeroizing<Vec<u8>>>>,
     /// Route serials the policy ended, so their teardown is not also counted
     /// as a plain close.
     ended_by_policy: Mutex<HashSet<[u8; 32]>>,
@@ -295,7 +296,7 @@ impl RegistryRouteState {
         self.control.lock().clone()
     }
 
-    pub(super) fn retain_locator(&self, route_serial: [u8; 32], locator: &SealedToApi) {
+    pub(super) fn retain_locator(&self, route_serial: [u8; 32], locator: &RouteBlob) {
         self.locators
             .lock()
             .insert(route_serial, Zeroizing::new(locator.to_bytes()));
@@ -362,12 +363,48 @@ pub(crate) struct AnchorContext {
     pub(super) reply: ControlTx,
     pub(super) token_admitter: Option<Arc<dyn SessionTokenAdmitter>>,
     pub(super) route: Option<RouteGate>,
+    /// The parts of the route admission `v2` registration in progress on
+    /// this connection.
+    pub(super) parts: Mutex<RouteAnchorParts>,
 }
 
 impl AnchorContext {
     /// Handle one anchor request read off this connection's uplink.
     /// `plaintext` is the request as it arrived, for the repeat check.
     pub(crate) fn submit(&self, plaintext: &[u8], frame: AnchorRequestFrame) {
+        self.submit_digest(Sha256::digest(plaintext).into(), frame);
+    }
+
+    /// Take one part of a route admission `v2` anchor registration, and
+    /// handle the registration once its last part is in. A complete
+    /// registration repeated part for part is recognised as a repeat, as a
+    /// repeated `v1` datagram is.
+    pub(crate) fn submit_part(&self, request_id: u16, index: u8, count: u8, bytes: &[u8]) {
+        if let Some((digest, frame)) = self.reassemble(request_id, index, count, bytes) {
+            self.submit_digest(digest, frame);
+        }
+    }
+
+    /// The registration and its repeat-check digest once `bytes` completed
+    /// it.
+    fn reassemble(
+        &self,
+        request_id: u16,
+        index: u8,
+        count: u8,
+        bytes: &[u8],
+    ) -> Option<([u8; 32], AnchorRequestFrame)> {
+        let request = self.parts.lock().accept(request_id, index, count, bytes)?;
+        let mut digest = Sha256::new();
+        digest.update(b"warren/route-anchor-request/v2");
+        digest.update(request.sealed_anchor.as_bytes());
+        if let Some(token) = &request.session_token {
+            digest.update(token.0);
+        }
+        Some((digest.finalize().into(), request.into()))
+    }
+
+    fn submit_digest(&self, digest: [u8; 32], frame: AnchorRequestFrame) {
         let (Some(registry), Some(SessionKey::TokenSerial(serial)), Some(route)) =
             (self.registry.as_ref(), self.key, self.route.as_ref())
         else {
@@ -384,7 +421,7 @@ impl AnchorContext {
         };
         registry.handle_anchor_request(
             *serial.as_bytes(),
-            Sha256::digest(plaintext).into(),
+            digest,
             frame,
             self.reply.clone(),
             self.token_admitter.clone(),
@@ -680,12 +717,12 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
     /// for the deployer to re-submit when its renewal reports the route
     /// unknown (a restarted control plane). `None` once the session ended.
     #[must_use]
-    pub fn route_locator(&self, route_serial: &[u8; 32]) -> Option<SealedToApi> {
+    pub fn route_locator(&self, route_serial: &[u8; 32]) -> Option<RouteBlob> {
         self.route
             .locators
             .lock()
             .get(route_serial)
-            .map(|bytes| SealedToApi::from_bytes(bytes))
+            .and_then(|bytes| RouteBlob::from_slice(bytes).ok())
     }
 
     /// End the route session under `route_serial` because the policy says so
@@ -760,6 +797,7 @@ mod tests {
     struct FakePolicy {
         verdict: AnchorVerdict,
         anchor_calls: Mutex<Vec<[u8; 32]>>,
+        anchor_blobs: Mutex<Vec<RouteBlob>>,
     }
 
     impl FakePolicy {
@@ -770,6 +808,7 @@ mod tests {
                     max_routes: 32,
                 },
                 anchor_calls: Mutex::new(Vec::new()),
+                anchor_blobs: Mutex::new(Vec::new()),
             })
         }
 
@@ -779,18 +818,32 @@ mod tests {
     }
 
     impl RouteAdmitter for FakePolicy {
-        fn admit_route<'a>(&'a self, _: &'a SealedToApi) -> BoxFuture<'a, RouteAdmission> {
+        fn admit_route<'a>(&'a self, _: &'a RouteBlob) -> BoxFuture<'a, RouteAdmission> {
             Box::pin(async { RouteAdmission::Refuse(RouteRejectCode::NotOffered) })
         }
 
         fn anchor<'a>(
             &'a self,
             lease_serial: &'a [u8; TOKEN_SERIAL_LEN],
-            _: &'a SealedToApi,
+            sealed_anchor: &'a RouteBlob,
         ) -> BoxFuture<'a, AnchorVerdict> {
             self.anchor_calls.lock().push(*lease_serial);
+            self.anchor_blobs.lock().push(sealed_anchor.clone());
             Box::pin(async move { self.verdict })
         }
+    }
+
+    fn blob(fill: u8) -> RouteBlob {
+        RouteBlob::V1(warrenguard_multihop::SealedToApi::from_bytes(
+            &[fill; warrenguard_multihop::SEALED_TO_API_LEN],
+        ))
+    }
+
+    fn blob_v2(fill: u8) -> warrenguard_multihop::SealedToApiV2 {
+        let suite = warrenguard_multihop::ROUTE_ADMISSION_V2_SUITE;
+        let mut bytes = vec![fill; warrenguard_multihop::sealed_to_api_v2_len(suite)];
+        bytes[..2].copy_from_slice(&suite.id().to_be_bytes());
+        warrenguard_multihop::SealedToApiV2::from_slice(&bytes).expect("a v2 blob")
     }
 
     /// Admits every token on the serial of its first 32 bytes, or refuses.
@@ -839,7 +892,7 @@ mod tests {
 
     fn frame(fill: u8, token: Option<u8>) -> AnchorRequestFrame {
         AnchorRequestFrame {
-            sealed_anchor: SealedToApi::from_bytes(&[fill; SEALED_TO_API_LEN]),
+            sealed_anchor: blob(fill),
             session_token: token
                 .map(|t| Box::new(SessionToken([t; warrenguard_wire::SESSION_TOKEN_LEN]))),
         }
@@ -892,6 +945,86 @@ mod tests {
             "the policy is asked on the lease serial"
         );
         assert_eq!(registry.live_anchor_serials(), vec![MAIN]);
+    }
+
+    #[tokio::test]
+    async fn a_v2_anchor_in_parts_reaches_the_policy_once_whole_and_its_repeat_is_deduplicated() {
+        let registry = registry_with_main();
+        let policy = FakePolicy::answering(RouteAnchorStatus::Bound);
+        let (tx, mut rx) = mpsc::channel(8);
+        let ctx = AnchorContext {
+            registry: None,
+            key: Some(main_key()),
+            reply: tx.clone(),
+            token_admitter: None,
+            route: None,
+            parts: Mutex::default(),
+        };
+        let request = warrenguard_multihop::RouteAnchorRequestV2 {
+            sealed_anchor: blob_v2(0xB2),
+            session_token: None,
+        };
+        let parts: Vec<_> = request
+            .to_parts(5)
+            .expect("parts")
+            .into_iter()
+            .map(|msg| match msg {
+                WarrenControlMessage::RouteAnchorRequestPart {
+                    request_id,
+                    index,
+                    count,
+                    bytes,
+                } => (request_id, index, count, bytes),
+                other => panic!("a part, got {other:?}"),
+            })
+            .collect();
+        assert!(parts.len() > 1, "a v2 anchor does not fit one datagram");
+        // What the pump does with each part: the registry is the one place
+        // a test can hold a fake connection, so the completed registration
+        // is handed to it as `submit_part` does.
+        let send_all = |ctx: &AnchorContext| {
+            let mut done = None;
+            for (id, index, count, bytes) in &parts {
+                assert!(done.is_none(), "complete only on the last part");
+                done = ctx.reassemble(*id, *index, *count, bytes);
+            }
+            let (digest, frame) = done.expect("whole once every part is in");
+            registry.handle_anchor_request(
+                MAIN,
+                digest,
+                frame,
+                tx.clone(),
+                None,
+                Arc::clone(&policy) as Arc<dyn RouteAdmitter>,
+            );
+        };
+        let (id, index, count, bytes) = &parts[0];
+        assert!(ctx.reassemble(*id, *index, *count, bytes).is_none());
+        nothing_sent(&mut rx).await;
+        send_all(&ctx);
+        assert_eq!(next_ack(&mut rx).await, (0, 32));
+        assert_eq!(
+            *policy.anchor_blobs.lock(),
+            vec![RouteBlob::V2(blob_v2(0xB2))],
+            "the policy gets the v2 blob, whole"
+        );
+        send_all(&ctx);
+        assert_eq!(next_ack(&mut rx).await, (0, 32));
+        assert_eq!(
+            policy.calls().len(),
+            1,
+            "the repeat is answered from the slot"
+        );
+    }
+
+    #[test]
+    fn a_v2_locator_is_retained_whole_for_the_deployer() {
+        let registry = MultihopSessionRegistry::<FakeConn>::new();
+        let serial = [0x45; 32];
+        registry.register_key(route_key(serial), 1, FakeConn::default());
+        let locator = RouteBlob::V2(blob_v2(0x5D));
+        registry.route.retain_locator(serial, &locator);
+        assert_eq!(registry.route_locator(&serial), Some(locator));
     }
 
     #[tokio::test]
@@ -1050,6 +1183,7 @@ mod tests {
                 reply: tx,
                 token_admitter: None,
                 route: route_admitter.map(RouteGate::new),
+                parts: Mutex::default(),
             };
             ctx.submit(b"request", frame(0xA1, None));
             assert_eq!(
@@ -1068,7 +1202,7 @@ mod tests {
         registry.register_key(route_key(serial), 1, told.clone());
         registry.register_key(route_key(serial), 2, untold.clone());
         registry.register_key(main_key(), 3, FakeConn::default());
-        let locator = SealedToApi::from_bytes(&[0x5C; SEALED_TO_API_LEN]);
+        let locator = blob(0x5C);
         registry.route.retain_locator(serial, &locator);
         let (tx, mut rx) = mpsc::channel(8);
         registry.attach_control(route_key(serial), 1, tx);
@@ -1219,14 +1353,14 @@ mod tests {
     struct SilentPolicy;
 
     impl RouteAdmitter for SilentPolicy {
-        fn admit_route<'a>(&'a self, _: &'a SealedToApi) -> BoxFuture<'a, RouteAdmission> {
+        fn admit_route<'a>(&'a self, _: &'a RouteBlob) -> BoxFuture<'a, RouteAdmission> {
             Box::pin(std::future::pending())
         }
 
         fn anchor<'a>(
             &'a self,
             _: &'a [u8; TOKEN_SERIAL_LEN],
-            _: &'a SealedToApi,
+            _: &'a RouteBlob,
         ) -> BoxFuture<'a, AnchorVerdict> {
             Box::pin(std::future::pending())
         }
@@ -1265,7 +1399,7 @@ mod tests {
         );
 
         let gate = RouteGate::new(Arc::new(SilentPolicy));
-        let locator = SealedToApi::from_bytes(&[0x11; SEALED_TO_API_LEN]);
+        let locator = blob(0x11);
         let verdict = tokio::spawn({
             let gate = gate.clone();
             async move { gate.admit_route(&locator).await }
@@ -1279,13 +1413,14 @@ mod tests {
     #[tokio::test]
     async fn route_admissions_past_the_local_limits_are_refused_unavailable() {
         let policy: Arc<dyn RouteAdmitter> = Arc::new(SilentPolicy);
-        let locator = SealedToApi::from_bytes(&[0x11; SEALED_TO_API_LEN]);
+        let locator = blob(0x11);
         // A bucket of two: the third admission in the same instant is refused
         // without reaching the policy.
         let gate = RouteGate::with_limits(Arc::clone(&policy), 0.0, 2.0, 16);
         let pending: Vec<_> = (0..2)
             .map(|_| {
                 let gate = gate.clone();
+                let locator = locator.clone();
                 tokio::spawn(async move { gate.admit_route(&locator).await })
             })
             .collect();
@@ -1298,6 +1433,7 @@ mod tests {
         let narrow = RouteGate::with_limits(policy, 100.0, 100.0, 1);
         let first = tokio::spawn({
             let narrow = narrow.clone();
+            let locator = locator.clone();
             async move { narrow.admit_route(&locator).await }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;

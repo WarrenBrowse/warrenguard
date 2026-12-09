@@ -39,9 +39,9 @@ use tokio::sync::watch;
 use warrenguard_daita::daita::{DaitaEvent, DaitaState};
 use warrenguard_multihop::{
     EncapsulatedKeyBytes, ExitId, ExitSession, KemSuite, MULTIHOP_FRAME_MAX_OVERHEAD,
-    MultihopError, ReplayWindow, WARREN_MH_DRAINING, WARREN_MH_LEASE_EXPIRED, WARREN_MH_REJECTED,
-    WarrenControlMessage, WarrenKemPrivateKey, WarrenKemPublicKey, WarrenMultihopFrame,
-    decode_frame, encode_control, encode_frame, test_support::pubkey_to_bytes,
+    MultihopError, ReplayWindow, RouteBlob, WARREN_MH_DRAINING, WARREN_MH_LEASE_EXPIRED,
+    WARREN_MH_REJECTED, WarrenControlMessage, WarrenKemPrivateKey, WarrenKemPublicKey,
+    WarrenMultihopFrame, decode_frame, encode_control, encode_frame, test_support::pubkey_to_bytes,
 };
 #[cfg(feature = "pq-hpke")]
 use warrenguard_multihop::{
@@ -70,10 +70,13 @@ use crate::metrics::{EvictReason, SetupAdmission};
 mod binding;
 mod lease;
 mod route;
+mod seal_keys;
 mod wallet;
 
 pub use binding::SessionBindingPolicy;
 pub use lease::StaleLease;
+use seal_keys::ClassicalSealKeys;
+pub use seal_keys::PreviousSealKeys;
 
 /// Retain anti-replay windows for at most this many recent epochs. Rekeys are
 /// infrequent, so a handful covers every in-flight frame around an epoch
@@ -288,6 +291,53 @@ enum Admission {
 /// a declaration into an authentication. The CRL is checked first inside
 /// `is_allowed_at`, so a refused-and-CRL'd pubkey is classified
 /// [`Admission::Banned`].
+/// A route setup request of either route admission version, its locator as
+/// the blob the control plane opens.
+struct RouteSetupRequest {
+    prefer_ipv4: Option<[u8; 4]>,
+    wants_ipv6: bool,
+    wants_daita: bool,
+    locator: RouteBlob,
+}
+
+impl RouteSetupRequest {
+    fn of(msg: &WarrenControlMessage) -> Option<Self> {
+        match msg {
+            WarrenControlMessage::IpRequestRoute {
+                prefer_ipv4,
+                wants_ipv6,
+                route_locator,
+                wants_daita,
+            }
+            | WarrenControlMessage::IpRequestRouteDated {
+                prefer_ipv4,
+                wants_ipv6,
+                route_locator,
+                wants_daita,
+                ..
+            } => Some(Self {
+                prefer_ipv4: *prefer_ipv4,
+                wants_ipv6: *wants_ipv6,
+                wants_daita: *wants_daita,
+                locator: RouteBlob::V1(*route_locator),
+            }),
+            WarrenControlMessage::IpRequestRouteV2Dated {
+                prefer_ipv4,
+                wants_ipv6,
+                route_locator,
+                wants_daita,
+                ..
+            } => Some(Self {
+                prefer_ipv4: *prefer_ipv4,
+                wants_ipv6: *wants_ipv6,
+                wants_daita: *wants_daita,
+                locator: RouteBlob::V2(route_locator.clone()),
+            }),
+            _ => None,
+        }
+    }
+}
+
 fn classify_admission(
     allowlist: Option<&AllowlistHandle>,
     control_msg: Option<&WarrenControlMessage>,
@@ -582,6 +632,8 @@ enum SetupOutcome {
 pub(crate) struct PqSetup {
     cache: Arc<PqSessionCache>,
     secret: Arc<XWingRecipientSecretKey>,
+    /// The previous generation, still opened inside its overlap.
+    previous: Option<PreviousSealKeys>,
     /// See [`ExitTerminateCtx::with_v2_drain_signal`].
     drain_signal: bool,
 }
@@ -727,7 +779,7 @@ impl SetupTermination {
 fn build_setup_termination(
     bytes: &[u8],
     exit_id: ExitId,
-    privkey: &Arc<WarrenKemPrivateKey>,
+    privkey: &Arc<ClassicalSealKeys>,
     cache: &Arc<SessionCache>,
     #[cfg(feature = "pq-hpke")] pq: Option<&PqSetup>,
 ) -> Option<SetupTermination> {
@@ -749,13 +801,15 @@ fn build_setup_termination(
         }
         let handle = pq
             .cache
-            .establish_or_get(
-                &frame.encapsulated_key,
-                &frame.pq_ct,
-                exit_id,
-                &pq.secret,
-                None,
-            )
+            .establish_or_get_by(&frame.encapsulated_key, None, || {
+                seal_keys::pq_session_for(
+                    &pq.secret,
+                    pq.previous.as_ref(),
+                    &frame,
+                    exit_id,
+                    SystemTime::now(),
+                )
+            })
             .ok()?;
         return Some(SetupTermination::V2 {
             session: handle.session,
@@ -770,7 +824,7 @@ fn build_setup_termination(
     }
     let handle = cache
         .get_or_insert(&frame.encapsulated_key, None, || {
-            ExitSession::new(privkey, &frame.encapsulated_key, exit_id)
+            privkey.session_for(&frame, exit_id, SystemTime::now())
         })
         .ok()?;
     Some(SetupTermination::V1 {
@@ -814,7 +868,7 @@ pub enum SetupSource {
 #[allow(clippy::too_many_arguments)]
 async fn accept_setup_stream(
     conn: &Connection,
-    privkey: &Arc<WarrenKemPrivateKey>,
+    privkey: &Arc<ClassicalSealKeys>,
     exit_id: ExitId,
     cache: &Arc<SessionCache>,
     ip_allocator: &Mutex<IpAllocator>,
@@ -891,7 +945,7 @@ async fn process_setup_frame(
     mut send: SendStream,
     bytes: Vec<u8>,
     conn: &Connection,
-    privkey: &Arc<WarrenKemPrivateKey>,
+    privkey: &Arc<ClassicalSealKeys>,
     exit_id: ExitId,
     cache: &Arc<SessionCache>,
     ip_allocator: &Mutex<IpAllocator>,
@@ -1070,44 +1124,40 @@ async fn process_setup_frame(
     let prefer_ipv4: Option<[u8; 4]>;
     // Set only for an admitted route session: its route serial and the
     // locator it presented, retained for the deployer's renewal.
-    let mut route: Option<([u8; 32], warrenguard_multihop::SealedToApi)> = None;
+    let mut route: Option<([u8; 32], RouteBlob)> = None;
     (
         sticky_pubkey,
         wants_ipv6,
         wants_daita,
         token_serial,
         prefer_ipv4,
-    ) = match control_msg.as_ref() {
-        //  - route `IpRequestRoute`: admitted against the device's anchored
-        //    main session through the injected `RouteAdmitter`; the route
-        //    serial becomes the sticky key. No admitter: not offered.
-        Some(
-            WarrenControlMessage::IpRequestRoute {
-                prefer_ipv4,
-                wants_ipv6,
-                route_locator,
-                wants_daita,
-            }
-            | WarrenControlMessage::IpRequestRouteDated {
-                prefer_ipv4,
-                wants_ipv6,
-                route_locator,
-                wants_daita,
-                ..
-            },
-        ) => {
+    ) = match (
+        control_msg.as_ref().and_then(RouteSetupRequest::of),
+        control_msg.as_ref(),
+    ) {
+        //  - route `IpRequestRoute` (either route admission version):
+        //    admitted against the device's anchored main session through
+        //    the injected `RouteAdmitter`; the route serial becomes the
+        //    sticky key. No admitter: not offered.
+        (Some(request), _) => {
             // A route the deployer could never renew (no registry to list
             // it) is not offered either.
             let verdict = match (route_admitter, session_registry) {
-                (Some(gate), Some(_)) => gate.admit_route(route_locator).await,
+                (Some(gate), Some(_)) => gate.admit_route(&request.locator).await,
                 _ => RouteAdmission::Refuse(warrenguard_multihop::RouteRejectCode::NotOffered),
             };
             match verdict {
                 RouteAdmission::Admit { route_serial } => {
                     crate::metrics::route_admission_metrics().record_admitted();
                     let serial = *route_serial.as_bytes();
-                    route = Some((serial, *route_locator));
-                    (Some(serial), *wants_ipv6, *wants_daita, None, *prefer_ipv4)
+                    route = Some((serial, request.locator));
+                    (
+                        Some(serial),
+                        request.wants_ipv6,
+                        request.wants_daita,
+                        None,
+                        request.prefer_ipv4,
+                    )
                 }
                 RouteAdmission::Refuse(code) => {
                     crate::metrics::route_admission_metrics().record_refused(code);
@@ -1146,26 +1196,29 @@ async fn process_setup_frame(
                 }
             }
         }
-        Some(
-            request @ (WarrenControlMessage::IpRequestV7 {
-                session_tokens,
-                wants_ipv6,
-                wants_daita,
-                prefer_ipv4,
-            }
-            | WarrenControlMessage::IpRequestV7Detailed {
-                session_tokens,
-                wants_ipv6,
-                wants_daita,
-                prefer_ipv4,
-            }
-            | WarrenControlMessage::IpRequestV7Dated {
-                session_tokens,
-                wants_ipv6,
-                wants_daita,
-                prefer_ipv4,
-                ..
-            }),
+        (
+            None,
+            Some(
+                request @ (WarrenControlMessage::IpRequestV7 {
+                    session_tokens,
+                    wants_ipv6,
+                    wants_daita,
+                    prefer_ipv4,
+                }
+                | WarrenControlMessage::IpRequestV7Detailed {
+                    session_tokens,
+                    wants_ipv6,
+                    wants_daita,
+                    prefer_ipv4,
+                }
+                | WarrenControlMessage::IpRequestV7Dated {
+                    session_tokens,
+                    wants_ipv6,
+                    wants_daita,
+                    prefer_ipv4,
+                    ..
+                }),
+            ),
         ) => {
             let admitted = match token_admitter {
                 Some(admitter) => admitter.admit(session_tokens).await,
@@ -1227,7 +1280,7 @@ async fn process_setup_frame(
                 }
             }
         }
-        other => {
+        (_, other) => {
             match classify_admission(allowlist, other, &exit_id, &encapsulated_key) {
                 Admission::Admitted => {}
                 verdict => {
@@ -1508,7 +1561,7 @@ async fn process_setup_frame(
 async fn run_setup(
     source: SetupSource,
     conn: &Connection,
-    privkey: &Arc<WarrenKemPrivateKey>,
+    privkey: &Arc<ClassicalSealKeys>,
     exit_id: ExitId,
     cache: &Arc<SessionCache>,
     ip_allocator: &Mutex<IpAllocator>,
@@ -1701,6 +1754,64 @@ pub fn derive_exit_xwing_from_identity(
     let x25519_ikm = derive_x25519_ikm_from_ed25519(signing_key);
     let (x_privkey, _x_pubkey) = derive_x25519_keypair(&x25519_ikm)?;
     let mlkem_ikm = derive_mlkem768_ikm_from_ed25519(signing_key);
+    let (secret, public) =
+        warrenguard_multihop::derive_exit_xwing_recipient(&x_privkey, &mlkem_ikm);
+    Ok((secret, public.mlkem768_ek_bytes()))
+}
+
+/// HKDF info prefix of the classical seal key IKM of generation 1 and later;
+/// the generation follows as a `u32` big-endian. Generation 0 keeps
+/// [`X25519_DERIVATION_INFO`], the derivation every exit served before
+/// rotation existed, so adopting generations changes no published key.
+const CLASSICAL_SEAL_GENERATION_INFO: &[u8] = b"warren/exit/multihop-x25519/generation/v1";
+
+/// HKDF info prefix of the ML-KEM-768 seal key IKM of generation 1 and later,
+/// the sibling of [`CLASSICAL_SEAL_GENERATION_INFO`].
+#[cfg(feature = "pq-hpke")]
+const PQ_SEAL_GENERATION_INFO: &[u8] = b"warren/exit/multihop-mlkem768/generation/v1";
+
+fn generation_ikm(signing_key: &SigningKey, prefix: &[u8], generation: u32) -> [u8; 32] {
+    let mut info = Vec::with_capacity(prefix.len() + 4);
+    info.extend_from_slice(prefix);
+    info.extend_from_slice(&generation.to_be_bytes());
+    let hk = Hkdf::<Sha256>::new(None, &signing_key.to_bytes());
+    let mut ikm = [0u8; 32];
+    hk.expand(&info, &mut ikm)
+        .expect("HKDF-Expand 32 bytes always succeeds with sha256");
+    ikm
+}
+
+/// The X25519 seal key IKM of `generation` of an exit's seal keys, to feed
+/// [`derive_x25519_keypair`]. Both seal keys rotate together: the classical
+/// key is the X25519 half of the post-quantum one, so a generation names
+/// both. Generation 0 is [`derive_x25519_ikm_from_ed25519`].
+#[must_use]
+pub fn derive_classical_seal_ikm(signing_key: &SigningKey, generation: u32) -> [u8; 32] {
+    if generation == 0 {
+        return derive_x25519_ikm_from_ed25519(signing_key);
+    }
+    generation_ikm(signing_key, CLASSICAL_SEAL_GENERATION_INFO, generation)
+}
+
+/// The X-Wing recipient secret and the ML-KEM-768 encapsulation key of
+/// `generation` of an exit's seal keys. Generation 0 is
+/// [`derive_exit_xwing_from_identity`].
+///
+/// # Errors
+///
+/// Propagates [`MultihopExitError::IkmTooShort`] from [`derive_x25519_keypair`]
+/// (not reachable here: the derived IKM is always 32 bytes).
+#[cfg(feature = "pq-hpke")]
+pub fn derive_pq_seal_keys(
+    signing_key: &SigningKey,
+    generation: u32,
+) -> Result<(warrenguard_multihop::XWingRecipientSecretKey, Vec<u8>), MultihopExitError> {
+    if generation == 0 {
+        return derive_exit_xwing_from_identity(signing_key);
+    }
+    let (x_privkey, _x_pubkey) =
+        derive_x25519_keypair(&derive_classical_seal_ikm(signing_key, generation))?;
+    let mlkem_ikm = generation_ikm(signing_key, PQ_SEAL_GENERATION_INFO, generation);
     let (secret, public) =
         warrenguard_multihop::derive_exit_xwing_recipient(&x_privkey, &mlkem_ikm);
     Ok((secret, public.mlkem768_ek_bytes()))
@@ -2082,14 +2193,26 @@ impl PqSessionCache {
     }
 
     /// Establish (setup/rekey frame, `pq_ct` present) or return the cached PQ
-    /// session for `encapsulated_key`. A cache miss runs one X-Wing decapsulation
-    /// (gated by the shared DoS budget, since decap is the expensive step an
-    /// unauthenticated peer could otherwise drive by rotating `encapsulated_key`).
+    /// session for `encapsulated_key`. A cache miss runs `build`, the X-Wing
+    /// decapsulation (gated by the shared DoS budget, since decap is the
+    /// expensive step an unauthenticated peer could otherwise drive by
+    /// rotating `encapsulated_key`).
     ///
     /// # Errors
     ///
     /// - [`MultihopError::SessionCreateRateLimited`] if the create budget is spent.
-    /// - Propagates [`PqExitSession::new`] decapsulation failures.
+    /// - Propagates the decapsulation failures of `build`.
+    fn establish_or_get_by(
+        &self,
+        encapsulated_key: &EncapsulatedKeyBytes,
+        budget: Option<&mut ConnCreateBudget>,
+        build: impl FnOnce() -> Result<PqExitSession, MultihopError>,
+    ) -> Result<PqSessionHandle, MultihopError> {
+        self.establish_or_get_by_at(encapsulated_key, budget, build, Instant::now())
+    }
+
+    /// [`Self::establish_or_get_by`] with one key, as the tests drive it.
+    #[cfg(test)]
     fn establish_or_get(
         &self,
         encapsulated_key: &EncapsulatedKeyBytes,
@@ -2108,8 +2231,8 @@ impl PqSessionCache {
         )
     }
 
-    /// [`Self::establish_or_get`] at an explicit `now`. The decapsulation
-    /// runs with the cache unlocked, as in [`SessionCache::get_or_insert_at`].
+    /// [`Self::establish_or_get`] at an explicit `now`.
+    #[cfg(test)]
     fn establish_or_get_at(
         &self,
         encapsulated_key: &EncapsulatedKeyBytes,
@@ -2117,6 +2240,23 @@ impl PqSessionCache {
         exit_id: ExitId,
         secret: &XWingRecipientSecretKey,
         budget: Option<&mut ConnCreateBudget>,
+        now: Instant,
+    ) -> Result<PqSessionHandle, MultihopError> {
+        self.establish_or_get_by_at(
+            encapsulated_key,
+            budget,
+            || PqExitSession::new(secret, encapsulated_key, pq_ct, exit_id),
+            now,
+        )
+    }
+
+    /// [`Self::establish_or_get_by`] at an explicit `now`. `build` runs with
+    /// the cache unlocked, as in [`SessionCache::get_or_insert_at`].
+    fn establish_or_get_by_at(
+        &self,
+        encapsulated_key: &EncapsulatedKeyBytes,
+        budget: Option<&mut ConnCreateBudget>,
+        build: impl FnOnce() -> Result<PqExitSession, MultihopError>,
         now: Instant,
     ) -> Result<PqSessionHandle, MultihopError> {
         {
@@ -2134,12 +2274,7 @@ impl PqSessionCache {
                 return Err(MultihopError::SessionCreateRateLimited);
             }
         }
-        let session = Arc::new(PqExitSession::new(
-            secret,
-            encapsulated_key,
-            pq_ct,
-            exit_id,
-        )?);
+        let session = Arc::new(build()?);
         let mut guard = self.inner.lock();
         let ttl = self.ttl;
         if let Some(existing) = live_entry(&mut guard.map, encapsulated_key, now, ttl) {
@@ -4590,7 +4725,9 @@ impl SessionRatePolicy {
 #[derive(Clone)]
 pub struct ExitTerminateCtx<T: PacketDevice + Clone> {
     cache: Arc<SessionCache>,
-    privkey: Arc<WarrenKemPrivateKey>,
+    /// The classical seal key, and the previous generation of both seal
+    /// keys while its overlap lasts ([`Self::with_previous_seal_keys`]).
+    privkey: Arc<ClassicalSealKeys>,
     exit_id: ExitId,
     tun: T,
     daita: Arc<DaitaSource>,
@@ -4695,7 +4832,7 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
         tokio::spawn(patrol_stale_downlinks(router.clone()));
         Self {
             cache: Arc::new(SessionCache::new()),
-            privkey: Arc::new(exit_x25519_privkey),
+            privkey: Arc::new(ClassicalSealKeys::new(exit_x25519_privkey)),
             exit_id,
             uplink_queues: Arc::new(vec![tun.clone()]),
             next_uplink: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -4809,6 +4946,16 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
         self
     }
 
+    /// Keep opening sessions sealed to the previous generation of this exit's
+    /// seal keys until `previous`'s deadline, after a rotation: the key a
+    /// client seals to comes from its last directory, which still names the
+    /// previous generation until it fetches the next one.
+    #[must_use]
+    pub fn with_previous_seal_keys(mut self, previous: PreviousSealKeys) -> Self {
+        self.privkey = Arc::new(self.privkey.with_previous(previous));
+        self
+    }
+
     /// Give `/v2` sessions the drain signal `/v1` sessions always get: the
     /// sealed `ExitDraining` advisory while the exit drains, then the drain
     /// close at the deadline. Without it a draining exit refuses new
@@ -4831,6 +4978,7 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
         self.xwing_secret.as_ref().map(|secret| PqSetup {
             cache: self.pq_cache.clone(),
             secret: secret.clone(),
+            previous: self.privkey.previous().cloned(),
             drain_signal: self.v2_drain_signal,
         })
     }
@@ -5298,7 +5446,7 @@ fn spawn_daita_timer(
 #[allow(clippy::too_many_arguments)]
 async fn serve_terminating_connection<T>(
     conn: Connection,
-    privkey: Arc<WarrenKemPrivateKey>,
+    privkey: Arc<ClassicalSealKeys>,
     exit_id: ExitId,
     cache: Arc<SessionCache>,
     tun: T,
@@ -5546,7 +5694,7 @@ async fn serve_terminating_connection<T>(
             let handle = match cache_rx.get_or_insert(
                 &frame.encapsulated_key,
                 Some(&mut create_budget),
-                || ExitSession::new(&privkey, &frame.encapsulated_key, exit_id),
+                || privkey.session_for(&frame, exit_id, SystemTime::now()),
             ) {
                 Ok(h) => h,
                 Err(_) => {
@@ -5615,6 +5763,16 @@ async fn serve_terminating_connection<T>(
                 UplinkKind::AnchorRequest(frame) => {
                     report.control_frames += 1;
                     anchor.submit(&plaintext, *frame);
+                    continue;
+                }
+                UplinkKind::AnchorRequestPart {
+                    request_id,
+                    index,
+                    count,
+                    bytes,
+                } => {
+                    report.control_frames += 1;
+                    anchor.submit_part(request_id, index, count, &bytes);
                     continue;
                 }
                 UplinkKind::LeaseRefresh(token) => {
@@ -5997,12 +6155,18 @@ async fn serve_pq_datagram_pump<T>(
                     }
                 }
             } else {
-                match pq_rx.cache.establish_or_get(
+                match pq_rx.cache.establish_or_get_by(
                     &frame.encapsulated_key,
-                    &frame.pq_ct,
-                    exit_id,
-                    &pq_rx.secret,
                     Some(&mut create_budget),
+                    || {
+                        seal_keys::pq_session_for(
+                            &pq_rx.secret,
+                            pq_rx.previous.as_ref(),
+                            &frame,
+                            exit_id,
+                            SystemTime::now(),
+                        )
+                    },
                 ) {
                     Ok(h) => h,
                     Err(_) => {
@@ -6062,6 +6226,16 @@ async fn serve_pq_datagram_pump<T>(
                 UplinkKind::AnchorRequest(frame) => {
                     report.control_frames += 1;
                     anchor.submit(&plaintext, *frame);
+                    continue;
+                }
+                UplinkKind::AnchorRequestPart {
+                    request_id,
+                    index,
+                    count,
+                    bytes,
+                } => {
+                    report.control_frames += 1;
+                    anchor.submit_part(request_id, index, count, &bytes);
                     continue;
                 }
                 UplinkKind::LeaseRefresh(token) => {
@@ -6276,6 +6450,7 @@ fn attach_route_control(
         reply: control_tx,
         token_admitter,
         route: route_admitter,
+        parts: parking_lot::Mutex::default(),
     }
 }
 
@@ -10167,6 +10342,11 @@ mod tests {
     use warrenguard_multihop::{ClientSession, try_decode_control};
 
     const ANTI_ORACLE_EXIT_IKM: [u8; 32] = [0x77; 32];
+
+    /// The generation-1 classical IKM of the identity `[0x42; 32]`, computed
+    /// with Python's `hmac` (HKDF-SHA256, empty salt).
+    const GENERATION_1_X25519_IKM_HEX: &str =
+        "305423624773af5fd956b13f116c86dfdfed637a6465a6b74a3242424cf74959";
     const ANTI_ORACLE_EXIT_ID: [u8; 16] = [0xAB; 16];
 
     struct TerminatingExit {
@@ -11222,6 +11402,157 @@ mod tests {
             }
             other => panic!("expected a sealed IpAssign reply, got {other:?}"),
         }
+    }
+
+    /// An exit rotated to seal key generation 1, holding generation 0 as its
+    /// previous one until `previous_until`, and the generation-0 material a
+    /// client whose directory predates the rotation seals to.
+    #[cfg(feature = "pq-hpke")]
+    fn spawn_rotated_exit(previous_until: SystemTime) -> (TerminatingExitPq, TerminatingExit) {
+        let exit_key = SigningKey::from_bytes(&[0x42; 32]);
+        let key_pair = |generation| {
+            derive_x25519_keypair(&derive_classical_seal_ikm(&exit_key, generation))
+                .expect("x25519 keypair")
+        };
+        let (current_x25519, current_pub) = key_pair(1);
+        let (previous_x25519, previous_pub) = key_pair(0);
+        let (current_xwing, current_ek) = derive_pq_seal_keys(&exit_key, 1).expect("xwing derive");
+        let (previous_xwing, previous_ek) =
+            derive_pq_seal_keys(&exit_key, 0).expect("xwing derive");
+        assert_ne!(
+            current_ek, previous_ek,
+            "a generation names a new post-quantum key"
+        );
+        assert_ne!(
+            pubkey_to_bytes(&current_pub),
+            pubkey_to_bytes(&previous_pub),
+            "a generation names a new classical key"
+        );
+        let ctx = ExitTerminateCtx::new(
+            current_x25519,
+            ExitId::from_bytes(ANTI_ORACLE_EXIT_ID),
+            warrenguard_transport_core::FakeTun::new(),
+            None,
+            None,
+            v4_alloc(),
+            None,
+            None,
+        )
+        .with_xwing_secret(Arc::new(current_xwing))
+        .with_previous_seal_keys(
+            PreviousSealKeys::new(previous_x25519, previous_until)
+                .with_xwing(Arc::new(previous_xwing)),
+        );
+        let ExitHarness {
+            addr,
+            sni,
+            endpoint,
+            accept_task,
+        } = spawn_exit_accept_loop(&exit_key, ctx);
+        let sealed_to_previous_pq = TerminatingExitPq {
+            addr,
+            sni: sni.clone(),
+            exit_x25519_pub: pubkey_to_bytes(&previous_pub),
+            mlkem_ek: previous_ek,
+            _endpoint: endpoint.clone(),
+            accept_task: tokio::spawn(async {}),
+        };
+        let sealed_to_previous_classical = TerminatingExit {
+            addr,
+            sni,
+            exit_pub: previous_pub,
+            _endpoint: endpoint,
+            accept_task,
+        };
+        (sealed_to_previous_pq, sealed_to_previous_classical)
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    fn plain_ip_request() -> WarrenControlMessage {
+        WarrenControlMessage::IpRequest {
+            prefer_ipv4: None,
+            client_pubkey: None,
+            wants_ipv6: false,
+            pop_sig: None,
+            wants_daita: false,
+        }
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exit_opens_a_session_sealed_to_the_previous_kem_key_inside_the_overlap_and_refuses_it_after()
+     {
+        let inside = SystemTime::now() + Duration::from_secs(3600);
+        let (exit, _classical) = spawn_rotated_exit(inside);
+        assert!(
+            matches!(
+                client_setup_roundtrip_pq(&exit, plain_ip_request()).await,
+                Some(WarrenControlMessage::IpAssign { .. })
+            ),
+            "inside the overlap a client still holding the previous directory is served"
+        );
+
+        let after = SystemTime::now() - Duration::from_secs(1);
+        let (exit, _classical) = spawn_rotated_exit(after);
+        assert_eq!(
+            client_setup_roundtrip_pq(&exit, plain_ip_request()).await,
+            None,
+            "past the overlap the previous key opens nothing"
+        );
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_classical_setup_sealed_to_the_previous_key_opens_only_inside_the_overlap() {
+        let (_pq, exit) = spawn_rotated_exit(SystemTime::now() + Duration::from_secs(3600));
+        let (detail, _) = client_setup_roundtrip(&exit, |_| plain_ip_request()).await;
+        assert!(
+            matches!(detail, Some(WarrenControlMessage::IpAssign { .. })),
+            "inside the overlap, got {detail:?}"
+        );
+
+        let (_pq, exit) = spawn_rotated_exit(SystemTime::now() - Duration::from_secs(1));
+        let (detail, _) = client_setup_roundtrip(&exit, |_| plain_ip_request()).await;
+        assert_eq!(detail, None, "past the overlap");
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rotated_exit_serves_its_current_generation() {
+        let exit_key = SigningKey::from_bytes(&[0x42; 32]);
+        let (rotated, _classical) = spawn_rotated_exit(SystemTime::now() - Duration::from_secs(1));
+        let (current_xwing, current_ek) = derive_pq_seal_keys(&exit_key, 1).expect("xwing derive");
+        let current = TerminatingExitPq {
+            addr: rotated.addr,
+            sni: rotated.sni.clone(),
+            exit_x25519_pub: current_xwing.x25519_pubkey(),
+            mlkem_ek: current_ek,
+            _endpoint: rotated._endpoint.clone(),
+            accept_task: tokio::spawn(async {}),
+        };
+        assert!(matches!(
+            client_setup_roundtrip_pq(&current, plain_ip_request()).await,
+            Some(WarrenControlMessage::IpAssign { .. })
+        ));
+    }
+
+    #[test]
+    fn generation_zero_is_the_identity_derivation_and_later_ones_are_pinned() {
+        let exit_key = SigningKey::from_bytes(&[0x42; 32]);
+        assert_eq!(
+            derive_classical_seal_ikm(&exit_key, 0),
+            derive_x25519_ikm_from_ed25519(&exit_key),
+            "adopting generations changes no published key"
+        );
+        assert_eq!(
+            hex::encode(derive_classical_seal_ikm(&exit_key, 1)),
+            GENERATION_1_X25519_IKM_HEX,
+            "HKDF-SHA256(salt none, ikm = seed, info = prefix || u32 BE), computed apart"
+        );
+        assert_ne!(
+            derive_classical_seal_ikm(&exit_key, 1),
+            derive_classical_seal_ikm(&exit_key, 2)
+        );
     }
 
     fn expect_app_close(err: &quinn::ConnectionError) -> (u64, Vec<u8>) {

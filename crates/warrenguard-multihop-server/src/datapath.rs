@@ -399,8 +399,17 @@ fn reflection_flow(dropped: &[u8]) -> u64 {
 /// The anchor registration a main session sent as an uplink datagram.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AnchorRequestFrame {
-    pub(crate) sealed_anchor: warrenguard_multihop::SealedToApi,
+    pub(crate) sealed_anchor: warrenguard_multihop::RouteBlob,
     pub(crate) session_token: Option<Box<warrenguard_wire::SessionToken>>,
+}
+
+impl From<warrenguard_multihop::RouteAnchorRequestV2> for AnchorRequestFrame {
+    fn from(request: warrenguard_multihop::RouteAnchorRequestV2) -> Self {
+        Self {
+            sealed_anchor: warrenguard_multihop::RouteBlob::V2(request.sealed_anchor),
+            session_token: request.session_token.map(Box::new),
+        }
+    }
 }
 
 /// What an authenticated uplink datagram turned out to be, once it has
@@ -416,6 +425,19 @@ pub(crate) enum UplinkKind {
     /// A `RouteAnchorRequest`: never forwarded either, but handed to the
     /// session's anchor handler.
     AnchorRequest(Box<AnchorRequestFrame>),
+    /// A `RouteAnchorRequestPart`: one part of a route admission `v2`
+    /// anchor registration, handed to the session's anchor handler, which
+    /// puts the parts back together.
+    AnchorRequestPart {
+        /// The registration the part belongs to.
+        request_id: u16,
+        /// The part's place.
+        index: u8,
+        /// How many parts the registration has.
+        count: u8,
+        /// The part's bytes.
+        bytes: Vec<u8>,
+    },
     /// A `LeaseRefresh`: never forwarded, handed to the session's lease
     /// handler with the token it carries, if any. Every other control frame
     /// is dropped.
@@ -447,9 +469,22 @@ pub(crate) fn classify_uplink(plaintext: &[u8]) -> UplinkKind {
             session_token,
         })) => {
             return UplinkKind::AnchorRequest(Box::new(AnchorRequestFrame {
-                sealed_anchor,
+                sealed_anchor: warrenguard_multihop::RouteBlob::V1(sealed_anchor),
                 session_token,
             }));
+        }
+        Ok(Some(warrenguard_multihop::WarrenControlMessage::RouteAnchorRequestPart {
+            request_id,
+            index,
+            count,
+            bytes,
+        })) => {
+            return UplinkKind::AnchorRequestPart {
+                request_id,
+                index,
+                count,
+                bytes,
+            };
         }
         Ok(Some(warrenguard_multihop::WarrenControlMessage::LeaseRefresh { session_token })) => {
             return UplinkKind::LeaseRefresh(session_token);
@@ -1592,11 +1627,33 @@ pub(crate) mod tests {
         .expect("encode");
         match classify_uplink(&request) {
             UplinkKind::AnchorRequest(frame) => {
-                assert_eq!(frame.sealed_anchor, sealed);
+                assert_eq!(
+                    frame.sealed_anchor,
+                    warrenguard_multihop::RouteBlob::V1(sealed)
+                );
                 assert!(frame.session_token.is_none());
             }
             other => panic!("an anchor request must reach its handler, got {other:?}"),
         }
+        let part = warrenguard_multihop::encode_control(
+            &warrenguard_multihop::WarrenControlMessage::RouteAnchorRequestPart {
+                request_id: 9,
+                index: 1,
+                count: 2,
+                bytes: vec![0x77; 3],
+            },
+        )
+        .expect("encode");
+        assert_eq!(
+            classify_uplink(&part),
+            UplinkKind::AnchorRequestPart {
+                request_id: 9,
+                index: 1,
+                count: 2,
+                bytes: vec![0x77; 3],
+            },
+            "a part of a v2 registration reaches the handler that reassembles it"
+        );
         let ack = warrenguard_multihop::encode_control(
             &warrenguard_multihop::WarrenControlMessage::RouteAnchorAck {
                 status: 0,

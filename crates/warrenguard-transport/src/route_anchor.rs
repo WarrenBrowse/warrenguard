@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use warrenguard_multihop::{
-    ExitId, RouteAnchorSecret, RouteAnchorStatus, RouteEndReason, RouteKemPublicKey,
-    RouteRejectCode, RouteSealError, SealedToApi, WarrenControlMessage, encode_control,
-    seal_route_anchor, seal_route_locator, session_token_serial,
+    ExitId, RouteAnchorRequestV2, RouteAnchorSecret, RouteAnchorStatus, RouteBlob, RouteEndReason,
+    RouteKem, RouteRejectCode, RouteSealError, WarrenControlMessage, encode_control,
+    session_token_serial,
 };
 use warrenguard_wire::SessionToken;
 
@@ -28,11 +28,13 @@ use crate::multihop::MultiHopClient;
 use crate::supervisor::SessionTokenProvider;
 
 /// What a main supervisor needs to anchor: the control plane's route KEM
-/// key, as published in its token directory.
+/// key, as published in its token directory. Its version is the route
+/// admission version of every blob the anchor seals: a `v2` key anchors
+/// with parts and presents `v2` locators.
 #[derive(Debug, Clone)]
 pub struct RouteAnchorConfig {
     /// The control plane's route KEM public key and key id.
-    pub kem: RouteKemPublicKey,
+    pub kem: RouteKem,
 }
 
 /// Where the anchor of a main session stands.
@@ -57,7 +59,7 @@ struct AnchorInner {
     /// The control plane's key, set once: at construction, or later through
     /// [`RouteAnchorHandle::provide_key`] for an anchor built before its
     /// consumer knew it.
-    kem: watch::Sender<Option<RouteKemPublicKey>>,
+    kem: watch::Sender<Option<RouteKem>>,
     state: watch::Sender<AnchorState>,
     /// Bumped on every bound verdict, so a route supervisor can tell a bind
     /// that happened after a refusal from the one that preceded it.
@@ -88,7 +90,7 @@ impl RouteAnchorHandle {
         Self::with_key(None, AnchorState::Unavailable)
     }
 
-    fn with_key(kem: Option<RouteKemPublicKey>, state: AnchorState) -> Self {
+    fn with_key(kem: Option<RouteKem>, state: AnchorState) -> Self {
         Self(Arc::new(AnchorInner {
             secret: RouteAnchorSecret::generate(),
             kem: watch::channel(kem).0,
@@ -102,7 +104,8 @@ impl RouteAnchorHandle {
     /// plane binds the secret sealed to it: returns `false`, and changes
     /// nothing, when the anchor already has one.
     #[must_use = "false means the anchor kept the key it already had"]
-    pub fn provide_key(&self, kem: RouteKemPublicKey) -> bool {
+    pub fn provide_key(&self, kem: impl Into<RouteKem>) -> bool {
+        let kem = kem.into();
         self.0.kem.send_if_modified(|current| {
             if current.is_some() {
                 return false;
@@ -144,16 +147,16 @@ impl RouteAnchorHandle {
     ///
     /// [`RouteSealError`] when the route KEM key refuses the seal, and
     /// [`RouteSealError::Seal`] when the anchor has no key yet.
-    pub fn seal_locator(&self, exit_id: &ExitId) -> Result<SealedToApi, RouteSealError> {
+    pub fn seal_locator(&self, exit_id: &ExitId) -> Result<RouteBlob, RouteSealError> {
         let kem = self.0.kem.borrow();
         let kem = kem.as_ref().ok_or(RouteSealError::Seal)?;
-        seal_route_locator(kem, &self.0.secret, exit_id)
+        kem.seal_locator(&self.0.secret, exit_id)
     }
 
-    fn seal_anchor(&self, serial: &[u8; 32]) -> Result<SealedToApi, RouteSealError> {
+    fn seal_anchor(&self, serial: &[u8; 32]) -> Result<RouteBlob, RouteSealError> {
         let kem = self.0.kem.borrow();
         let kem = kem.as_ref().ok_or(RouteSealError::Seal)?;
-        seal_route_anchor(kem, &self.0.secret, serial)
+        kem.seal_anchor(&self.0.secret, serial)
     }
 
     /// How many bound verdicts this anchor has had.
@@ -326,6 +329,8 @@ pub(crate) async fn run_anchoring(
     let mut serial = refreshed;
     let mut token: Option<SessionToken> = None;
     let mut stack: Option<std::collections::VecDeque<SessionToken>> = None;
+    // Names each `v2` registration, so the exit never joins parts of two.
+    let mut request_id: u16 = 0;
     loop {
         // The lease moved onto a refreshed token: the anchor follows it, and
         // the session needs no token for that. Compared with the last value
@@ -339,14 +344,12 @@ pub(crate) async fn run_anchoring(
             serial = current;
             token = None;
         }
-        let Ok(sealed) = anchor.seal_anchor(&serial) else {
-            anchor.set_state(AnchorState::Unavailable);
-            return;
-        };
-        let Ok(request) = encode_control(&WarrenControlMessage::RouteAnchorRequest {
-            sealed_anchor: sealed,
-            session_token: token.map(Box::new),
-        }) else {
+        request_id = request_id.wrapping_add(1);
+        let Some(datagrams) = anchor
+            .seal_anchor(&serial)
+            .ok()
+            .and_then(|sealed| anchor_datagrams(sealed, token, request_id))
+        else {
             anchor.set_state(AnchorState::Unavailable);
             return;
         };
@@ -358,7 +361,10 @@ pub(crate) async fn run_anchoring(
         // plane when only the ack was lost.
         let mut verdict = None;
         for wait in schedule.waits {
-            if primary.send_packet(&request).is_err() {
+            if datagrams
+                .iter()
+                .any(|datagram| primary.send_packet(datagram).is_err())
+            {
                 return;
             }
             match tokio::time::timeout(wait, next_ack(&mut acks)).await {
@@ -483,33 +489,80 @@ async fn drain_until_closed(acks: &mut mpsc::UnboundedReceiver<RouteDownlink>) {
     while acks.recv().await.is_some() {}
 }
 
-/// The route setup request for `exit_id`, with a fresh locator.
+/// The encoded uplink datagrams of one anchor registration: the one
+/// `RouteAnchorRequest` of a `v1` blob, the parts of a `v2` one under
+/// `request_id`. `None` when encoding fails.
+fn anchor_datagrams(
+    sealed: RouteBlob,
+    token: Option<SessionToken>,
+    request_id: u16,
+) -> Option<Vec<Vec<u8>>> {
+    let messages = match sealed {
+        RouteBlob::V1(sealed_anchor) => vec![WarrenControlMessage::RouteAnchorRequest {
+            sealed_anchor,
+            session_token: token.map(Box::new),
+        }],
+        RouteBlob::V2(sealed_anchor) => RouteAnchorRequestV2 {
+            sealed_anchor,
+            session_token: token,
+        }
+        .to_parts(request_id)
+        .ok()?,
+    };
+    messages
+        .iter()
+        .map(|msg| encode_control(msg).ok())
+        .collect()
+}
+
+/// The route setup request for `exit_id`, with a fresh locator: the legacy
+/// `IpRequestRoute` for a `v1` key (dated by the caller), the dated
+/// `IpRequestRouteV2Dated` at `client_unix_secs` for a `v2` one.
 pub(crate) fn route_request(
     admission: &RouteSessionAdmission,
     exit_id: &ExitId,
     prefer_ipv4: Option<std::net::Ipv4Addr>,
     wants_ipv6: bool,
     wants_daita: bool,
+    client_unix_secs: u64,
 ) -> Result<WarrenControlMessage, RouteSealError> {
-    Ok(WarrenControlMessage::IpRequestRoute {
-        prefer_ipv4: prefer_ipv4.map(|ip| ip.octets()),
-        wants_ipv6,
-        route_locator: admission.anchor.seal_locator(exit_id)?,
-        wants_daita,
+    let prefer_ipv4 = prefer_ipv4.map(|ip| ip.octets());
+    Ok(match admission.anchor.seal_locator(exit_id)? {
+        RouteBlob::V1(route_locator) => WarrenControlMessage::IpRequestRoute {
+            prefer_ipv4,
+            wants_ipv6,
+            route_locator,
+            wants_daita,
+        },
+        RouteBlob::V2(route_locator) => WarrenControlMessage::IpRequestRouteV2Dated {
+            prefer_ipv4,
+            wants_ipv6,
+            route_locator,
+            wants_daita,
+            client_unix_secs,
+        },
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warrenguard_multihop::RouteKemSecretKey;
+    use warrenguard_multihop::{RouteKemSecretKey, SealedToApi};
 
     fn handle() -> (RouteKemSecretKey, RouteAnchorHandle) {
         let key = RouteKemSecretKey::derive(&[0x71; 32], 1).expect("kem");
         let handle = RouteAnchorHandle::new(RouteAnchorConfig {
-            kem: key.public_key().clone(),
+            kem: key.public_key().clone().into(),
         });
         (key, handle)
+    }
+
+    /// The `v1` blob a handle on a `v1` key seals.
+    fn v1(blob: Result<RouteBlob, RouteSealError>) -> SealedToApi {
+        match blob.expect("seal") {
+            RouteBlob::V1(blob) => blob,
+            other => panic!("a v1 key seals v1 blobs, got {other:?}"),
+        }
     }
 
     #[test]
@@ -518,10 +571,10 @@ mod tests {
         let a = ExitId::from_bytes([1; 16]);
         let b = ExitId::from_bytes([2; 16]);
         let to_a = key
-            .open_locator(&handle.seal_locator(&a).expect("seal"), &a)
+            .open_locator(&v1(handle.seal_locator(&a)), &a)
             .expect("opens for its exit");
         let to_b = key
-            .open_locator(&handle.seal_locator(&b).expect("seal"), &b)
+            .open_locator(&v1(handle.seal_locator(&b)), &b)
             .expect("opens for its exit");
         assert_eq!(
             to_a.anchor_ref(),
@@ -529,7 +582,7 @@ mod tests {
             "one anchor, every exit"
         );
         let anchor = key
-            .open_anchor(&handle.seal_anchor(&[9; 32]).expect("seal"), &[9; 32])
+            .open_anchor(&v1(handle.seal_anchor(&[9; 32])), &[9; 32])
             .expect("the anchor blob is bound to the serial");
         assert_eq!(anchor.anchor_ref(), to_a.anchor_ref());
         let rendered = format!("{handle:?}");
@@ -554,22 +607,91 @@ mod tests {
         assert!(handle.provide_key(key.public_key().clone()));
         assert!(!handle.provide_key(other.public_key().clone()));
 
-        key.open_locator(&handle.seal_locator(&exit).expect("seal"), &exit)
+        key.open_locator(&v1(handle.seal_locator(&exit)), &exit)
             .expect("sealed to the first key");
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[test]
+    fn a_handle_on_a_v2_key_seals_v2_blobs_and_anchors_in_parts() {
+        let key = warrenguard_multihop::RouteKemSecretKeyV2::derive(&[0x74; 32], 1).expect("kem");
+        let handle = RouteAnchorHandle::new(RouteAnchorConfig {
+            kem: key.public_key().clone().into(),
+        });
+        let exit = ExitId::from_bytes([4; 16]);
+        let RouteBlob::V2(locator) = handle.seal_locator(&exit).expect("seal") else {
+            panic!("a v2 key seals v2 locators");
+        };
+        let to_exit = key.open_locator(&locator, &exit).expect("opens");
+        let RouteBlob::V2(sealed) = handle.seal_anchor(&[9; 32]).expect("seal") else {
+            panic!("a v2 key seals v2 anchors");
+        };
+        assert_eq!(
+            key.open_anchor(&sealed, &[9; 32])
+                .expect("opens")
+                .anchor_ref(),
+            to_exit.anchor_ref(),
+            "one secret under both seals"
+        );
+
+        let datagrams = anchor_datagrams(RouteBlob::V2(sealed.clone()), None, 3).expect("encode");
+        assert!(datagrams.len() > 1, "a v2 anchor travels in parts");
+        let mut slot = warrenguard_multihop::RouteAnchorParts::default();
+        let mut whole = None;
+        for datagram in &datagrams {
+            let Ok(Some(WarrenControlMessage::RouteAnchorRequestPart {
+                request_id,
+                index,
+                count,
+                bytes,
+            })) = warrenguard_multihop::try_decode_control(datagram)
+            else {
+                panic!("every datagram is a part");
+            };
+            whole = slot.accept(request_id, index, count, &bytes);
+        }
+        assert_eq!(
+            whole.map(|request| request.sealed_anchor),
+            Some(sealed),
+            "the parts put back together are the registration"
+        );
+
+        let request = route_request(
+            &RouteSessionAdmission {
+                anchor: handle,
+                exit_offers_routes: true,
+            },
+            &exit,
+            None,
+            false,
+            false,
+            1_800_000_000,
+        )
+        .expect("request");
+        assert!(
+            matches!(
+                request,
+                WarrenControlMessage::IpRequestRouteV2Dated {
+                    client_unix_secs: 1_800_000_000,
+                    ..
+                }
+            ),
+            "a v2 route setup is the dated v2 request: {request:?}"
+        );
     }
 
     #[test]
     fn two_handles_hold_two_secrets() {
         let (key, one) = handle();
         let other = RouteAnchorHandle::new(RouteAnchorConfig {
-            kem: key.public_key().clone(),
+            kem: key.public_key().clone().into(),
         });
         let exit = ExitId::from_bytes([1; 16]);
         let a = key
-            .open_locator(&one.seal_locator(&exit).expect("seal"), &exit)
+            .open_locator(&v1(one.seal_locator(&exit)), &exit)
             .expect("open");
         let b = key
-            .open_locator(&other.seal_locator(&exit).expect("seal"), &exit)
+            .open_locator(&v1(other.seal_locator(&exit)), &exit)
             .expect("open");
         assert_ne!(a.anchor_ref(), b.anchor_ref());
         assert_ne!(

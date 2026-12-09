@@ -3454,6 +3454,19 @@ pub fn dated_route_request(
             wants_daita,
             client_unix_secs,
         },
+        WarrenControlMessage::IpRequestRouteV2Dated {
+            prefer_ipv4,
+            wants_ipv6,
+            route_locator,
+            wants_daita,
+            ..
+        } => WarrenControlMessage::IpRequestRouteV2Dated {
+            prefer_ipv4,
+            wants_ipv6,
+            route_locator,
+            wants_daita,
+            client_unix_secs,
+        },
         other => other,
     }
 }
@@ -3559,7 +3572,9 @@ fn pq_recipient_or_classical(
     min_suite: KemSuite,
 ) -> Result<Option<XWingRecipientPublicKey>, MultiHopError> {
     let offer = warrenguard_multihop::exit_seal_offer(mlkem768_ek);
-    match KemSuite::strongest_offered_at_or_above(min_suite, offer) {
+    match warrenguard_multihop::SealFloor::compiled(min_suite)
+        .negotiate(warrenguard_multihop::SEALABLE_SUITES.iter().copied(), offer)
+    {
         None => Err(MultiHopError::PostQuantumUnavailable),
         Some(KemSuite::Dhkem) => Ok(None),
         Some(_) => mlkem768_ek

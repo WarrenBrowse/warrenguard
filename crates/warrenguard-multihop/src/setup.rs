@@ -244,6 +244,8 @@ pub fn ip_assignment_from_setup_plaintext(plaintext: &[u8]) -> Result<IpAssignme
             | WarrenControlMessage::IpRequestDated { .. }
             | WarrenControlMessage::IpRequestV7Dated { .. }
             | WarrenControlMessage::IpRequestRouteDated { .. }
+            | WarrenControlMessage::IpRequestRouteV2Dated { .. }
+            | WarrenControlMessage::RouteAnchorRequestPart { .. }
             | WarrenControlMessage::SessionRekey { .. },
         )
         | None => Err(SetupError::UnexpectedReply),

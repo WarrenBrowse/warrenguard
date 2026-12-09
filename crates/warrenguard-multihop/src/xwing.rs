@@ -304,11 +304,11 @@ impl XWingRecipientSecretKey {
 
     /// Derive a recipient keypair from an X-Wing native 32-byte seed via
     /// `expandDecapsulationKey` (draft-connolly-cfrg-xwing-kem): SHAKE256(seed,
-    /// 96) splits into the ML-KEM `(d, z)` and the X25519 scalar. Used ONLY by
-    /// the KAT to replay the official single-seed vectors through the exact same
-    /// combiner and KEM code the protocol uses; Warren itself uses independent
-    /// component keys ([`Self::from_parts`]).
-    #[doc(hidden)]
+    /// 96) splits into the ML-KEM `(d, z)` and the X25519 scalar. The KAT
+    /// replays the official single-seed vectors through it, and the route
+    /// admission `v2` key derives from it; an exit's seal key keeps
+    /// independent component keys ([`Self::from_parts`]) because its X25519
+    /// half is also its `/v1` key.
     #[must_use]
     pub fn derive_from_xwing_seed(seed: &[u8; 32]) -> (Self, XWingRecipientPublicKey) {
         let mut expanded = [0u8; 96];

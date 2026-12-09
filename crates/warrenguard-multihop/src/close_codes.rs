@@ -222,6 +222,8 @@ impl RejectionReason {
             | crate::WarrenControlMessage::RouteRejected { .. }
             | crate::WarrenControlMessage::IpRequestRoute { .. }
             | crate::WarrenControlMessage::RouteAnchorRequest { .. }
+            | crate::WarrenControlMessage::IpRequestRouteV2Dated { .. }
+            | crate::WarrenControlMessage::RouteAnchorRequestPart { .. }
             | crate::WarrenControlMessage::RouteAnchorAck { .. }
             | crate::WarrenControlMessage::RouteEnded { .. }
             // A lease refresh is session upkeep; its `expired` status

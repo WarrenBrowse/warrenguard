@@ -28,6 +28,18 @@ use zeroize::Zeroizing;
 
 use crate::session::{ExitId, WarrenAead, WarrenKdf, WarrenKem};
 
+mod v2;
+
+pub use v2::{
+    ROUTE_ADMISSION_V2_SUITE, ROUTE_ANCHOR_INFO_V2, ROUTE_KEM_INFO_V2, ROUTE_LOCATOR_INFO_V2,
+    RouteBlob, RouteKem, SealedToApiV2, sealed_to_api_v2_len,
+};
+#[cfg(feature = "pq-hpke")]
+pub use v2::{
+    RouteKemPublicKeyV2, RouteKemSecretKeyV2, seal_route_anchor_v2, seal_route_locator_v2,
+    seal_route_v2_with_seeds,
+};
+
 /// Length of the anchor secret, in bytes.
 pub const ROUTE_ANCHOR_SECRET_LEN: usize = 32;
 
@@ -80,6 +92,12 @@ pub enum RouteSealError {
     /// HPKE refused to seal (unusable recipient key).
     #[error("route seal failed")]
     Seal,
+    /// A `v2` blob names a suite route admission does not seal with.
+    #[error("sealed blob names an unsupported suite")]
+    UnsupportedSuite,
+    /// A blob is not the length its version or suite gives.
+    #[error("sealed blob is malformed")]
+    Malformed,
 }
 
 /// A 32-byte anchor secret sealed to the control plane: `key_id`, the HPKE
