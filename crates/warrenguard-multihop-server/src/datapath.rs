@@ -33,7 +33,9 @@ use warrenguard_transport_core::PacketDevice;
 use warrenguard_transport_core::ip_parse::{
     PoolRefusal, SpoofRefusal, TunnelPool, classify_destination, classify_source,
 };
-use warrenguard_transport_core::{clamp_syn_mss, downlink_frag_needed, is_tcp_syn};
+use warrenguard_transport_core::{
+    clamp_syn_mss, downlink_frag_needed, is_tcp_syn, syn_clamp_budget,
+};
 
 /// Bound on each connection's downlink channel. Full ⇒ the router drops
 /// (TCP retransmits); sized for a burst without unbounded memory growth.
@@ -256,10 +258,14 @@ pub(crate) fn clamp_uplink_syn(packet: &mut [u8], conn: &Connection, frame_overh
     if !is_tcp_syn(packet) {
         return;
     }
-    clamp_mss_logged(
-        packet,
-        inner_budget(conn.max_datagram_size(), frame_overhead),
-    );
+    let live = inner_budget(conn.max_datagram_size(), frame_overhead);
+    clamp_mss_logged(packet, syn_budget(packet, live, conn));
+}
+
+/// The budget a SYN or SYN-ACK crossing `conn` is clamped to, whose live
+/// budget is `live`: [`syn_clamp_budget`] at the path MTU `conn` runs at.
+fn syn_budget(packet: &[u8], live: u16, conn: &Connection) -> u16 {
+    syn_clamp_budget(packet, live, conn.stats().path.current_mtu)
 }
 
 /// Downlink adaptation (TUN -> exit -> client) of a packet about to be
@@ -1151,6 +1157,10 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
         return ControlFlow::Continue(None);
     }
     let budget = inner_budget(conn.max_datagram_size(), frame_overhead);
+    if is_tcp_syn(&packet) {
+        let syn = syn_budget(&packet, budget, conn);
+        clamp_mss_logged(&mut packet, syn);
+    }
     match judge_against_budget(&mut packet, budget, reflections, Instant::now()) {
         BudgetVerdict::Seal => ControlFlow::Continue(Some(packet)),
         BudgetVerdict::Drop { reflection } => {

@@ -20,6 +20,8 @@
 //! multihop envelope: callers derive `max_inner` from their own live
 //! transmit budget (`max_datagram_size()` minus wire-frame overhead).
 
+use warrenguard_config::TUNNEL_MIN_MTU;
+
 const IPV4_MIN_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
 const TCP_MIN_HEADER: usize = 20;
@@ -229,6 +231,25 @@ pub fn clamp_uplink_syn(pkt: &mut [u8], budget: u16) -> Option<(u16, u16)> {
 #[must_use]
 pub fn clamp_downlink_syn(pkt: &mut [u8], budget: u16) -> Option<(u16, u16)> {
     clamp_syn_mss(pkt, budget)
+}
+
+/// The inner budget a SYN or SYN-ACK is clamped to on a connection whose live
+/// budget is `live` at path MTU `current_mtu`.
+///
+/// IPv4 takes the live budget: should the path MTU fall later, the
+/// frag-needed reflected to the sender cuts its segments. IPv6 takes the
+/// budget the connection keeps at [`TUNNEL_MIN_MTU`], where a black-hole
+/// verdict drops the path MTU: that budget is below 1280, and an IPv6 sender
+/// honours no Packet Too Big under 1280 (RFC 8200 section 5; Linux TCP drops
+/// it in `tcp_v6_err`), so a flow sized for the live budget loses every full
+/// segment until the MTU search climbs back, a stall of several seconds.
+#[must_use]
+pub fn syn_clamp_budget(pkt: &[u8], live: u16, current_mtu: u16) -> u16 {
+    if pkt.first().map(|b| b >> 4) == Some(6) {
+        live.saturating_sub(current_mtu.saturating_sub(TUNNEL_MIN_MTU))
+    } else {
+        live
+    }
 }
 
 /// Smallest inner MTU on which an inner QUIC connection can still be
@@ -788,6 +809,24 @@ mod tests {
         o.extend_from_slice(&[3, 3, 7]); // window scale
         assert!(o.len() % 4 == 0);
         o
+    }
+
+    #[test]
+    fn an_ipv6_syn_takes_the_budget_its_connection_keeps_at_the_quic_floor() {
+        // A path probed to 1452 with a live budget of 1328: a black-hole
+        // verdict takes it to the 1200 floor, which leaves 1076.
+        let v6 = v6_syn(&linux_syn_options(1440), 0x12);
+        assert_eq!(syn_clamp_budget(&v6, 1328, 1452), 1076);
+        let v4 = v4_syn(&linux_syn_options(1460), 0x12);
+        assert_eq!(syn_clamp_budget(&v4, 1328, 1452), 1328);
+    }
+
+    #[test]
+    fn an_ipv6_syn_on_a_path_at_the_quic_floor_keeps_the_live_budget() {
+        let v6 = v6_syn(&linux_syn_options(1440), 0x02);
+        assert_eq!(syn_clamp_budget(&v6, 1076, TUNNEL_MIN_MTU), 1076);
+        assert_eq!(syn_clamp_budget(&v6, 1000, TUNNEL_MIN_MTU - 100), 1000);
+        assert_eq!(syn_clamp_budget(&v6, 100, 1452), 0);
     }
 
     #[test]
