@@ -310,6 +310,25 @@ impl RateLimited {
     }
 }
 
+/// The downlink's over-budget counters, one per outcome. A dropped packet
+/// loses data and is logged every 64. A cut segment is delivered, and a
+/// sender that ignores the frag-needed has every segment cut while the
+/// budget sits at the floor, so the cut logs on the scale of the other
+/// per-packet classes.
+pub(crate) struct OverBudget {
+    pub(crate) dropped: RateLimited,
+    pub(crate) cut: RateLimited,
+}
+
+impl OverBudget {
+    pub(crate) const fn new() -> Self {
+        Self {
+            dropped: RateLimited::new(64),
+            cut: RateLimited::new(10_000),
+        }
+    }
+}
+
 /// How long the exit stays silent about a flow after reflecting an error
 /// about it. One error is all a sender needs, and the packets of that flow
 /// already in flight when the budget dropped follow the first within
@@ -1144,7 +1163,7 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
     conn: &Connection,
     tun: &T,
     frame_overhead: usize,
-    over_budget: &mut RateLimited,
+    over_budget: &mut OverBudget,
     reflections: &mut ReflectionGate,
     label: &'static str,
 ) -> ControlFlow<(), Option<Vec<u8>>> {
@@ -1167,9 +1186,9 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
     let (reflection, first) = match verdict {
         BudgetVerdict::Seal => return ControlFlow::Continue(Some(packet)),
         BudgetVerdict::Split { pieces, reflection } => {
-            if over_budget.hit() {
+            if over_budget.cut.hit() {
                 tracing::warn!(
-                    over_budget = over_budget.count(),
+                    over_budget = over_budget.cut.count(),
                     mtu_reflected = reflections.sent(),
                     budget,
                     pieces = pieces.len(),
@@ -1183,9 +1202,9 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
             (reflection, first)
         }
         BudgetVerdict::Drop { reflection } => {
-            if over_budget.hit() {
+            if over_budget.dropped.hit() {
                 tracing::warn!(
-                    over_budget = over_budget.count(),
+                    over_budget = over_budget.dropped.count(),
                     mtu_reflected = reflections.sent(),
                     budget,
                     pump = label,
@@ -1441,6 +1460,29 @@ pub(crate) mod tests {
              and then only every nth"
         );
         assert_eq!(r.count(), 9, "every hit is counted, logged or not");
+    }
+
+    #[test]
+    fn a_cut_segment_is_logged_far_less_often_than_a_dropped_packet() {
+        // On a real exit, one nested download from a sender that ignores the
+        // frag-needed had 22848 segments cut in 33 s: 358 lines at one per 64.
+        let mut logs = OverBudget::new();
+        let cut_lines = (0..22_848).filter(|_| logs.cut.hit()).count();
+        let drop_lines = (0..128).filter(|_| logs.dropped.hit()).count();
+        assert_eq!(
+            cut_lines, 3,
+            "a cut delivers the data and is routine under a deaf sender: \
+             a handful of lines, never hundreds"
+        );
+        assert_eq!(
+            drop_lines, 3,
+            "a drop loses data and stays visible every 64"
+        );
+        assert_eq!(
+            logs.dropped.count(),
+            128,
+            "cuts and drops are counted apart"
+        );
     }
 
     #[tokio::test]

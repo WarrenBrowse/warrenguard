@@ -5870,7 +5870,7 @@ async fn serve_terminating_connection<T>(
     let rate_tx = rate;
     let tx_task = tokio::spawn(async move {
         let mut report = TxReport::new(LABEL);
-        let mut over_budget = RateLimited::new(64);
+        let mut over_budget = crate::datapath::OverBudget::new();
         let mut reflections = ReflectionGate::new();
         let mut pending = std::collections::VecDeque::new();
         let mut too_large = RateLimited::new(5_000);
@@ -6329,7 +6329,7 @@ async fn serve_pq_datagram_pump<T>(
     let rate_tx = rate;
     let tx_task = tokio::spawn(async move {
         let mut report = TxReport::new(LABEL);
-        let mut over_budget = RateLimited::new(64);
+        let mut over_budget = crate::datapath::OverBudget::new();
         let mut reflections = ReflectionGate::new();
         let mut pending = std::collections::VecDeque::new();
         let mut too_large = RateLimited::new(5_000);
