@@ -18,7 +18,7 @@
     )
 )]
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -33,7 +33,9 @@ use warrenguard_transport_core::PacketDevice;
 use warrenguard_transport_core::ip_parse::{
     PoolRefusal, SpoofRefusal, TunnelPool, classify_destination, classify_source,
 };
-use warrenguard_transport_core::{clamp_syn_mss, downlink_frag_needed, is_tcp_syn};
+use warrenguard_transport_core::{
+    clamp_syn_mss, downlink_frag_needed, is_tcp_syn, split_tcp_segment,
+};
 
 /// Bound on each connection's downlink channel. Full ⇒ the router drops
 /// (TCP retransmits); sized for a burst without unbounded memory growth.
@@ -1131,8 +1133,14 @@ impl TxReport {
 /// `Break` ends the tx task (the downlink source is exhausted).
 /// `Continue(None)` means the packet was consumed without producing anything
 /// to seal (tail-dropped, or reflected as frag-needed).
+///
+/// A TCP segment cut to the budget yields its first piece and leaves the
+/// others in `pending`, which the next calls serve before reading the
+/// channel again, so the pieces leave in order.
+#[allow(clippy::too_many_arguments)] // one call per pump; a struct would only rename the list
 pub(crate) async fn next_sealable<T: PacketDevice>(
     down_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    pending: &mut VecDeque<Vec<u8>>,
     conn: &Connection,
     tun: &T,
     frame_overhead: usize,
@@ -1140,7 +1148,11 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
     reflections: &mut ReflectionGate,
     label: &'static str,
 ) -> ControlFlow<(), Option<Vec<u8>>> {
-    let Some(mut packet) = down_rx.recv().await else {
+    let next = match pending.pop_front() {
+        Some(piece) => Some(piece),
+        None => down_rx.recv().await,
+    };
+    let Some(mut packet) = next else {
         return ControlFlow::Break(());
     };
     // Over-read backpressure: drop the newest packet BEFORE sealing (and
@@ -1151,8 +1163,25 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
         return ControlFlow::Continue(None);
     }
     let budget = inner_budget(conn.max_datagram_size(), frame_overhead);
-    match judge_against_budget(&mut packet, budget, reflections, Instant::now()) {
-        BudgetVerdict::Seal => ControlFlow::Continue(Some(packet)),
+    let verdict = judge_against_budget(&mut packet, budget, reflections, Instant::now());
+    let (reflection, first) = match verdict {
+        BudgetVerdict::Seal => return ControlFlow::Continue(Some(packet)),
+        BudgetVerdict::Split { pieces, reflection } => {
+            if over_budget.hit() {
+                tracing::warn!(
+                    over_budget = over_budget.count(),
+                    mtu_reflected = reflections.sent(),
+                    budget,
+                    pieces = pieces.len(),
+                    pump = label,
+                    "tx_task: TCP segment exceeds downlink budget, cut to fit"
+                );
+            }
+            let mut pieces = pieces.into_iter();
+            let first = pieces.next();
+            pending.extend(pieces);
+            (reflection, first)
+        }
         BudgetVerdict::Drop { reflection } => {
             if over_budget.hit() {
                 tracing::warn!(
@@ -1163,14 +1192,15 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
                     "tx_task: packet exceeds downlink budget, reflecting frag-needed instead of sealing"
                 );
             }
-            if let Some(ptb) = reflection
-                && let Err(e) = tun.send(&ptb).await
-            {
-                tracing::trace!(error = %e, pump = label, "tx_task: frag-needed reflection tun write failed");
-            }
-            ControlFlow::Continue(None)
+            (reflection, None)
         }
+    };
+    if let Some(ptb) = reflection
+        && let Err(e) = tun.send(&ptb).await
+    {
+        tracing::trace!(error = %e, pump = label, "tx_task: frag-needed reflection tun write failed");
     }
+    ControlFlow::Continue(first)
 }
 
 /// What the downlink does with one inner packet, held against the budget.
@@ -1178,6 +1208,13 @@ pub(crate) async fn next_sealable<T: PacketDevice>(
 pub(crate) enum BudgetVerdict {
     /// It fits (a SYN may have been clamped to): seal it.
     Seal,
+    /// It is a TCP segment over the budget: seal `pieces` instead, in order
+    /// ([`split_tcp_segment`]), and write `reflection` into the TUN when
+    /// there is one, so a sender that honours it stops needing the cut.
+    Split {
+        pieces: Vec<Vec<u8>>,
+        reflection: Option<Vec<u8>>,
+    },
     /// It is over the budget: drop it, and write `reflection` into the TUN
     /// when there is one.
     Drop { reflection: Option<Vec<u8>> },
@@ -1191,11 +1228,13 @@ pub(crate) fn judge_against_budget(
     reflections: &mut ReflectionGate,
     now: Instant,
 ) -> BudgetVerdict {
-    match adapt_inner_for_budget(packet, budget) {
-        None => BudgetVerdict::Seal,
-        Some(ptb) => BudgetVerdict::Drop {
-            reflection: reflections.admits(packet, now).then_some(ptb),
-        },
+    let Some(ptb) = adapt_inner_for_budget(packet, budget) else {
+        return BudgetVerdict::Seal;
+    };
+    let reflection = reflections.admits(packet, now).then_some(ptb);
+    match split_tcp_segment(packet, budget) {
+        Some(pieces) => BudgetVerdict::Split { pieces, reflection },
+        None => BudgetVerdict::Drop { reflection },
     }
 }
 
@@ -2067,14 +2106,48 @@ pub(crate) mod tests {
         p
     }
 
-    /// A bulk download over a budget that just dropped: every packet in
-    /// flight is over it, and the server hears about it once.
+    /// A TCP segment of one flow `payload` bytes long, from an origin server
+    /// to a client: a valid header the cut can rewrite.
+    fn tcp_segment_of_flow(client_port: u16, payload: usize) -> Vec<u8> {
+        let mut p = downlink_of_flow(client_port);
+        p.resize(40 + payload, 0);
+        p[2..4].copy_from_slice(&((40 + payload) as u16).to_be_bytes());
+        p[32] = 0x50; // a 20-byte TCP header
+        p[33] = 0x18; // ACK + PSH
+        p
+    }
+
+    /// A bulk TCP download over a budget that just dropped: every segment in
+    /// flight is cut to fit and still sealed, and the server hears about it
+    /// once.
+    #[test]
+    fn a_burst_of_tcp_segments_over_the_budget_is_cut_and_reflected_once() {
+        let mut gate = ReflectionGate::new();
+        let now = Instant::now();
+        let verdicts: Vec<_> = (0..5)
+            .map(|_| {
+                judge_against_budget(&mut tcp_segment_of_flow(51_000, 1400), 1076, &mut gate, now)
+            })
+            .collect();
+        for (i, verdict) in verdicts.iter().enumerate() {
+            let BudgetVerdict::Split { pieces, reflection } = verdict else {
+                panic!("segment {i} must be cut, got {verdict:?}");
+            };
+            assert_eq!(pieces.len(), 2, "segment {i}");
+            assert!(pieces.iter().all(|p| p.len() <= 1076), "segment {i} fits");
+            assert_eq!(reflection.is_some(), i == 0, "segment {i}: told once");
+        }
+    }
+
+    /// A bulk download of another protocol over a budget that just dropped:
+    /// every packet in flight is over it, and the server hears about it once.
     #[test]
     fn a_burst_over_the_budget_is_dropped_and_reflected_once() {
         let mut gate = ReflectionGate::new();
         let now = Instant::now();
         let over = |port| {
             let mut p = downlink_of_flow(port);
+            p[9] = 17; // UDP: nothing to cut
             p.resize(1300, 0);
             p[2..4].copy_from_slice(&1300u16.to_be_bytes());
             p

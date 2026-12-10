@@ -15,6 +15,10 @@
 //! - [`build_frag_needed`]: synthesize ICMPv4 Fragmentation-Needed / ICMPv6
 //!   Packet-Too-Big toward the sender of a dropped too-large packet, so
 //!   non-TCP flows (inner QUIC, UDP) converge via classic PMTUD.
+//! - [`split_tcp_segment`]: cut a TCP segment that no longer fits into
+//!   segments that do, for a budget that dropped under an established
+//!   connection, where the MSS clamp came too late and the sender's PMTUD
+//!   cannot be relied on.
 //!
 //! Both operate on raw inner IP packets and know nothing about QUIC or the
 //! multihop envelope: callers derive `max_inner` from their own live
@@ -345,6 +349,133 @@ pub fn downlink_frag_needed(dropped: &[u8], budget: u16) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+/// TCP flags that belong to the end of a segment's payload (FIN, PSH): a split
+/// keeps them on its last piece only.
+const TCP_FLAGS_LAST_ONLY: u8 = 0x01 | 0x08;
+/// TCP flag that marks the first segment sent after a window reduction
+/// (CWR, RFC 3168): a split keeps it on its first piece only.
+const TCP_FLAG_FIRST_ONLY: u8 = 0x80;
+/// TCP flags whose segment is never split (SYN, RST, URG): a SYN is clamped
+/// instead, and the other two carry meaning tied to one exact segment.
+const TCP_FLAGS_NEVER_SPLIT: u8 = 0x02 | 0x04 | 0x20;
+
+/// Cuts a TCP segment longer than `budget` into consecutive segments of at
+/// most `budget` bytes that carry the same payload, so a downlink whose
+/// budget dropped under an established connection still delivers it.
+///
+/// The MSS clamp only acts at a connection's handshake. When the budget falls
+/// later (a black-hole verdict sets the QUIC path MTU to its floor), every
+/// full-size segment of an established flow is over it, and the
+/// fragmentation-needed answer to its sender is a hint the sender may not act
+/// on: Linux TCP drops an IPv6 Packet Too Big under 1280 (`tcp_v6_err`), and
+/// an anycast front end may never route the ICMP to the server holding the
+/// socket. The sender then retransmits the same size on its backoff until the
+/// QUIC MTU search raises the budget again, seconds later. Each piece copies
+/// the IP and TCP headers (options included) and moves the sequence number;
+/// FIN and PSH stay on the last piece, CWR on the first, and the IP length,
+/// IPv4 header checksum and TCP checksum are recomputed.
+///
+/// `None` when the packet fits, or is not a segment this may cut: anything but
+/// TCP directly behind the IP header (an IPv6 extension header included), an
+/// IPv4 datagram without the don't-fragment flag or that is a fragment, a SYN,
+/// RST or URG segment, a segment without payload, a truncated or inconsistent
+/// header, or a budget that leaves no room for payload after the headers.
+#[must_use]
+pub fn split_tcp_segment(pkt: &[u8], budget: u16) -> Option<Vec<Vec<u8>>> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let budget = usize::from(budget);
+    if pkt.len() <= budget {
+        return None;
+    }
+    let (ip_len, src, dst) = match pkt.first()? >> 4 {
+        4 => {
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            let header = pkt.get(..ihl).filter(|h| h.len() >= IPV4_MIN_HEADER)?;
+            let total = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            // Exactly DF: MF clear and offset zero, a whole datagram the
+            // sender forbade fragmenting, so its identification may repeat
+            // across the pieces (RFC 6864 section 4.1).
+            let df_only = u16::from_be_bytes([header[6], header[7]]) == 0x4000;
+            if total != pkt.len() || header[9] != 6 || !df_only {
+                return None;
+            }
+            let src: [u8; 4] = header[12..16].try_into().ok()?;
+            let dst: [u8; 4] = header[16..20].try_into().ok()?;
+            (
+                ihl,
+                IpAddr::V4(Ipv4Addr::from(src)),
+                IpAddr::V4(Ipv4Addr::from(dst)),
+            )
+        }
+        6 => {
+            let header = pkt.get(..IPV6_HEADER)?;
+            let payload = usize::from(u16::from_be_bytes([header[4], header[5]]));
+            if IPV6_HEADER + payload != pkt.len() || header[6] != 6 {
+                return None;
+            }
+            let src: [u8; 16] = header[8..24].try_into().ok()?;
+            let dst: [u8; 16] = header[24..40].try_into().ok()?;
+            (
+                IPV6_HEADER,
+                IpAddr::V6(Ipv6Addr::from(src)),
+                IpAddr::V6(Ipv6Addr::from(dst)),
+            )
+        }
+        _ => return None,
+    };
+    let tcp = &pkt[ip_len..];
+    let tcp_len = usize::from(*tcp.get(12)? >> 4) * 4;
+    if tcp_len < TCP_MIN_HEADER || tcp.len() <= tcp_len {
+        return None;
+    }
+    let flags = tcp[13];
+    if flags & TCP_FLAGS_NEVER_SPLIT != 0 {
+        return None;
+    }
+    let headers = ip_len + tcp_len;
+    let room = budget.checked_sub(headers).filter(|r| *r > 0)?;
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let payload = &pkt[headers..];
+    let count = payload.len().div_ceil(room);
+    let mut pieces = Vec::with_capacity(count);
+    for (i, chunk) in payload.chunks(room).enumerate() {
+        let mut piece = Vec::with_capacity(headers + chunk.len());
+        piece.extend_from_slice(&pkt[..headers]);
+        piece.extend_from_slice(chunk);
+        let len = piece.len();
+        let segment_len = len - ip_len;
+        // Every length fits u16: a piece is shorter than the original packet,
+        // whose own length field bounded it.
+        if ip_len == IPV6_HEADER {
+            piece[4..6].copy_from_slice(&(segment_len as u16).to_be_bytes());
+        } else {
+            piece[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            piece[10..12].fill(0);
+            let ck = internet_checksum(0, &piece[..ip_len]);
+            piece[10..12].copy_from_slice(&ck.to_be_bytes());
+        }
+        let t = ip_len;
+        // The offset is below the payload length, itself below 65536.
+        let offset = (i * room) as u32;
+        piece[t + 4..t + 8].copy_from_slice(&seq.wrapping_add(offset).to_be_bytes());
+        let mut piece_flags = flags;
+        if i + 1 < count {
+            piece_flags &= !TCP_FLAGS_LAST_ONLY;
+        }
+        if i > 0 {
+            piece_flags &= !TCP_FLAG_FIRST_ONLY;
+        }
+        piece[t + 13] = piece_flags;
+        piece[t + 16..t + 18].fill(0);
+        let seed = l4_pseudo_sum(src, dst, 6, segment_len as u32);
+        let ck = internet_checksum(seed, &piece[t..]);
+        piece[t + 16..t + 18].copy_from_slice(&ck.to_be_bytes());
+        pieces.push(piece);
+    }
+    Some(pieces)
 }
 
 /// True when the packet carries no transport header to quote: a fragment
@@ -761,6 +892,176 @@ mod tests {
             "test packet must be valid"
         );
         pkt
+    }
+
+    /// A valid established TCP data segment from a server to a client, with
+    /// a timestamp option (as Linux sends) and `payload` bytes counting up.
+    fn data_segment(v6: bool, payload: usize, flags: u8) -> Vec<u8> {
+        const TS_OPTION: [u8; 12] = [1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9];
+        let ip = if v6 { IPV6_HEADER } else { IPV4_MIN_HEADER };
+        let doff = TCP_MIN_HEADER + TS_OPTION.len();
+        let total = ip + doff + payload;
+        let mut pkt = vec![0u8; total];
+        if v6 {
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&((total - ip) as u16).to_be_bytes());
+            pkt[6] = 6;
+            pkt[7] = 64;
+            pkt[8..24].copy_from_slice(&Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1).octets());
+            pkt[24..40].copy_from_slice(&GW6.octets());
+        } else {
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            pkt[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+            pkt[6] = 0x40;
+            pkt[8] = 64;
+            pkt[9] = 6;
+            pkt[12..16].copy_from_slice(&[93, 184, 216, 34]);
+            pkt[16..20].copy_from_slice(&[10, 66, 0, 139]);
+            let ck = internet_checksum(0, &pkt[..ip]);
+            pkt[10..12].copy_from_slice(&ck.to_be_bytes());
+        }
+        pkt[ip..ip + 2].copy_from_slice(&443u16.to_be_bytes());
+        pkt[ip + 2..ip + 4].copy_from_slice(&51000u16.to_be_bytes());
+        pkt[ip + 4..ip + 8].copy_from_slice(&0xFFFF_FF00u32.to_be_bytes());
+        pkt[ip + 8..ip + 12].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        pkt[ip + 12] = ((doff / 4) as u8) << 4;
+        pkt[ip + 13] = flags;
+        pkt[ip + 14..ip + 16].copy_from_slice(&501u16.to_be_bytes());
+        pkt[ip + 20..ip + doff].copy_from_slice(&TS_OPTION);
+        for (i, b) in pkt[ip + doff..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let residual = if v6 {
+            tcp_v6_checksum_residual(&pkt)
+        } else {
+            tcp_v4_checksum_residual(&pkt)
+        };
+        pkt[ip + 16..ip + 18].copy_from_slice(&residual.to_be_bytes());
+        pkt
+    }
+
+    /// Every piece fits, is a valid packet on its own, and together the
+    /// pieces carry the original payload at consecutive sequence numbers.
+    fn assert_split_delivers(original: &[u8], pieces: &[Vec<u8>], budget: u16) {
+        let v6 = original[0] >> 4 == 6;
+        let ip = if v6 { IPV6_HEADER } else { IPV4_MIN_HEADER };
+        let headers = ip + usize::from(original[ip + 12] >> 4) * 4;
+        let seq0 = u32::from_be_bytes(original[ip + 4..ip + 8].try_into().unwrap());
+        let mut carried = Vec::new();
+        for (i, piece) in pieces.iter().enumerate() {
+            assert!(piece.len() <= usize::from(budget), "piece {i} fits");
+            if v6 {
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([piece[4], piece[5]])),
+                    piece.len() - IPV6_HEADER,
+                    "piece {i} payload length"
+                );
+                assert_eq!(tcp_v6_checksum_residual(piece), 0, "piece {i} TCP checksum");
+            } else {
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([piece[2], piece[3]])),
+                    piece.len(),
+                    "piece {i} total length"
+                );
+                assert_eq!(
+                    internet_checksum(0, &piece[..ip]),
+                    0,
+                    "piece {i} IP checksum"
+                );
+                assert_eq!(tcp_v4_checksum_residual(piece), 0, "piece {i} TCP checksum");
+            }
+            let seq = u32::from_be_bytes(piece[ip + 4..ip + 8].try_into().unwrap());
+            assert_eq!(
+                seq,
+                seq0.wrapping_add(carried.len() as u32),
+                "piece {i} starts where the previous one ended"
+            );
+            assert_eq!(
+                piece[ip + 8..ip + 13],
+                original[ip + 8..ip + 13],
+                "piece {i} keeps the ack and the header length"
+            );
+            assert_eq!(
+                piece[ip + 14..ip + 16],
+                original[ip + 14..ip + 16],
+                "piece {i} keeps the window"
+            );
+            assert_eq!(
+                piece[ip + 20..headers],
+                original[ip + 20..headers],
+                "piece {i} keeps the options"
+            );
+            carried.extend_from_slice(&piece[headers..]);
+        }
+        assert_eq!(
+            carried,
+            original[headers..],
+            "the payload arrives whole, in order"
+        );
+    }
+
+    #[test]
+    fn an_ipv4_segment_over_the_budget_is_cut_into_valid_segments_that_fit() {
+        // ACK + PSH + FIN + CWR, sequence number about to wrap.
+        let original = data_segment(false, 3000, 0x10 | 0x08 | 0x01 | 0x80);
+        let pieces = split_tcp_segment(&original, 1076).expect("a data segment over the budget");
+        assert_eq!(pieces.len(), 3);
+        assert_split_delivers(&original, &pieces, 1076);
+        let flags: Vec<u8> = pieces.iter().map(|p| p[20 + 13]).collect();
+        assert_eq!(
+            flags,
+            [0x10 | 0x80, 0x10, 0x10 | 0x08 | 0x01],
+            "CWR on the first piece, PSH and FIN on the last"
+        );
+    }
+
+    #[test]
+    fn an_ipv6_segment_over_the_budget_is_cut_into_valid_segments_that_fit() {
+        let original = data_segment(true, 1400, 0x10);
+        let pieces = split_tcp_segment(&original, 1076).expect("a data segment over the budget");
+        assert_eq!(pieces.len(), 2);
+        assert_split_delivers(&original, &pieces, 1076);
+    }
+
+    #[test]
+    fn a_packet_that_is_not_a_cuttable_tcp_segment_is_left_alone() {
+        let budget = 1076;
+        let fits = data_segment(false, 900, 0x10);
+        let mut udp = data_segment(false, 1400, 0x10);
+        udp[9] = 17;
+        let mut no_df = data_segment(false, 1400, 0x10);
+        no_df[6] = 0;
+        let mut fragment = data_segment(false, 1400, 0x10);
+        fragment[6] = 0x60; // DF and MF
+        let mut v6_extension = data_segment(true, 1400, 0x10);
+        v6_extension[6] = 0; // hop-by-hop options header
+        let mut lying_length = data_segment(false, 1400, 0x10);
+        lying_length[2..4].copy_from_slice(&1500u16.to_be_bytes());
+        let mut truncated_tcp = data_segment(false, 1400, 0x10);
+        truncated_tcp[20 + 12] = 0xf0; // a 60-byte TCP header
+        truncated_tcp.truncate(20 + 40);
+        let cases = [
+            ("fits", fits, budget),
+            ("UDP", udp, budget),
+            ("IPv4 without DF", no_df, budget),
+            ("IPv4 fragment", fragment, budget),
+            ("IPv6 extension header", v6_extension, budget),
+            ("IP length disagrees", lying_length, budget),
+            ("TCP header beyond the packet", truncated_tcp, 40),
+            ("SYN", data_segment(false, 1400, 0x12), budget),
+            ("RST", data_segment(false, 1400, 0x14), budget),
+            ("URG", data_segment(false, 1400, 0x30), budget),
+            (
+                "no room after the headers",
+                data_segment(false, 1400, 0x10),
+                52,
+            ),
+            ("empty", Vec::new(), budget),
+        ];
+        for (what, pkt, budget) in cases {
+            assert_eq!(split_tcp_segment(&pkt, budget), None, "{what}");
+        }
     }
 
     #[test]

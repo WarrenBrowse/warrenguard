@@ -5872,10 +5872,12 @@ async fn serve_terminating_connection<T>(
         let mut report = TxReport::new(LABEL);
         let mut over_budget = RateLimited::new(64);
         let mut reflections = ReflectionGate::new();
+        let mut pending = std::collections::VecDeque::new();
         let mut too_large = RateLimited::new(5_000);
         loop {
             let packet = match next_sealable(
                 &mut down_rx_tx,
+                &mut pending,
                 &conn_tx,
                 &tun_tx,
                 MULTIHOP_FRAME_MAX_OVERHEAD,
@@ -6329,10 +6331,12 @@ async fn serve_pq_datagram_pump<T>(
         let mut report = TxReport::new(LABEL);
         let mut over_budget = RateLimited::new(64);
         let mut reflections = ReflectionGate::new();
+        let mut pending = std::collections::VecDeque::new();
         let mut too_large = RateLimited::new(5_000);
         loop {
             let packet = match next_sealable(
                 &mut down_rx_tx,
+                &mut pending,
                 &conn_tx,
                 &tun_tx,
                 MULTIHOP_FRAME_V2_DATA_MAX_OVERHEAD,
@@ -12176,6 +12180,56 @@ mod tests {
         assert_eq!(
             received, 2,
             "a 250 B downlink budget must seal exactly two 100 B packets"
+        );
+    }
+
+    /// A TCP segment the connection's budget no longer fits reaches the
+    /// client cut into segments that do, carrying the same bytes in order: a
+    /// sender that never acts on the fragmentation-needed (an IPv6 one under
+    /// 1280, an anycast front end) is not left retransmitting into a drop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_downlink_tcp_segment_over_the_budget_reaches_the_client_cut_to_fit() {
+        let tun = warrenguard_transport_core::FakeTun::new();
+        let exit = spawn_rate_limited_exit(None, tun.clone(), None);
+        let client = data_client(&exit, |_| WarrenControlMessage::IpRequest {
+            prefer_ipv4: None,
+            client_pubkey: Some([0x3F; 32]),
+            wants_ipv6: false,
+            pop_sig: None,
+            wants_daita: false,
+        })
+        .await;
+        let mut segment = ipv4_tcp_full(RATE_PEER, client.assigned_ip, 443, 51_000);
+        segment.resize(40 + 3_000, 0);
+        segment[2..4].copy_from_slice(&3_040u16.to_be_bytes());
+        segment[32] = 0x50; // a 20-byte TCP header
+        segment[33] = 0x10; // ACK
+        for (i, b) in segment[40..].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        tun.inject_inbound(segment.clone());
+        let mut pieces = Vec::new();
+        while let Ok(Ok(datagram)) =
+            tokio::time::timeout(Duration::from_millis(700), client.conn.read_datagram()).await
+        {
+            let frame = decode_frame(&datagram).expect("a downlink frame");
+            pieces.push(
+                client
+                    .session
+                    .open_response(&frame)
+                    .expect("a downlink frame of this session"),
+            );
+        }
+        assert!(
+            pieces.len() >= 3,
+            "3000 bytes of payload cannot fit fewer than three datagrams, got {}",
+            pieces.len()
+        );
+        let carried: Vec<u8> = pieces.iter().flat_map(|p| p[40..].to_vec()).collect();
+        assert_eq!(
+            carried,
+            segment[40..],
+            "the pieces carry the segment's payload whole and in order"
         );
     }
 
