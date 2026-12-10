@@ -24,8 +24,7 @@ pub use inner_mtu::{
     CARRIER_MAX_INNER_MTU, PROXY_BUDGET_MARGIN, QUIC_SAFE_INNER_MTU, ReflectedPmtu,
     build_frag_needed, carrier_capped_inner_mtu, clamp_downlink_syn, clamp_syn_mss,
     clamp_uplink_syn, downlink_frag_needed, effective_mss, icmpv6_pseudo_sum,
-    incremental_checksum_update, internet_checksum, is_tcp_syn, syn_clamp_budget,
-    uplink_frag_needed,
+    incremental_checksum_update, internet_checksum, is_tcp_syn, uplink_frag_needed,
 };
 pub use ip_parse::{
     PoolRefusal, SpoofRefusal, TunnelPool, classify_destination, classify_source, extract_dst_ipv4,

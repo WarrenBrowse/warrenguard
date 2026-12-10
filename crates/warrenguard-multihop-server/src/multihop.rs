@@ -11812,22 +11812,10 @@ mod tests {
         conn: quinn::Connection,
         session: ClientSession,
         assigned_ip: Ipv4Addr,
-        assigned_ip6: Option<Ipv6Addr>,
         next_seq: u64,
     }
 
     impl DataClient {
-        /// Seal and send one uplink inner packet as it is.
-        fn send_packet(&mut self, pkt: &[u8]) {
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            let frame = self.session.seal(pkt, 0, seq).expect("seal data frame");
-            let bytes = encode_frame(&frame).expect("encode data frame");
-            self.conn
-                .send_datagram(bytes.into())
-                .expect("send data datagram");
-        }
-
         /// Seal and send one `len`-byte uplink IPv4 packet sourced from this
         /// session's assigned address (so the anti-spoof gate admits it).
         fn send_uplink(&mut self, len: usize) {
@@ -11840,7 +11828,13 @@ mod tests {
         fn send_uplink_from(&mut self, src: Ipv4Addr, len: usize) {
             let mut pkt = ipv4_tcp_full(src, RATE_PEER, 51_000, 443);
             pkt.resize(len, 0);
-            self.send_packet(&pkt);
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            let frame = self.session.seal(&pkt, 0, seq).expect("seal data frame");
+            let bytes = encode_frame(&frame).expect("encode data frame");
+            self.conn
+                .send_datagram(bytes.into())
+                .expect("send data datagram");
         }
     }
 
@@ -11882,7 +11876,7 @@ mod tests {
             .ok()
             .and_then(|f| session.open_response(&f).ok())
             .and_then(|p| try_decode_control(&p).ok().flatten());
-        let Some(WarrenControlMessage::IpAssign { ipv4, ipv6, .. }) = detail else {
+        let Some(WarrenControlMessage::IpAssign { ipv4, .. }) = detail else {
             panic!("expected an IpAssign, got {detail:?}");
         };
         DataClient {
@@ -11890,132 +11884,8 @@ mod tests {
             conn,
             session,
             assigned_ip: Ipv4Addr::from(ipv4),
-            assigned_ip6: ipv6.map(Ipv6Addr::from),
             next_seq: 1,
         }
-    }
-
-    /// A terminating exit with a v6 pool, so a session that asks for IPv6
-    /// gets an address and its v6 traffic is routed both ways.
-    fn spawn_dual_stack_exit(tun: warrenguard_transport_core::FakeTun) -> TerminatingExit {
-        let exit_key = SigningKey::from_bytes(&[0x42; 32]);
-        let (privkey, exit_pub) =
-            derive_x25519_keypair(&ANTI_ORACLE_EXIT_IKM).expect("x25519 keypair derives");
-        let ctx = ExitTerminateCtx::new(
-            privkey,
-            ExitId::from_bytes(ANTI_ORACLE_EXIT_ID),
-            tun,
-            None,
-            None,
-            v4_alloc(),
-            v6_alloc(),
-            None,
-        );
-        let ExitHarness {
-            addr,
-            sni,
-            endpoint,
-            accept_task,
-        } = spawn_exit_accept_loop(&exit_key, ctx);
-        TerminatingExit {
-            addr,
-            sni,
-            exit_pub,
-            _endpoint: endpoint,
-            accept_task,
-        }
-    }
-
-    /// An IPv6 TCP SYN (`flags` 0x02) or SYN-ACK (0x12) whose only option is
-    /// an MSS of `mss`.
-    fn v6_syn_with_mss(src: Ipv6Addr, dst: Ipv6Addr, flags: u8, mss: u16) -> Vec<u8> {
-        let mut pkt = vec![0u8; 40 + 24];
-        pkt[0] = 0x60;
-        pkt[4..6].copy_from_slice(&24u16.to_be_bytes());
-        pkt[6] = 6;
-        pkt[7] = 64;
-        pkt[8..24].copy_from_slice(&src.octets());
-        pkt[24..40].copy_from_slice(&dst.octets());
-        let (sport, dport) = if flags & 0x10 == 0 {
-            (51_000u16, 443u16)
-        } else {
-            (443, 51_000)
-        };
-        pkt[40..42].copy_from_slice(&sport.to_be_bytes());
-        pkt[42..44].copy_from_slice(&dport.to_be_bytes());
-        pkt[52] = 6 << 4;
-        pkt[53] = flags;
-        pkt[54..56].copy_from_slice(&65_535u16.to_be_bytes());
-        pkt[60..62].copy_from_slice(&[2, 4]);
-        pkt[62..64].copy_from_slice(&mss.to_be_bytes());
-        pkt
-    }
-
-    /// The MSS option of a packet built by [`v6_syn_with_mss`].
-    fn v6_syn_mss(pkt: &[u8]) -> u16 {
-        assert_eq!(pkt.get(60..62), Some(&[2u8, 4][..]), "an MSS option");
-        u16::from_be_bytes([pkt[62], pkt[63]])
-    }
-
-    /// No IPv6 sender honours a Packet Too Big under 1280, and a session's
-    /// budget at the QUIC floor MTU is below that, so the exit must size every
-    /// IPv6 flow for the floor at its SYN, both ways: the client's SYN (which
-    /// sets what the server sends down) and the server's SYN-ACK (which sets
-    /// what the client sends up). An IPv4 SYN keeps the live budget, since a
-    /// reflected frag-needed cuts it later.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_live_session_clamps_an_ipv6_syn_to_its_budget_at_the_quic_floor_both_ways() {
-        let tun = warrenguard_transport_core::FakeTun::new();
-        let exit = spawn_dual_stack_exit(tun.clone());
-        let mut client = data_client(&exit, |_| WarrenControlMessage::IpRequest {
-            prefer_ipv4: None,
-            client_pubkey: Some([0x5F; 32]),
-            wants_ipv6: true,
-            pop_sig: None,
-            wants_daita: false,
-        })
-        .await;
-        let assigned6 = client.assigned_ip6.expect("a v6-capable exit grants a v6");
-        let peer6 = Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0xda);
-        // A full segment of `mss` must fit the inner budget left by a
-        // 1200-byte QUIC packet after the frame overhead alone; the QUIC
-        // header and tag come off that too, so this bound is loose.
-        let fits_the_floor = |mss: u16| {
-            usize::from(mss) + 60 + MULTIHOP_FRAME_MAX_OVERHEAD
-                <= usize::from(warrenguard_config::TUNNEL_MIN_MTU)
-        };
-
-        client.send_packet(&v6_syn_with_mss(assigned6, peer6, 0x02, 1_440));
-        let up = settled_tun_outbound(&tun, 1, Duration::from_secs(5)).await;
-        assert_eq!(up.len(), 1, "the client's IPv6 SYN must reach the TUN");
-        let up_mss = v6_syn_mss(&up[0]);
-        assert!(
-            fits_the_floor(up_mss),
-            "the client's IPv6 SYN must leave sized for the QUIC floor, MSS {up_mss}"
-        );
-
-        tun.inject_inbound(v6_syn_with_mss(peer6, assigned6, 0x12, 1_440));
-        let down = loop {
-            let datagram =
-                tokio::time::timeout(Duration::from_secs(5), client.conn.read_datagram())
-                    .await
-                    .expect("the SYN-ACK reaches the client")
-                    .expect("read downlink datagram");
-            let plaintext = decode_frame(&datagram)
-                .ok()
-                .and_then(|frame| client.session.open_response(&frame).ok())
-                .expect("a downlink datagram opens");
-            if plaintext.first() != Some(&warrenguard_multihop::CONTROL_FIRST_BYTE) {
-                break plaintext;
-            }
-        };
-        let down_mss = v6_syn_mss(&down);
-        assert!(
-            fits_the_floor(down_mss),
-            "the server's IPv6 SYN-ACK must reach the client sized for the QUIC floor, MSS {down_mss}"
-        );
-
-        exit.accept_task.abort();
     }
 
     /// A downlink inner packet no path's datagram budget fits.
