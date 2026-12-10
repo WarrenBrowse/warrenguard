@@ -37,7 +37,12 @@ if [ -z "$base" ] || [ -z "${base//0/}" ]; then
   emit true "no base commit to compare with"
 fi
 if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-  git fetch --no-tags --quiet --depth=1 origin "$base" 2>/dev/null || true
+  # --depth only in a checkout that is already shallow (CI's): in a complete
+  # clone it turns the whole repository shallow at that commit, and log,
+  # merge-base and describe stopped there in two developer clones (2026-12-09).
+  depth=()
+  [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ] && depth=(--depth=1)
+  git fetch --no-tags --quiet ${depth[@]+"${depth[@]}"} origin "$base" 2>/dev/null || true
 fi
 if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
   emit true "base ${base:0:12} is unreachable"
