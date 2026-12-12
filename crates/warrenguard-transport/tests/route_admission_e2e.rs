@@ -120,6 +120,7 @@ impl SessionTokenAdmitter for Tokens {
         Box::pin(async move {
             TokenAdmission::Admit {
                 serial: session_token_serial(&tokens[0]),
+                rate: None,
             }
         })
     }

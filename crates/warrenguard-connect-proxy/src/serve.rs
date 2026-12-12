@@ -171,7 +171,7 @@ where
     };
 
     let _counted = match admit_credential(admitter, &credential).await {
-        TokenAdmission::Admit { serial } => {
+        TokenAdmission::Admit { serial, .. } => {
             let Some(counted) = config.credential_tunnels.try_open(serial) else {
                 stream.write_all(refused_response()).await?;
                 stream.flush().await?;

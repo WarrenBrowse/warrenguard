@@ -43,6 +43,7 @@ impl StubAdmitter {
     fn admitting() -> Arc<Self> {
         Self::with(TokenAdmission::Admit {
             serial: [9u8; TOKEN_SERIAL_LEN],
+            rate: None,
         })
     }
     fn with(verdict: TokenAdmission) -> Arc<Self> {
@@ -56,6 +57,7 @@ impl StubAdmitter {
         Arc::new(Self {
             verdict: TokenAdmission::Admit {
                 serial: [9u8; TOKEN_SERIAL_LEN],
+                rate: None,
             },
             calls: AtomicUsize::new(0),
             single_use_after: Some(verification),

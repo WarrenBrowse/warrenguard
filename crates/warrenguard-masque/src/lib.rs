@@ -502,7 +502,7 @@ where
                     return Err(proxy_challenge_response());
                 };
                 match admit_credential(self.admitter.as_ref(), &credential).await {
-                    TokenAdmission::Admit { serial } => {
+                    TokenAdmission::Admit { serial, .. } => {
                         let ttl = admission_ttl(
                             unix_now(),
                             self.config.admission_period,

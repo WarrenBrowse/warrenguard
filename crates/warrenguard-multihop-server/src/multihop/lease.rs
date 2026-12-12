@@ -218,7 +218,7 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
         admitter: Arc<dyn SessionTokenAdmitter>,
     ) -> LeaseRefreshStatus {
         match admitter.admit(std::slice::from_ref(&token)).await {
-            TokenAdmission::Admit { serial } => match self.rebind(key_serial, serial) {
+            TokenAdmission::Admit { serial, .. } => match self.rebind(key_serial, serial) {
                 Rebind::Done => LeaseRefreshStatus::Refreshed,
                 Rebind::HeldElsewhere | Rebind::Gone => LeaseRefreshStatus::Refused,
             },
@@ -426,7 +426,7 @@ mod tests {
                     Some(true) => {
                         let mut serial = [0u8; 32];
                         serial.copy_from_slice(&tokens[0].0[..32]);
-                        TokenAdmission::Admit { serial }
+                        TokenAdmission::Admit { serial, rate: None }
                     }
                 }
             })

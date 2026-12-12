@@ -565,7 +565,7 @@ impl<C: ClosableConn> MultihopSessionRegistry<C> {
                 };
                 let token: SessionToken = *token;
                 match admitter.admit(std::slice::from_ref(&token)).await {
-                    TokenAdmission::Admit { serial } => match self.rebind(key_serial, serial) {
+                    TokenAdmission::Admit { serial, .. } => match self.rebind(key_serial, serial) {
                         Rebind::Done => serial,
                         Rebind::HeldElsewhere | Rebind::Gone => {
                             return AnchorVerdict::status(RouteAnchorStatus::Refused);
@@ -868,7 +868,7 @@ mod tests {
                 }
                 let mut serial = [0u8; 32];
                 serial.copy_from_slice(&tokens[0].0[..32]);
-                TokenAdmission::Admit { serial }
+                TokenAdmission::Admit { serial, rate: None }
             })
         }
 

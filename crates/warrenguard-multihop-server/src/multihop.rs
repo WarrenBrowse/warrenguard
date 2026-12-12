@@ -1121,6 +1121,8 @@ async fn process_setup_frame(
     // relay cannot distinguish rejection causes.
     let sticky_pubkey: Option<[u8; 32]>;
     let token_serial: Option<[u8; 32]>;
+    // The rate class the admitted token names, if any.
+    let mut token_rate: Option<RateOverride> = None;
     let (wants_ipv6, wants_daita): (bool, bool);
     let prefer_ipv4: Option<[u8; 4]>;
     // Set only for an admitted route session: its route serial and the
@@ -1227,7 +1229,7 @@ async fn process_setup_frame(
                 None => warrenguard_server::TokenAdmission::Reject,
             };
             match admitted {
-                warrenguard_server::TokenAdmission::Admit { serial }
+                warrenguard_server::TokenAdmission::Admit { serial, .. }
                     if serial_held_by_another_session(
                         session_registry,
                         ip_allocator,
@@ -1251,8 +1253,9 @@ async fn process_setup_frame(
                     .await;
                     return None;
                 }
-                warrenguard_server::TokenAdmission::Admit { serial } => {
+                warrenguard_server::TokenAdmission::Admit { serial, rate } => {
                     crate::metrics::admission_metrics().record(SetupAdmission::TokenAdmitted);
+                    token_rate = rate;
                     (
                         Some(serial),
                         *wants_ipv6,
@@ -1536,11 +1539,14 @@ async fn process_setup_frame(
         "ip-nego: IpAssign sent over setup stream"
     );
 
-    // Budget key: the v7 serial when one was admitted (an anonymous session
-    // always runs the network default), else the asserted wallet pubkey so
-    // every connection/device of one wallet shares one budget.
+    // Budget key: the v7 serial when one was admitted (with the rate class
+    // its token names, else the network default), else the asserted wallet
+    // pubkey so every connection/device of one wallet shares one budget.
     let session_rate_key = match (token_serial, route.as_ref(), sticky_pubkey) {
-        (Some(serial), _, _) => Some(SessionRateKey::TokenSerial(serial)),
+        (Some(serial), _, _) => Some(match token_rate {
+            Some(class) => SessionRateKey::ClassedSerial(serial, class),
+            None => SessionRateKey::TokenSerial(serial),
+        }),
         (None, Some((serial, _)), _) => Some(SessionRateKey::RouteSerial(*serial)),
         (None, None, Some(wallet)) => Some(SessionRateKey::Wallet(wallet)),
         (None, None, None) => None,
@@ -4630,6 +4636,9 @@ pub enum SessionRateKey {
     Wallet([u8; 32]),
     /// v7 anonymous session: the admitted token serial.
     TokenSerial([u8; 32]),
+    /// v7 anonymous session whose token's issuer key names a rate class: the
+    /// serial, and the class it runs instead of the network default.
+    ClassedSerial([u8; TOKEN_SERIAL_LEN], RateOverride),
     /// Route session admitted against an anchor: its route serial. Runs the
     /// network default like a token session.
     RouteSerial([u8; 32]),
@@ -4697,18 +4706,35 @@ impl SessionRatePolicy {
     /// The spec `key` runs under the current policy, `None` when unlimited.
     #[must_use]
     pub fn resolve(&self, key: &SessionRateKey) -> Option<RateSpec> {
-        self.up.resolve(key)
+        match key {
+            SessionRateKey::ClassedSerial(_, RateOverride::Limit(spec)) => Some(*spec),
+            SessionRateKey::ClassedSerial(_, RateOverride::Unlimited) => None,
+            _ => self.up.resolve(key),
+        }
     }
 
     /// Uplink admission: consume `bytes` from `key`'s uplink budget,
     /// `false` when the packet must be dropped.
     pub(crate) fn admits_uplink(&self, key: &SessionRateKey, bytes: usize) -> bool {
-        self.up.try_consume(key, bytes as u64)
+        Self::admits(&self.up, key, bytes)
     }
 
     /// Downlink admission, independent budget from the uplink.
     pub(crate) fn admits_downlink(&self, key: &SessionRateKey, bytes: usize) -> bool {
-        self.down.try_consume(key, bytes as u64)
+        Self::admits(&self.down, key, bytes)
+    }
+
+    fn admits(
+        direction: &RatePolicyHandle<SessionRateKey>,
+        key: &SessionRateKey,
+        bytes: usize,
+    ) -> bool {
+        match key {
+            SessionRateKey::ClassedSerial(_, class) => {
+                direction.try_consume_carried_at(key, bytes as u64, *class, Instant::now())
+            }
+            _ => direction.try_consume(key, bytes as u64),
+        }
     }
 
     /// Drops per-key buckets idle for at least `idle` before `now`, both
@@ -10457,6 +10483,7 @@ mod tests {
     /// exit-side v7 admission branch in `process_setup_frame`.
     struct FakeMhAdmitter {
         deny: bool,
+        rate: Option<RateOverride>,
     }
 
     impl SessionTokenAdmitter for FakeMhAdmitter {
@@ -10472,7 +10499,10 @@ mod tests {
                     Some(t) => {
                         let mut serial = [0u8; 32];
                         serial.copy_from_slice(&t.0[..32]);
-                        warrenguard_server::TokenAdmission::Admit { serial }
+                        warrenguard_server::TokenAdmission::Admit {
+                            serial,
+                            rate: self.rate,
+                        }
                     }
                     None => warrenguard_server::TokenAdmission::Reject,
                 }
@@ -10533,7 +10563,10 @@ mod tests {
         let (privkey, exit_pub) =
             derive_x25519_keypair(&ANTI_ORACLE_EXIT_IKM).expect("x25519 keypair derives");
         let registry = MultihopSessionRegistry::new();
-        let admitter = Arc::new(FakeMhAdmitter { deny: false }) as Arc<dyn SessionTokenAdmitter>;
+        let admitter = Arc::new(FakeMhAdmitter {
+            deny: false,
+            rate: None,
+        }) as Arc<dyn SessionTokenAdmitter>;
         let ctx = ExitTerminateCtx::new(
             privkey,
             ExitId::from_bytes(ANTI_ORACLE_EXIT_ID),
@@ -10646,7 +10679,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn v7_ip_request_with_a_valid_token_is_admitted_bypassing_the_allowlist() {
-        let admitter = Arc::new(FakeMhAdmitter { deny: false }) as Arc<dyn SessionTokenAdmitter>;
+        let admitter = Arc::new(FakeMhAdmitter {
+            deny: false,
+            rate: None,
+        }) as Arc<dyn SessionTokenAdmitter>;
         let exit = spawn_terminating_exit_v7(v4_alloc(), admitter);
         let before = crate::metrics::admission_snapshot().count(SetupAdmission::TokenAdmitted);
         let (detail, _close) = client_setup_roundtrip(&exit, |s| {
@@ -10688,6 +10724,7 @@ mod tests {
                     {
                         return warrenguard_server::TokenAdmission::Admit {
                             serial: *token.serial().as_bytes(),
+                            rate: None,
                         };
                     }
                 }
@@ -10973,7 +11010,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn v7_ip_request_with_a_denied_token_is_rejected() {
-        let admitter = Arc::new(FakeMhAdmitter { deny: true }) as Arc<dyn SessionTokenAdmitter>;
+        let admitter = Arc::new(FakeMhAdmitter {
+            deny: true,
+            rate: None,
+        }) as Arc<dyn SessionTokenAdmitter>;
         let exit = spawn_terminating_exit_v7(v4_alloc(), admitter);
         let before = crate::metrics::admission_snapshot().count(SetupAdmission::TokenRefused);
         let (detail, _close) = client_setup_roundtrip(&exit, |s| {
@@ -11095,7 +11135,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_detailed_request_with_a_valid_token_is_admitted_like_a_plain_one() {
-        let admitter = Arc::new(FakeMhAdmitter { deny: false }) as Arc<dyn SessionTokenAdmitter>;
+        let admitter = Arc::new(FakeMhAdmitter {
+            deny: false,
+            rate: None,
+        }) as Arc<dyn SessionTokenAdmitter>;
         let exit = spawn_terminating_exit_v7(v4_alloc(), admitter);
 
         let (detail, _close) =
@@ -12264,7 +12307,10 @@ mod tests {
         // The exemption below targets a WALLET whose bytes equal the v7
         // token serial; a serial key must never match it, so the anonymous
         // session runs the capped default.
-        let admitter = Arc::new(FakeMhAdmitter { deny: false }) as Arc<dyn SessionTokenAdmitter>;
+        let admitter = Arc::new(FakeMhAdmitter {
+            deny: false,
+            rate: None,
+        }) as Arc<dyn SessionTokenAdmitter>;
         let policy = SessionRatePolicy::new();
         policy.set_policy(
             RateSpec::new(250, 1),
@@ -12284,6 +12330,48 @@ mod tests {
             got.len(),
             2,
             "a v7 serial must run the default cap, never a wallet exemption"
+        );
+    }
+
+    /// Delivered uplink packets for a v7 session whose admitter reports
+    /// `rate`, under a 250 B default that alone passes two of five.
+    async fn uplink_delivered_under_token_rate(rate: RateOverride) -> usize {
+        let admitter = Arc::new(FakeMhAdmitter {
+            deny: false,
+            rate: Some(rate),
+        }) as Arc<dyn SessionTokenAdmitter>;
+        let policy = SessionRatePolicy::new();
+        policy.set_policy(RateSpec::new(250, 1), std::iter::empty());
+        let tun = warrenguard_transport_core::FakeTun::new();
+        let exit = spawn_rate_limited_exit(Some(policy), tun.clone(), Some(admitter));
+        let mut client = data_client(&exit, |s| {
+            s.build_ip_request_v7(vec![a_session_token(0xAC)], None, false, false)
+        })
+        .await;
+        for _ in 0..5 {
+            client.send_uplink(100);
+        }
+        settled_tun_outbound(&tun, 5, Duration::from_secs(5))
+            .await
+            .len()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_v7_session_whose_token_is_exempt_runs_uncapped() {
+        assert_eq!(
+            uplink_delivered_under_token_rate(RateOverride::Unlimited).await,
+            5,
+            "the rate class the token carries must override the capped default"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_v7_session_whose_token_names_a_cap_runs_that_cap() {
+        let cap = RateSpec::new(150, 1).expect("non-zero rate");
+        assert_eq!(
+            uplink_delivered_under_token_rate(RateOverride::Limit(cap)).await,
+            1,
+            "a 150 B class budget passes one 100 B packet where the default passes two"
         );
     }
 
@@ -13549,7 +13637,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_refused_dated_token_request_learns_why_and_never_reads_rejected() {
-        let exit = spawn_terminating_exit_v7(v4_alloc(), Arc::new(FakeMhAdmitter { deny: true }));
+        let exit = spawn_terminating_exit_v7(
+            v4_alloc(),
+            Arc::new(FakeMhAdmitter {
+                deny: true,
+                rate: None,
+            }),
+        );
         let (detail, close) =
             client_setup_roundtrip(&exit, |_| WarrenControlMessage::IpRequestV7Dated {
                 prefer_ipv4: Some([0, 0, 0, 0]),

@@ -31,7 +31,7 @@ use crate::TokenBucket;
 /// A `RateSpec` always refills (`rate_bps >= 1` by construction), so it can
 /// never build the panicking zero-rate [`TokenBucket`]; "no cap" is
 /// represented by the ABSENCE of a spec (`None`), never by a sentinel value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RateSpec {
     capacity_bytes: u64,
     rate_bps: u64,
@@ -74,7 +74,7 @@ impl RateSpec {
 }
 
 /// Per-key exception to the policy default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RateOverride {
     /// This key is exempt: no cap, whatever the default says.
     Unlimited,
@@ -181,6 +181,31 @@ impl<K: Eq + Hash + Clone> RatePolicyHandle<K> {
         let Some(spec) = self.resolve(key) else {
             return true;
         };
+        self.consume_new(key, spec, bytes, now)
+    }
+
+    /// [`Self::try_consume_at`] for a key that carries its own override (a
+    /// credential that names its rate class), which wins over the per-key
+    /// table and the default. The bucket is still per key and still reset by
+    /// [`Self::set_policy`], so the caller must pass the same `carried` for
+    /// the key's whole life.
+    pub fn try_consume_carried_at(
+        &self,
+        key: &K,
+        bytes: u64,
+        carried: RateOverride,
+        now: Instant,
+    ) -> bool {
+        let RateOverride::Limit(spec) = carried else {
+            return true;
+        };
+        if let Some(b) = self.inner.buckets.read().get(key).cloned() {
+            return b.try_consume_at(bytes, now);
+        }
+        self.consume_new(key, spec, bytes, now)
+    }
+
+    fn consume_new(&self, key: &K, spec: RateSpec, bytes: u64, now: Instant) -> bool {
         let mut w = self.inner.buckets.write();
         let bucket = w
             .entry(key.clone())
@@ -355,6 +380,28 @@ mod tests {
         // The key is not banned, only forgotten: it returns with a full
         // bucket.
         assert!(h.try_consume_at(&2, 100, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_carried_override_beats_the_table_and_the_default() {
+        let h: RatePolicyHandle<&str> = RatePolicyHandle::new();
+        let mut overrides = HashMap::new();
+        overrides.insert("alice", RateOverride::Limit(spec(10, 1)));
+        h.set_policy(Some(spec(100, 1)), overrides);
+        let now = Instant::now();
+        let carried = RateOverride::Limit(spec(1_000, 1));
+        assert!(
+            h.try_consume_carried_at(&"alice", 1_000, carried, now),
+            "the carried 1000 B budget applies, not the table's 10 B one"
+        );
+        assert!(!h.try_consume_carried_at(&"alice", 1, carried, now));
+        assert!(h.try_consume_carried_at(&"bob", u64::MAX, RateOverride::Unlimited, now));
+        assert!(h.try_consume_carried_at(&"bob", u64::MAX, RateOverride::Unlimited, now));
+        assert_eq!(
+            h.tracked_count(),
+            1,
+            "an unlimited carried override must not allocate a bucket"
+        );
     }
 
     #[test]

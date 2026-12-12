@@ -31,7 +31,12 @@ use warrenguard_wire::SessionToken;
 struct AdmitAll;
 impl SessionTokenAdmitter for AdmitAll {
     fn admit<'a>(&'a self, _tokens: &'a [SessionToken]) -> BoxFuture<'a, TokenAdmission> {
-        Box::pin(async { TokenAdmission::Admit { serial: [0u8; 32] } })
+        Box::pin(async {
+            TokenAdmission::Admit {
+                serial: [0u8; 32],
+                rate: None,
+            }
+        })
     }
     fn renew_live<'a>(&'a self, _live: &'a [[u8; TOKEN_SERIAL_LEN]]) -> BoxFuture<'a, ()> {
         Box::pin(async {})

@@ -33,6 +33,7 @@
 //!   (128-bit), so it authorizes attach without revealing any identity.
 
 use sha2::{Digest, Sha256};
+use warrenguard_ratelimit::RateOverride;
 use warrenguard_wire::{ATTACH_SECRET_LEN, SessionToken, WarrenPubkey};
 
 use super::BoxFuture;
@@ -49,6 +50,11 @@ pub enum TokenAdmission {
     Admit {
         /// The 32-byte serial of the admitted token.
         serial: [u8; TOKEN_SERIAL_LEN],
+        /// The bandwidth class the token's issuer key names, which the
+        /// session runs instead of the network default. `None` runs the
+        /// default. A class is shared by every holder of that key, so it
+        /// names no account.
+        rate: Option<RateOverride>,
     },
     /// No presented token verified for the current epoch (malformed,
     /// tampered, or all wrong-epoch). The caller closes the connection.

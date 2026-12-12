@@ -337,6 +337,7 @@ impl SessionTokenAdmitter for OfflineTokenGate {
                 if self.issuer.verify_token(&token).is_ok() {
                     return TokenAdmission::Admit {
                         serial: *token.serial().as_bytes(),
+                        rate: None,
                     };
                 }
             }

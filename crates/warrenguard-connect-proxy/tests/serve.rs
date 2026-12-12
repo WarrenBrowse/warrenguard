@@ -33,6 +33,7 @@ impl StubAdmitter {
     fn admitting() -> Self {
         Self::new(TokenAdmission::Admit {
             serial: [9u8; TOKEN_SERIAL_LEN],
+            rate: None,
         })
     }
 }

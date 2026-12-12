@@ -125,7 +125,7 @@ impl SessionTokenAdmitter for FakeTokens {
         Box::pin(async move {
             let mut serial = [0u8; 32];
             serial.copy_from_slice(&tokens[0].0[..32]);
-            TokenAdmission::Admit { serial }
+            TokenAdmission::Admit { serial, rate: None }
         })
     }
 
