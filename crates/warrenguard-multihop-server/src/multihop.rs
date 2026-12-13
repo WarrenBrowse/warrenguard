@@ -1494,6 +1494,21 @@ async fn process_setup_frame(
     if is_wallet_request {
         crate::metrics::admission_metrics().record(SetupAdmission::WalletAdmitted);
     }
+    if !crate::ip_pool::renew_before_routing(ip_allocator, spec.assigned).await {
+        tracing::warn!(
+            "ip-nego: the drawn address could not be renewed; sealed detail + opaque close"
+        );
+        reply_sealed_detail_then_close(
+            &mut send,
+            &term,
+            epoch,
+            reverse_seq,
+            conn,
+            &WarrenControlMessage::IpExhausted,
+        )
+        .await;
+        return None;
+    }
     // Registering the downlink route is what makes an allocated address real:
     // the rx pump gates inner packets against it and the tx task fans out by
     // it.
@@ -10198,6 +10213,39 @@ mod tests {
         )))))
     }
 
+    struct RecordingRenewal(Mutex<Vec<Ipv4Addr>>);
+
+    impl crate::ip_pool::AddressRenewal for RecordingRenewal {
+        fn renew(&self, addr: Ipv4Addr) -> crate::ip_pool::RenewalFuture {
+            self.0.lock().push(addr);
+            Box::pin(async { true })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_setup_renews_an_address_another_key_left_before_its_route_exists() {
+        let pool = v4_pool(30);
+        let renewal = Arc::new(RecordingRenewal(Mutex::new(Vec::new())));
+        pool.lock().set_address_renewal(renewal.clone());
+        let left = allocate_on_first_frame(&pool, None, 1, Some([0x11; 32]), false, None)
+            .expect("first key")
+            .assigned;
+        assert!(crate::ip_pool::renew_before_routing(&pool, left).await);
+        assert!(
+            renewal.0.lock().is_empty(),
+            "a never-held address owes nothing"
+        );
+        pool.lock().release(1);
+
+        let spec = allocate_on_first_frame(&pool, None, 2, Some([0x22; 32]), false, None)
+            .expect("another key");
+        assert_eq!(spec.assigned, left);
+        assert!(crate::ip_pool::renew_before_routing(&pool, spec.assigned).await);
+        assert_eq!(*renewal.0.lock(), [left]);
+        assert_eq!(pool.lock().renewed_draws(), 1);
+        assert_eq!(pool.lock().young_draws(), 0);
+    }
+
     #[test]
     fn wants_ipv6_against_v6_capable_exit_grants_a_dual_stack_ip_assign() {
         let spec = allocate_on_first_frame(
@@ -11302,6 +11350,129 @@ mod tests {
             ),
             other => panic!("expected an IpAssign, got {other:?}"),
         }
+    }
+
+    /// Records, at each renewal, whether the address already had a route,
+    /// and answers `renews`.
+    struct RouteAtRenewal {
+        router: Arc<MultihopTunRouter>,
+        seen: Mutex<Vec<bool>>,
+        renews: bool,
+    }
+
+    impl crate::ip_pool::AddressRenewal for RouteAtRenewal {
+        fn renew(&self, addr: Ipv4Addr) -> crate::ip_pool::RenewalFuture {
+            self.seen
+                .lock()
+                .push(self.router.active_ipv4s().contains(&addr));
+            let renews = self.renews;
+            Box::pin(async move { renews })
+        }
+    }
+
+    /// A one-host exit whose host a first key left, the renewal answering
+    /// `renews`, and the probe.
+    async fn exit_with_a_young_draw_left(
+        renews: bool,
+    ) -> (
+        TerminatingExit,
+        Arc<RouteAtRenewal>,
+        Arc<Mutex<IpAllocator>>,
+        [u8; 4],
+    ) {
+        let pool = v4_pool(30);
+        pool.lock().set_reuse_age(Duration::from_secs(3600));
+        let exit_key = SigningKey::from_bytes(&[0x42; 32]);
+        let (privkey, exit_pub) =
+            derive_x25519_keypair(&ANTI_ORACLE_EXIT_IKM).expect("x25519 keypair derives");
+        let ctx = ExitTerminateCtx::new(
+            privkey,
+            ExitId::from_bytes(ANTI_ORACLE_EXIT_ID),
+            warrenguard_transport_core::FakeTun::new(),
+            None,
+            None,
+            Arc::clone(&pool),
+            None,
+            None,
+        );
+        let probe = Arc::new(RouteAtRenewal {
+            router: Arc::clone(&ctx.router),
+            seen: Mutex::new(Vec::new()),
+            renews,
+        });
+        pool.lock().set_address_renewal(probe.clone());
+        let ExitHarness {
+            addr,
+            sni,
+            endpoint,
+            accept_task,
+        } = spawn_exit_accept_loop(&exit_key, ctx);
+        let exit = TerminatingExit {
+            addr,
+            sni,
+            exit_pub,
+            _endpoint: endpoint,
+            accept_task,
+        };
+        let (first, left) = client_setup_admitted(&exit, keyed_request([0x11; 32])).await;
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pool.lock().used_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first key's address is released");
+        (exit, probe, pool, left)
+    }
+
+    fn keyed_request(wallet: [u8; 32]) -> WarrenControlMessage {
+        WarrenControlMessage::IpRequest {
+            prefer_ipv4: None,
+            client_pubkey: Some(wallet),
+            wants_ipv6: false,
+            pop_sig: None,
+            wants_daita: false,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_young_draw_is_renewed_before_the_new_key_s_route_exists() {
+        let (exit, probe, _pool, left) = exit_with_a_young_draw_left(true).await;
+        let (_second, drawn) = client_setup_admitted(&exit, keyed_request([0x22; 32])).await;
+        assert_eq!(drawn, left, "the only host, drawn young for another key");
+        assert_eq!(
+            *probe.seen.lock(),
+            [false],
+            "a route registered before the renewal delivers the previous holder's flows"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_young_draw_whose_renewal_fails_is_refused_and_never_routed() {
+        let (exit, probe, pool, left) = exit_with_a_young_draw_left(false).await;
+        let (detail, _close) = client_setup_roundtrip(&exit, |_| keyed_request([0x22; 32])).await;
+        assert_eq!(
+            detail,
+            Some(WarrenControlMessage::IpExhausted),
+            "an address still carrying its previous holder's flows is not served"
+        );
+        assert_eq!(*probe.seen.lock(), [false]);
+        assert!(
+            probe.router.active_ipv4s().is_empty(),
+            "no route to an address whose renewal failed"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pool.lock().used_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refused setup hands the address back");
+        assert!(
+            pool.lock().renewal_step(Ipv4Addr::from(left)).is_some(),
+            "and the renewal stays owed"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

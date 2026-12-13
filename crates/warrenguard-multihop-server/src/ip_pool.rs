@@ -36,6 +36,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+use tokio::sync::watch;
+
 /// Minimal SplitMix64 PRNG used ONLY to pick which free host a fresh
 /// session lands on. It is not cryptographic: the value it protects is a
 /// tunnel-internal position that is masqueraded away before egress (never
@@ -109,6 +112,76 @@ fn os_seed() -> u64 {
 pub trait AddressClaims: Send + Sync {
     /// True while something outside the pool still routes traffic to `addr`.
     fn is_claimed(&self, addr: Ipv4Addr) -> bool;
+}
+
+/// What [`AddressRenewal::renew`] returns.
+pub type RenewalFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+/// A deployer's way to end, at once, every flow a released address still
+/// carries, so the address can go to another key without its rest and its
+/// cleaning: a generation per address in the conntrack mark
+/// (`warrenguard_natpmp_server::generations`). See
+/// [`IpAllocator::set_address_renewal`].
+pub trait AddressRenewal: Send + Sync {
+    /// Ends every flow of `addr`'s earlier holders; true once done. The
+    /// future must run to its end even when its caller is dropped.
+    fn renew(&self, addr: Ipv4Addr) -> RenewalFuture;
+}
+
+/// A setup's part in the renewal of an address it holds
+/// ([`IpAllocator::renewal_step`]).
+pub enum RenewalStep {
+    /// Run the renewal, report it through [`IpAllocator::renewal_done`],
+    /// then answer the setups waiting on it.
+    Run(Arc<dyn AddressRenewal>, watch::Sender<Option<bool>>),
+    /// Another setup runs it: route once it answered.
+    Wait(watch::Receiver<Option<bool>>),
+}
+
+impl std::fmt::Debug for RenewalStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Run(..) => "RenewalStep::Run",
+            Self::Wait(_) => "RenewalStep::Wait",
+        })
+    }
+}
+
+/// Pays the renewal `addr` owes, or waits for the setup paying it. False
+/// when the renewal failed (counted in [`IpAllocator::young_draws`]): the
+/// address may still carry its earlier holders' flows, so the setup is
+/// refused and the renewal stays owed. Call it after an allocation and
+/// before the address's downlink route exists, from every setup that holds
+/// it.
+#[must_use = "an address whose renewal failed must not be routed"]
+pub async fn renew_before_routing(pool: &Mutex<IpAllocator>, addr: Ipv4Addr) -> bool {
+    loop {
+        let step = pool.lock().renewal_step(addr);
+        match step {
+            None => return true,
+            Some(RenewalStep::Run(renewal, done)) => {
+                let ok = renewal.renew(addr).await;
+                pool.lock().renewal_done(addr, ok);
+                let _ = done.send(Some(ok));
+                return ok;
+            }
+            Some(RenewalStep::Wait(mut answer)) => {
+                if let Ok(ok) = answer.wait_for(Option::is_some).await {
+                    return *ok == Some(true);
+                }
+            }
+        }
+    }
+}
+
+/// The deployer's [`AddressRenewal`], wrapped so the pool keeps its `Debug`.
+#[derive(Clone)]
+struct Renewal(Arc<dyn AddressRenewal>);
+
+impl std::fmt::Debug for Renewal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AddressRenewal")
+    }
 }
 
 /// The deployer's [`AddressClaims`], wrapped so the pool keeps its `Debug`.
@@ -392,8 +465,18 @@ pub struct IpAllocator {
     /// How long the released address last drawn for a new key had rested.
     last_draw_age: Option<Duration>,
     /// Released addresses handed to a new key before their flows were ended
-    /// ([`Self::clean_requests`]).
+    /// ([`Self::clean_requests`]) or renewed ([`Self::set_address_renewal`]).
     young_draws: u64,
+    /// `None` until the deployer wires [`Self::set_address_renewal`].
+    renewal: Option<Renewal>,
+    /// Addresses drawn for a new key whose earlier holders' flows still run:
+    /// owed until a renewal or a cleaning succeeds ([`Self::renewal_step`]).
+    /// Bounded by the subnet.
+    renewal_due: HashSet<Ipv4Addr>,
+    /// The renewals in flight, each answered to every setup waiting on it.
+    renewing: HashMap<Ipv4Addr, watch::Receiver<Option<bool>>>,
+    /// Young draws whose renewal succeeded.
+    renewed_draws: u64,
     /// The key of the last connection that held each address, `None` for a
     /// keyless one. A claimed address goes back to that key only: whatever
     /// still routes to it was left by that key's sessions. An entry goes
@@ -557,6 +640,10 @@ impl IpAllocator {
             reuse_age: Duration::ZERO,
             last_draw_age: None,
             young_draws: 0,
+            renewal: None,
+            renewal_due: HashSet::new(),
+            renewing: HashMap::new(),
+            renewed_draws: 0,
             last_holder: HashMap::new(),
             clean: Vec::new(),
             cleaning: HashSet::new(),
@@ -653,6 +740,7 @@ impl IpAllocator {
             && self.free_pos.contains_key(&addr)
             && self.released_at.contains_key(&addr)
         {
+            self.renewal_due.remove(&addr);
             self.clean.push(addr);
         }
     }
@@ -742,7 +830,21 @@ impl IpAllocator {
         if self.claimed(addr) && !self.last_held_by(addr, pubkey) {
             return false;
         }
-        self.free_take(addr)
+        if !self.free_take(addr) {
+            return false;
+        }
+        // A sticky binding outlives the holders that came after it.
+        if !self.last_held_by(addr, pubkey)
+            && self.released_at.contains_key(&addr)
+            && !self.clean.contains(&addr)
+        {
+            if self.renewal.is_some() {
+                self.renewal_due.insert(addr);
+            } else {
+                self.young_draws += 1;
+            }
+        }
+        true
     }
 
     /// A free address `pubkey`'s own sessions released last, if any: what a
@@ -904,10 +1006,63 @@ impl IpAllocator {
         if let Some(at) = self.released_at.get(&addr) {
             self.last_draw_age = Some(now.saturating_duration_since(*at));
             if !cleaned {
-                self.young_draws += 1;
+                if self.renewal.is_some() {
+                    self.renewal_due.insert(addr);
+                } else {
+                    self.young_draws += 1;
+                }
             }
         }
         addr
+    }
+
+    /// The deployer ends a young draw's earlier flows before the new key's
+    /// first packet: an address drawn for a new key that this process
+    /// released and did not clean owes a renewal ([`Self::renewal_step`])
+    /// until one succeeds or a cleaning ends its flows, and counts as a young
+    /// draw only when a renewal fails ([`Self::renewal_done`]). Call it once,
+    /// on a freshly built pool.
+    pub fn set_address_renewal(&mut self, renewal: Arc<dyn AddressRenewal>) {
+        self.renewal = Some(Renewal(renewal));
+    }
+
+    /// What a setup holding `addr` does before routing it: nothing, run the
+    /// renewal `addr` owes, or wait for the setup running it. A renewal
+    /// whose runner was dropped is run again. [`renew_before_routing`]
+    /// drives it.
+    #[must_use]
+    pub fn renewal_step(&mut self, addr: Ipv4Addr) -> Option<RenewalStep> {
+        if !self.renewal_due.contains(&addr) {
+            return None;
+        }
+        let renewal = Arc::clone(&self.renewal.as_ref()?.0);
+        if let Some(answer) = self.renewing.get(&addr)
+            && answer.has_changed().is_ok()
+        {
+            return Some(RenewalStep::Wait(answer.clone()));
+        }
+        let (done, answer) = watch::channel(None);
+        self.renewing.insert(addr, answer);
+        Some(RenewalStep::Run(renewal, done))
+    }
+
+    /// The renewal of `addr` a [`RenewalStep::Run`] ran answered: a failure
+    /// leaves the address carrying its previous holder's flows, a young
+    /// draw, and the renewal stays owed.
+    pub fn renewal_done(&mut self, addr: Ipv4Addr, ok: bool) {
+        self.renewing.remove(&addr);
+        if ok {
+            self.renewal_due.remove(&addr);
+            self.renewed_draws += 1;
+        } else {
+            self.young_draws += 1;
+        }
+    }
+
+    /// How many young draws had their earlier flows ended by a renewal.
+    #[must_use]
+    pub fn renewed_draws(&self) -> u64 {
+        self.renewed_draws
     }
 
     /// Allocate an IPv4 for `conn`. Idempotent : if `conn` is already
@@ -2901,6 +3056,269 @@ mod tests {
             "the only free host goes to the new key, however young"
         );
         assert_eq!(pool.young_draws(), 1, "and the young draw is counted");
+    }
+
+    struct Renews;
+
+    impl AddressRenewal for Renews {
+        fn renew(&self, _addr: Ipv4Addr) -> RenewalFuture {
+            Box::pin(async { true })
+        }
+    }
+
+    /// A /30 pool with renewal, whose one host a first key held and left.
+    fn one_host_left_by_key_one() -> (IpAllocator, Ipv4Addr) {
+        let net = Ipv4Addr::new(10, 66, 0, 0);
+        let gw = Ipv4Addr::new(10, 66, 0, 1);
+        let mut pool = IpAllocator::with_seed(net, 30, gw, 7).expect("/30 pool");
+        pool.set_reuse_age(Duration::from_secs(3600));
+        pool.set_address_renewal(Arc::new(Renews));
+        let first = pool.allocate_for_pubkey(1, [1; 32]).expect("first");
+        assert!(
+            pool.renewal_step(first).is_none(),
+            "a never-held host carries no flow of this process"
+        );
+        pool.release(1);
+        (pool, first)
+    }
+
+    #[test]
+    fn a_key_taking_back_its_address_after_another_holder_owes_a_renewal() {
+        let (mut pool, first) = one_host_left_by_key_one();
+        assert_eq!(pool.allocate(2), Some(first), "a keyless session draws it");
+        assert!(runs(&mut pool, first));
+        pool.renewal_done(first, true);
+        pool.release(2);
+        assert_eq!(
+            pool.allocate_for_pubkey(3, [1; 32]),
+            Some(first),
+            "the first key's sticky binding takes it back"
+        );
+        assert!(
+            runs(&mut pool, first),
+            "the keyless session's flows still run on it"
+        );
+    }
+
+    /// Whether the setup asking now runs the renewal; the step is dropped,
+    /// as a dropped setup would.
+    fn runs(pool: &mut IpAllocator, addr: Ipv4Addr) -> bool {
+        matches!(pool.renewal_step(addr), Some(RenewalStep::Run(..)))
+    }
+
+    #[test]
+    fn a_young_draw_owes_a_renewal_and_counts_only_when_the_renewal_fails() {
+        let (mut pool, first) = one_host_left_by_key_one();
+        assert_eq!(pool.allocate_for_pubkey(2, [2; 32]), Some(first));
+        let run = pool.renewal_step(first);
+        assert!(
+            matches!(run, Some(RenewalStep::Run(..))),
+            "the new key's first packet waits for it"
+        );
+        assert!(
+            matches!(pool.renewal_step(first), Some(RenewalStep::Wait(_))),
+            "a sibling setup waits for the renewal in flight"
+        );
+        assert_eq!(
+            pool.young_draws(),
+            0,
+            "not exposed before the renewal answers"
+        );
+        pool.renewal_done(first, true);
+        assert_eq!((pool.young_draws(), pool.renewed_draws()), (0, 1));
+        assert!(pool.renewal_step(first).is_none(), "paid");
+
+        pool.release(2);
+        assert_eq!(pool.allocate_for_pubkey(3, [3; 32]), Some(first));
+        assert!(runs(&mut pool, first));
+        pool.renewal_done(first, false);
+        assert_eq!(
+            (pool.young_draws(), pool.renewed_draws()),
+            (1, 1),
+            "a failed renewal leaves the previous holder's flows: counted and alerted"
+        );
+        assert!(
+            runs(&mut pool, first),
+            "and the next setup on the address tries again"
+        );
+    }
+
+    #[test]
+    fn a_renewal_stays_owed_when_the_setup_ends_before_paying_it() {
+        let (mut pool, first) = one_host_left_by_key_one();
+        assert_eq!(pool.allocate_for_pubkey(2, [2; 32]), Some(first));
+        pool.release(2);
+        assert_eq!(
+            pool.allocate_for_pubkey(3, [2; 32]),
+            Some(first),
+            "the key takes its address back"
+        );
+        assert!(
+            runs(&mut pool, first),
+            "key one's flows still run on it: whatever path hands the address out pays"
+        );
+    }
+
+    #[test]
+    fn a_dropped_renewal_is_run_again_by_the_next_setup() {
+        let (mut pool, first) = one_host_left_by_key_one();
+        assert_eq!(pool.allocate_for_pubkey(2, [2; 32]), Some(first));
+        drop(pool.renewal_step(first));
+        assert!(
+            runs(&mut pool, first),
+            "nobody answers a renewal whose setup was dropped"
+        );
+    }
+
+    #[test]
+    fn the_key_that_left_an_address_gets_it_back_without_a_renewal() {
+        let (mut pool, first) = one_host_left_by_key_one();
+        assert_eq!(pool.allocate_for_pubkey(5, [1; 32]), Some(first));
+        assert!(
+            pool.renewal_step(first).is_none(),
+            "its own flows keep running"
+        );
+    }
+
+    #[test]
+    fn a_cleaned_host_owes_no_renewal() {
+        let (mut pool, first) = one_host_left_by_key_one();
+        pool.set_reuse_age(Duration::ZERO);
+        assert_eq!(pool.clean_requests(Instant::now()), [first]);
+        pool.clean_done(first, true);
+        assert_eq!(pool.allocate_for_pubkey(2, [2; 32]), Some(first));
+        assert!(
+            pool.renewal_step(first).is_none(),
+            "its flows are marked dead"
+        );
+    }
+
+    #[test]
+    fn a_cleaning_pays_a_renewal_owed() {
+        let (mut pool, first) = one_host_left_by_key_one();
+        assert_eq!(pool.allocate_for_pubkey(2, [2; 32]), Some(first));
+        pool.release(2);
+        pool.set_reuse_age(Duration::ZERO);
+        assert_eq!(pool.clean_requests(Instant::now()), [first]);
+        pool.clean_done(first, true);
+        assert_eq!(pool.allocate_for_pubkey(3, [2; 32]), Some(first));
+        assert!(
+            pool.renewal_step(first).is_none(),
+            "every flow of the address is marked dead"
+        );
+    }
+
+    /// Answers `renews` once `open` is notified, counting its calls.
+    struct Gated {
+        open: Arc<tokio::sync::Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+        renews: bool,
+    }
+
+    impl AddressRenewal for Gated {
+        fn renew(&self, _addr: Ipv4Addr) -> RenewalFuture {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let open = Arc::clone(&self.open);
+            let renews = self.renews;
+            Box::pin(async move {
+                open.notified().await;
+                renews
+            })
+        }
+    }
+
+    fn gated_young_draw() -> (Arc<parking_lot::Mutex<IpAllocator>>, Ipv4Addr, Arc<Gated>) {
+        gated_young_draw_answering(true)
+    }
+
+    fn gated_young_draw_answering(
+        renews: bool,
+    ) -> (Arc<parking_lot::Mutex<IpAllocator>>, Ipv4Addr, Arc<Gated>) {
+        let (mut pool, first) = one_host_left_by_key_one();
+        let gate = Arc::new(Gated {
+            open: Arc::new(tokio::sync::Notify::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            renews,
+        });
+        pool.set_address_renewal(gate.clone());
+        assert_eq!(pool.allocate_for_pubkey(2, [2; 32]), Some(first));
+        (Arc::new(parking_lot::Mutex::new(pool)), first, gate)
+    }
+
+    #[tokio::test]
+    async fn a_sibling_setup_routes_only_once_the_renewal_in_flight_answered() {
+        let (pool, addr, gate) = gated_young_draw();
+        let first = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { renew_before_routing(&pool, addr).await }
+        });
+        tokio::task::yield_now().await;
+        let sibling = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { renew_before_routing(&pool, addr).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !sibling.is_finished(),
+            "the sibling's route would carry the previous holder's flows"
+        );
+        gate.open.notify_one();
+        assert!(first.await.expect("first"));
+        assert!(sibling.await.expect("sibling"));
+        assert_eq!(
+            gate.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one renewal for both"
+        );
+        assert_eq!(pool.lock().renewed_draws(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sibling_is_refused_with_the_setup_whose_renewal_failed() {
+        let (pool, addr, gate) = gated_young_draw_answering(false);
+        let first = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { renew_before_routing(&pool, addr).await }
+        });
+        tokio::task::yield_now().await;
+        let sibling = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { renew_before_routing(&pool, addr).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.open.notify_one();
+        assert!(!first.await.expect("first"));
+        assert!(
+            !sibling.await.expect("sibling"),
+            "the address still carries its previous holder's flows"
+        );
+        assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sibling_runs_the_renewal_itself_when_the_first_setup_is_dropped() {
+        let (pool, addr, gate) = gated_young_draw();
+        let first = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { renew_before_routing(&pool, addr).await }
+        });
+        tokio::task::yield_now().await;
+        let sibling = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { renew_before_routing(&pool, addr).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        first.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.open.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), sibling)
+                .await
+                .expect("the sibling is not left waiting")
+                .expect("sibling")
+        );
+        assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(pool.lock().renewal_step(addr).is_none(), "paid");
     }
 
     #[test]
