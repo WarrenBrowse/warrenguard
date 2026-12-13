@@ -28,8 +28,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -39,8 +39,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
       - name: single-home twin detector (doc 94 / doc 47 s5)
         run: bash scripts/ci/anti-refrag.sh
 
@@ -61,13 +61,13 @@ jobs:
           - name: macos
             runner: [self-hosted, macOS, ARM64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Never dtolnay/rust-toolchain on the Mac: it runs `rustup default`, and
       # the runners of that Mac share one ~/.rustup, so it would move every
       # other job's toolchain. The script installs the rust-toolchain.toml
       # toolchain and exports it to every later step instead
       # (scripts/ci/rust_toolchain.sh).
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
         if: runner.os != 'macOS'
         with:
           components: clippy
@@ -79,7 +79,7 @@ jobs:
       # post step prunes that registry under every other job of the Mac
       # (warren-sdk-rs ci.yml's header has the 2026-08-16 incident), and its
       # target prune drops .d dep-info and corrupts the restore there.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: runner.os != 'macOS'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -109,7 +109,7 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The macOS runners share one ~/.rustup: no `rustup default` here
       # (scripts/ci/rust_toolchain.sh says why).
       - name: Rust toolchain (rust-toolchain.toml, never the shared default)
@@ -129,16 +129,16 @@ jobs:
       # The shared golden vectors are a private submodule (warren-vectors); the
       # conformance tests read them at runtime, so this job needs them checked
       # out. VECTORS_TOKEN is the org-level PAT with read access to the repos.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           token: ${{ secrets.VECTORS_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.89.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-nextest
       # nextest retries the in-process quinn loopback tunnel tests, which can hit
@@ -184,12 +184,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
       # Supply-chain gate for a security-critical, public-bound data-plane. The
       # vendored quinn fork carries a pinned transport-parameters DoS fix, so
       # advisory drift on the QUIC stack must surface here.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-audit
       # A push owns the advisories of the dependencies it changes. One
@@ -209,11 +209,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
       # Complements cargo-audit: bans, license allowlist and source pinning on
       # top of the advisory feed (config in deny.toml).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-deny
       - run: cargo deny check bans licenses sources
@@ -233,7 +233,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Ensure a TOML parser for python < 3.11
         # ubuntu-24.04 ships python 3.12, whose tomllib makes this a no-op; it
         # installs the pure-python tomli backport only on an older python
