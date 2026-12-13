@@ -37,6 +37,20 @@ pub enum SessionBindingPolicy {
     RequireBound,
 }
 
+/// What the exit does with a setup that presents neither a token nor a
+/// route: the wallet-signed request, or one naming no account at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LegacySetupPolicy {
+    /// The allowlist decides, and an exit without one admits every such
+    /// setup (permissive mode).
+    #[default]
+    Gate,
+    /// Refuse every such setup before the allowlist is read, with or without
+    /// one, so the account key a wallet request carries is never looked up.
+    Refuse,
+}
+
 /// Most setup keys the exit can have to remember at once: each of the two
 /// session caches builds at most its burst plus its rate over the retention
 /// window, and a key reaches the set only after its cache built its session.
@@ -134,6 +148,7 @@ pub(crate) struct SetupFreshness {
     /// until the deployer raises it: a client that predates the
     /// post-quantum seal keeps working until then.
     pub(super) min_seal_suite: KemSuite,
+    pub(super) legacy_setups: LegacySetupPolicy,
     /// This process's start, on the monotonic clock only. Its wall-clock
     /// time is derived at each check from the clock the skew check reads, so
     /// a step of the wall clock since the start (an exit started before NTP
@@ -151,6 +166,7 @@ impl SetupFreshness {
             recent: std::sync::Arc::new(recent),
             policy: SessionBindingPolicy::default(),
             min_seal_suite: KemSuite::Dhkem,
+            legacy_setups: LegacySetupPolicy::default(),
             started_at,
         }
     }

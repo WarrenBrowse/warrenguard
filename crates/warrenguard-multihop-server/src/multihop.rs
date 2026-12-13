@@ -74,7 +74,7 @@ mod route;
 mod seal_keys;
 mod wallet;
 
-pub use binding::SessionBindingPolicy;
+pub use binding::{LegacySetupPolicy, SessionBindingPolicy};
 pub use lease::StaleLease;
 use seal_keys::ClassicalSealKeys;
 pub use seal_keys::PreviousSealKeys;
@@ -1099,6 +1099,7 @@ async fn process_setup_frame(
     // returns instantly (steady state pays nothing). Only the wallet arm
     // reads the allowlist: a token or a route setup is never held for it.
     if is_wallet_request
+        && freshness.legacy_setups == LegacySetupPolicy::Gate
         && let Some(al) = allowlist
         && al.last_success_unix_secs() == 0
         && !al.wait_for_first_sync(ALLOWLIST_FIRST_SYNC_GRACE).await
@@ -1285,11 +1286,21 @@ async fn process_setup_frame(
             }
         }
         (_, other) => {
-            match classify_admission(allowlist, other, &exit_id, &encapsulated_key) {
+            let refused_by_policy = freshness.legacy_setups == LegacySetupPolicy::Refuse;
+            let verdict = if refused_by_policy {
+                Admission::NotAuthorized
+            } else {
+                classify_admission(allowlist, other, &exit_id, &encapsulated_key)
+            };
+            match verdict {
                 Admission::Admitted => {}
                 verdict => {
                     if is_wallet_request {
-                        crate::metrics::admission_metrics().record(SetupAdmission::WalletRefused);
+                        crate::metrics::admission_metrics().record(if refused_by_policy {
+                            SetupAdmission::WalletRetired
+                        } else {
+                            SetupAdmission::WalletRefused
+                        });
                     }
                     // Same opaque close for both (anti-oracle); only the
                     // client-sealed detail distinguishes a ban (suspension)
@@ -5053,6 +5064,19 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
     #[must_use]
     pub fn with_session_binding_policy(mut self, policy: SessionBindingPolicy) -> Self {
         self.freshness.policy = policy;
+        self
+    }
+
+    /// Set what the exit does with a setup that presents neither a token nor
+    /// a route. [`LegacySetupPolicy::Gate`] (the default) leaves it to the
+    /// allowlist, and admits it on an exit without one;
+    /// [`LegacySetupPolicy::Refuse`] refuses it before the allowlist is read,
+    /// with the sealed refusal its request reads, so an exit that admits only
+    /// tokens and routes never looks up an account key and stays strict once
+    /// it holds no allowlist.
+    #[must_use]
+    pub fn with_legacy_setup_policy(mut self, policy: LegacySetupPolicy) -> Self {
+        self.freshness.legacy_setups = policy;
         self
     }
 
@@ -13691,6 +13715,61 @@ mod tests {
 
         let accepting = spawn_exit_with_binding(SessionBindingPolicy::AcceptLegacy);
         let (_legacy, _) = client_setup_admitted(&accepting, legacy_wallet).await;
+    }
+
+    /// With legacy setups refused, a setup that presents neither a token nor
+    /// a route is turned away before any allowlist is read, here on an exit
+    /// that has none (which would otherwise admit it), and a wallet's is
+    /// counted retired. A token setup still reaches the token arm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refused_legacy_setups_never_reach_the_allowlist_and_token_setups_still_do_their_own() {
+        let exit =
+            spawn_exit_with_ctx(|ctx| ctx.with_legacy_setup_policy(LegacySetupPolicy::Refuse));
+        let retired_before =
+            crate::metrics::admission_snapshot().count(SetupAdmission::WalletRetired);
+
+        let (detail, close) =
+            client_setup_roundtrip(&exit, |_| dated_wallet(warrenguard_config::unix_now())).await;
+        assert_eq!(
+            detail,
+            Some(setup_refused(
+                warrenguard_multihop::SetupRefusalCode::Unspecified
+            ))
+        );
+        assert_opaque_close(close);
+        assert!(
+            crate::metrics::admission_snapshot().count(SetupAdmission::WalletRetired)
+                > retired_before,
+            "a refused wallet setup is counted retired"
+        );
+
+        let keyless = WarrenControlMessage::IpRequest {
+            prefer_ipv4: None,
+            client_pubkey: None,
+            wants_ipv6: false,
+            pop_sig: None,
+            wants_daita: false,
+        };
+        let (detail, close) = client_setup_roundtrip(&exit, |_| keyless.clone()).await;
+        assert_eq!(
+            detail,
+            Some(WarrenControlMessage::Rejected),
+            "an exit without an allowlist must not read a keyless setup as permissive"
+        );
+        assert_opaque_close(close);
+
+        let (detail, _) =
+            client_setup_roundtrip(&exit, |_| detailed_request(a_session_token(0x53))).await;
+        assert_eq!(
+            detail,
+            Some(WarrenControlMessage::TokenRejected {
+                reason_code: warrenguard_multihop::TokenRejectCode::Unspecified.code()
+            }),
+            "a token setup is decided by the token arm, never by the legacy policy"
+        );
+
+        let gated = spawn_exit_with_ctx(|ctx| ctx);
+        let (_admitted, _) = client_setup_admitted(&gated, keyless).await;
     }
 
     // ---- seal floor (the suite a setup was sealed with) ----
