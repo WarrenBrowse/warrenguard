@@ -80,32 +80,44 @@ fn elements(script: &str) -> (HashMap<Ipv4Addr, u32>, HashMap<Ipv4Addr, u32>) {
 const NET: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 0);
 
 #[tokio::test]
-async fn install_gives_every_host_of_the_pool_one_live_generation_in_one_transaction() {
+async fn install_writes_a_table_that_tracks_no_address_whatever_the_pool_size() {
     let runner = Arc::new(Recorder::default());
-    let gens = AddressGenerations::install(Arc::clone(&runner), NET, 22)
+    let gens = AddressGenerations::install(Arc::clone(&runner), NET, 16)
         .await
         .expect("installs");
     let scripts = runner.scripts();
     assert_eq!(scripts.len(), 1, "the whole table is one transaction");
-    let (map, live) = elements(&scripts[0]);
-    assert_eq!(
-        map.len(),
-        1022,
-        "every host of a /22, network and broadcast excluded"
+    assert!(
+        !scripts[0].contains("elements"),
+        "a /16 written whole is 131 068 elements, 2.3 s of `nft` on a 2-vCPU exit before it \
+         admits anyone after a restart\n{}",
+        scripts[0]
     );
-    assert_eq!(
-        map, live,
-        "the map and the live set name the same generation"
+    assert_eq!(gens.generation_of(Ipv4Addr::new(10, 66, 0, 7)).await, None);
+}
+
+#[tokio::test]
+async fn the_first_bump_of_an_address_tracks_it_with_a_live_generation() {
+    let runner = Arc::new(Recorder::default());
+    let gens = AddressGenerations::install(Arc::clone(&runner), NET, 22)
+        .await
+        .unwrap();
+    let addr = Ipv4Addr::new(10, 66, 3, 254);
+
+    assert!(gens.bump(addr).await);
+
+    let generation = gens.generation_of(addr).await.expect("tracked");
+    assert!(generation != 0 && generation & !GENERATION_MASK == 0);
+    let scripts = runner.scripts();
+    assert_eq!(scripts.len(), 2, "install, then one transaction");
+    assert_eq!(scripts[1], render_bump(addr, &[], generation));
+    assert!(
+        scripts[1].contains(&format!(
+            "add element inet {GENERATION_TABLE} tracked {{ {addr} }}"
+        )),
+        "the guard checks only tracked addresses: an untracked young draw would keep its \
+         previous holder's flows"
     );
-    for (addr, g) in &map {
-        assert!(
-            *g != 0 && *g & !GENERATION_MASK == 0,
-            "{addr}: a nonzero masked generation"
-        );
-        assert_eq!(gens.generation_of(*addr).await, Some(*g));
-    }
-    assert!(!map.contains_key(&NET));
-    assert!(!map.contains_key(&Ipv4Addr::new(10, 66, 3, 255)));
 }
 
 #[tokio::test]
@@ -153,19 +165,20 @@ async fn a_bump_replaces_the_address_generation_in_the_map_and_the_live_set_at_o
         .await
         .unwrap();
     let addr = Ipv4Addr::new(10, 66, 0, 7);
+    assert!(gens.bump(addr).await);
     let old = gens.generation_of(addr).await.unwrap();
     assert!(gens.bump(addr).await);
     let new = gens.generation_of(addr).await.unwrap();
     assert_ne!(new, old, "the previous holder's flows no longer match");
     assert!(new != 0 && new & !GENERATION_MASK == 0);
     let scripts = runner.scripts();
-    assert_eq!(scripts.len(), 2);
+    assert_eq!(scripts.len(), 3);
     assert_eq!(
-        scripts[1],
+        scripts[2],
         render_bump(addr, &[old], new),
         "one transaction"
     );
-    assert_eq!(gens.stats().bumps_total, 1);
+    assert_eq!(gens.stats().bumps_total, 2);
 }
 
 /// The generation every `add element ... live` line of `script` makes live.
@@ -186,6 +199,7 @@ async fn a_failed_bump_is_made_good_by_writing_the_table_again_with_a_fresh_gene
         .unwrap();
     let addr = Ipv4Addr::new(10, 66, 0, 9);
     let other = Ipv4Addr::new(10, 66, 0, 10);
+    assert!(gens.bump(addr).await && gens.bump(other).await);
     let old = gens.generation_of(addr).await.unwrap();
     let kept = gens.generation_of(other).await.unwrap();
     runner.fail_next(1);
@@ -194,10 +208,15 @@ async fn a_failed_bump_is_made_good_by_writing_the_table_again_with_a_fresh_gene
         "a reload that removed the table fails the bump; the table written again ends the flows"
     );
     let scripts = runner.scripts();
-    assert_eq!(scripts.len(), 3, "install, the failed bump, the table");
-    let attempted = made_live(&scripts[1]);
-    let (map, live) = elements(&scripts[2]);
+    assert_eq!(
+        scripts.len(),
+        5,
+        "install, two bumps, the failed bump, the table"
+    );
+    let attempted = made_live(&scripts[3]);
+    let (map, live) = elements(&scripts[4]);
     assert_eq!(map, live);
+    assert_eq!(map.len(), 2, "the tracked addresses only");
     let now = map[&addr];
     assert!(
         now != old && now != attempted[0],
@@ -221,6 +240,7 @@ async fn a_failed_bump_keeps_the_confirmed_generation_and_the_next_bump_withdraw
         .await
         .unwrap();
     let addr = Ipv4Addr::new(10, 66, 0, 9);
+    assert!(gens.bump(addr).await);
     let old = gens.generation_of(addr).await.unwrap();
     runner.fail_next(2);
     assert!(
@@ -229,11 +249,11 @@ async fn a_failed_bump_keeps_the_confirmed_generation_and_the_next_bump_withdraw
     );
     assert_eq!(gens.generation_of(addr).await, Some(old));
     assert_eq!(gens.stats().bump_failures_total, 1);
-    let attempted = made_live(&runner.scripts()[1]);
+    let attempted = made_live(&runner.scripts()[2]);
     assert_eq!(attempted.len(), 1);
 
     assert!(gens.bump(addr).await);
-    let retry = runner.scripts()[3].clone();
+    let retry = runner.scripts()[4].clone();
     for withdrawn in [old, attempted[0]] {
         assert!(
             retry.contains(&format!(
@@ -263,9 +283,9 @@ async fn a_flushed_table_is_installed_again_with_the_generations_it_held() {
     let gens = AddressGenerations::install(Arc::clone(&runner), NET, 24)
         .await
         .unwrap();
-    assert!(gens.bump(Ipv4Addr::new(10, 66, 0, 3)).await);
     let mut before = HashMap::new();
-    for addr in (1..=254).map(|h| Ipv4Addr::new(10, 66, 0, h)) {
+    for addr in [Ipv4Addr::new(10, 66, 0, 3), Ipv4Addr::new(10, 66, 0, 5)] {
+        assert!(gens.bump(addr).await);
         before.insert(addr, gens.generation_of(addr).await.unwrap());
     }
 
@@ -275,7 +295,7 @@ async fn a_flushed_table_is_installed_again_with_the_generations_it_held() {
         &format!("destroy element inet {GENERATION_TABLE} live {{ 0x00000000 . {NET} }}\n"),
         "a probe that makes nothing live: a withdrawn generation stays withdrawn"
     );
-    assert_eq!(runner.scripts().len(), 3, "a probe, nothing rewritten");
+    assert_eq!(runner.scripts().len(), 4, "a probe, nothing rewritten");
     assert_eq!(gens.stats().reinstalls_total, 0);
 
     *runner.fail_probe.lock() = true;
@@ -294,10 +314,11 @@ async fn a_table_written_again_gives_an_address_with_an_uncertain_bump_a_fresh_g
         .await
         .unwrap();
     let addr = Ipv4Addr::new(10, 66, 0, 4);
+    assert!(gens.bump(addr).await);
     let old = gens.generation_of(addr).await.unwrap();
     runner.fail_next(2);
     assert!(!gens.bump(addr).await);
-    let attempted = made_live(&runner.scripts()[1])[0];
+    let attempted = made_live(&runner.scripts()[2])[0];
 
     *runner.fail_probe.lock() = true;
     assert!(gens.reassert().await);
@@ -319,8 +340,9 @@ fn the_table_marks_each_new_flow_with_its_tunnel_address_generation_and_drops_an
     for rule in [
         "ct state new ct mark 0x00000000 ip saddr 10.66.0.0/24 ct mark set ip saddr map @gen_of",
         "ct state new ct mark 0x00000000 ip daddr 10.66.0.0/24 ct mark set ip daddr map @gen_of",
-        "ct original ip saddr 10.66.0.0/24 ct mark and 0xf0ffffff . ct original ip saddr != @live drop",
-        "ct original ip saddr != 10.66.0.0/24 ct reply ip saddr 10.66.0.0/24 ct mark and 0xf0ffffff . ct reply ip saddr != @live drop",
+        "ct original ip saddr @tracked ct mark and 0xf0ffffff . ct original ip saddr != @live drop",
+        "ct original ip saddr != 10.66.0.0/24 ct reply ip saddr @tracked ct mark and 0xf0ffffff . ct reply ip saddr != @live drop",
+        "10.66.0.1,",
     ] {
         assert!(script.contains(rule), "missing rule: {rule}\n{script}");
     }
@@ -358,7 +380,8 @@ fn a_bump_is_one_transaction_on_the_map_and_the_set() {
              destroy element inet {t} live {{ 0x00000033 . 10.66.0.4 }}\n\
              destroy element inet {t} gen_of {{ 10.66.0.4 }}\n\
              add element inet {t} gen_of {{ 10.66.0.4 : 0x00000022 }}\n\
-             add element inet {t} live {{ 0x00000022 . 10.66.0.4 }}\n",
+             add element inet {t} live {{ 0x00000022 . 10.66.0.4 }}\n\
+             add element inet {t} tracked {{ 10.66.0.4 }}\n",
             t = GENERATION_TABLE
         )
     );

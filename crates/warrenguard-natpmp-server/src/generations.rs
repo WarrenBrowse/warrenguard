@@ -16,10 +16,13 @@
 //! flow is `new` at every packet, and a later write would erase the flags
 //! and the dead mark set since. A hairpin flow takes its caller's
 //! generation (the source is matched first); its owner's end is checked by
-//! the NAT-PMP mapping guard, which drops it once the forward is gone. A
-//! flow of a pool address that carries
-//! no live generation is dropped, which covers an address missing from the
-//! map and a flow the table never marked.
+//! the NAT-PMP mapping guard, which drops it once the forward is gone.
+//!
+//! The table tracks an address from its first bump on: a flow of a tracked
+//! address that carries no live generation is dropped, which covers a flow
+//! opened before the address was tracked. An address never bumped is left
+//! alone; its only earlier flows are the previous process's, which the
+//! deployer's start-up marking ends.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -104,10 +107,10 @@ impl<E> std::fmt::Debug for AddressGenerations<E> {
 }
 
 impl<E: NftExecutor> AddressGenerations<E> {
-    /// Writes the table with a random generation for every host of
-    /// `network/prefix_len`, in one transaction that replaces any table of
-    /// the same name. Call it before the pool hands out its first address,
-    /// and before the start-up marking of the pool's flows.
+    /// Writes the table for `network/prefix_len`, tracking no address yet,
+    /// in one transaction that replaces any table of the same name. Call it
+    /// before the pool hands out its first address, and before the start-up
+    /// marking of the pool's flows.
     ///
     /// # Errors
     ///
@@ -125,22 +128,8 @@ impl<E: NftExecutor> AddressGenerations<E> {
         if u32::from(network) & !prefix_mask(prefix_len) != 0 {
             return Err(GenerationError::NotNetworkAddress);
         }
-        let entries: HashMap<Ipv4Addr, Entry> = hosts(network, prefix_len)
-            .map(|a| {
-                (
-                    a,
-                    Entry {
-                        current: fresh_generation(&[]),
-                        uncertain: Vec::new(),
-                    },
-                )
-            })
-            .collect();
-        let script = render_generation_table(
-            network,
-            prefix_len,
-            entries.iter().map(|(a, e)| (*a, e.current)),
-        );
+        let entries = HashMap::new();
+        let script = render_generation_table(network, prefix_len, std::iter::empty());
         runner
             .run_script(&script)
             .await
@@ -167,12 +156,19 @@ impl<E: NftExecutor> AddressGenerations<E> {
     /// cancelled): a transaction dropped midway leaves its outcome unknown.
     pub async fn bump(&self, addr: Ipv4Addr) -> bool {
         let mut entries = self.entries.lock().await;
-        let Some(entry) = entries.get_mut(&addr) else {
-            return false;
+        let entry = match entries.entry(addr) {
+            std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
+            std::collections::hash_map::Entry::Vacant(untracked) => {
+                if !is_host(self.network, self.prefix_len, addr) {
+                    return false;
+                }
+                untracked.insert(Entry::default())
+            }
         };
         let mut stale = Vec::with_capacity(1 + entry.uncertain.len());
         stale.push(entry.current);
         stale.extend_from_slice(&entry.uncertain);
+        stale.retain(|generation| *generation != 0);
         let new = fresh_generation(&stale);
         if self
             .runner
@@ -243,7 +239,12 @@ impl<E: NftExecutor> AddressGenerations<E> {
 
     /// The generation the kernel holds for `addr`, as last confirmed.
     pub async fn generation_of(&self, addr: Ipv4Addr) -> Option<u32> {
-        self.entries.lock().await.get(&addr).map(|e| e.current)
+        self.entries
+            .lock()
+            .await
+            .get(&addr)
+            .map(|e| e.current)
+            .filter(|generation| *generation != 0)
     }
 
     /// The counters.
@@ -257,10 +258,19 @@ impl<E: NftExecutor> AddressGenerations<E> {
     }
 }
 
-/// The whole table: the map, the live set, the marking chain and the guard,
-/// in one transaction that replaces a table of the same name. Its last line
-/// destroys an element that does not exist, so a kernel or `nft` that cannot
-/// run [`render_bump`] refuses the table itself.
+/// The whole table: the map, the live set, the tracked set, the marking
+/// chain and the guard, in one transaction that replaces a table of the same
+/// name. Its last line destroys an element that does not exist, so a kernel
+/// or `nft` that cannot run [`render_bump`] refuses the table itself.
+///
+/// Only the addresses in `generations` are tracked: the guard checks no
+/// other, and the marking leaves their flows' mark at zero (a map miss ends
+/// the rule). An address enters the table at its first
+/// [`AddressGenerations::bump`], which is the first time a holder's flows
+/// have to end: an address no holder had in this process carries only the
+/// previous process's flows, which the deployer's start-up marking ends.
+/// Writing every host of a /16 instead took 2.3 s of `nft` on a 2-vCPU exit,
+/// on the path from its restart to its first admitted client.
 #[must_use]
 pub fn render_generation_table(
     network: Ipv4Addr,
@@ -272,21 +282,35 @@ pub fn render_generation_table(
     let mask = GENERATION_MASK;
     let mut map = String::new();
     let mut live = String::new();
+    let mut tracked = String::new();
     for (addr, generation) in generations {
         let _ = writeln!(map, "      {addr} : {generation:#010x},");
         let _ = writeln!(live, "      {generation:#010x} . {addr},");
+        let _ = writeln!(tracked, "      {addr},");
     }
+    let elements = |list: &str| {
+        if list.is_empty() {
+            String::new()
+        } else {
+            format!("    elements = {{\n{list}    }}\n")
+        }
+    };
+    let (map, live, tracked) = (elements(&map), elements(&live), elements(&tracked));
     format!(
         "table inet {t} {{}}\n\
          delete table inet {t}\n\
          table inet {t} {{\n\
          \x20 map gen_of {{\n\
          \x20   type ipv4_addr : mark\n\
-         \x20   elements = {{\n{map}    }}\n\
+         {map}\
          \x20 }}\n\
          \x20 set live {{\n\
          \x20   type mark . ipv4_addr\n\
-         \x20   elements = {{\n{live}    }}\n\
+         {live}\
+         \x20 }}\n\
+         \x20 set tracked {{\n\
+         \x20   type ipv4_addr\n\
+         {tracked}\
          \x20 }}\n\
          \x20 chain mark_new {{\n\
          \x20   type filter hook prerouting priority dstnat + 5; policy accept;\n\
@@ -295,8 +319,8 @@ pub fn render_generation_table(
          \x20 }}\n\
          \x20 chain guard {{\n\
          \x20   type filter hook forward priority filter - 30; policy accept;\n\
-         \x20   ct original ip saddr {pool} ct mark and {mask:#010x} . ct original ip saddr != @live drop\n\
-         \x20   ct original ip saddr != {pool} ct reply ip saddr {pool} ct mark and {mask:#010x} . ct reply ip saddr != @live drop\n\
+         \x20   ct original ip saddr @tracked ct mark and {mask:#010x} . ct original ip saddr != @live drop\n\
+         \x20   ct original ip saddr != {pool} ct reply ip saddr @tracked ct mark and {mask:#010x} . ct reply ip saddr != @live drop\n\
          \x20 }}\n\
          }}\n\
          destroy element inet {t} live {{ 0x00000000 . {network} }}\n"
@@ -319,7 +343,8 @@ pub fn render_bump(addr: Ipv4Addr, stale: &[u32], new: u32) -> String {
         script,
         "destroy element inet {t} gen_of {{ {addr} }}\n\
          add element inet {t} gen_of {{ {addr} : {new:#010x} }}\n\
-         add element inet {t} live {{ {new:#010x} . {addr} }}\n"
+         add element inet {t} live {{ {new:#010x} . {addr} }}\n\
+         add element inet {t} tracked {{ {addr} }}\n"
     );
     script
 }
@@ -330,11 +355,12 @@ fn prefix_mask(prefix_len: u8) -> u32 {
         .unwrap_or(0)
 }
 
-/// Every host of the network, its network and broadcast addresses left out.
-fn hosts(network: Ipv4Addr, prefix_len: u8) -> impl Iterator<Item = Ipv4Addr> {
+/// `addr` is a host of the network: inside it, neither its network nor its
+/// broadcast address.
+fn is_host(network: Ipv4Addr, prefix_len: u8, addr: Ipv4Addr) -> bool {
     let first = u32::from(network);
     let last = first | !prefix_mask(prefix_len);
-    (first + 1..last).map(Ipv4Addr::from)
+    (first + 1..last).contains(&u32::from(addr))
 }
 
 /// A random nonzero generation within [`GENERATION_MASK`], none of `taken`.
