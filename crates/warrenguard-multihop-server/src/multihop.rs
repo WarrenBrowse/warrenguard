@@ -72,12 +72,16 @@ mod binding;
 mod lease;
 mod route;
 mod seal_keys;
+mod seal_rotation;
 mod wallet;
 
 pub use binding::{LegacySetupPolicy, SessionBindingPolicy};
 pub use lease::StaleLease;
 use seal_keys::ClassicalSealKeys;
 pub use seal_keys::PreviousSealKeys;
+pub use seal_rotation::{
+    RotatingSealSet, SEAL_ROTATION_SECRET_LEN, SealRotation, SealRotationFileError,
+};
 
 /// Retain anti-replay windows for at most this many recent epochs. Rekeys are
 /// infrequent, so a handful covers every in-flight frame around an epoch
@@ -635,6 +639,8 @@ pub(crate) struct PqSetup {
     secret: Arc<XWingRecipientSecretKey>,
     /// The previous generation, still opened inside its overlap.
     previous: Option<PreviousSealKeys>,
+    /// See [`ExitTerminateCtx::with_seal_rotation`].
+    rotation: Option<Arc<SealRotation>>,
     /// See [`ExitTerminateCtx::with_v2_drain_signal`].
     drain_signal: bool,
 }
@@ -806,6 +812,7 @@ fn build_setup_termination(
                 seal_keys::pq_session_for(
                     &pq.secret,
                     pq.previous.as_ref(),
+                    pq.rotation.as_ref(),
                     &frame,
                     exit_id,
                     SystemTime::now(),
@@ -5012,6 +5019,16 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
         self
     }
 
+    /// Open sessions sealed to the seal keys this exit draws at random and
+    /// certifies with its node key, before the seed-derived ones. The
+    /// deployer keeps `rotation` turning ([`SealRotation::rotate_if_due`]),
+    /// persists it and publishes the current statement.
+    #[must_use]
+    pub fn with_seal_rotation(mut self, rotation: Arc<SealRotation>) -> Self {
+        self.privkey = Arc::new(self.privkey.with_rotation(rotation));
+        self
+    }
+
     /// Give `/v2` sessions the drain signal `/v1` sessions always get: the
     /// sealed `ExitDraining` advisory while the exit drains, then the drain
     /// close at the deadline. Without it a draining exit refuses new
@@ -5035,6 +5052,7 @@ impl<T: PacketDevice + Clone> ExitTerminateCtx<T> {
             cache: self.pq_cache.clone(),
             secret: secret.clone(),
             previous: self.privkey.previous().cloned(),
+            rotation: self.privkey.rotation().cloned(),
             drain_signal: self.v2_drain_signal,
         })
     }
@@ -6233,6 +6251,7 @@ async fn serve_pq_datagram_pump<T>(
                         seal_keys::pq_session_for(
                             &pq_rx.secret,
                             pq_rx.previous.as_ref(),
+                            pq_rx.rotation.as_ref(),
                             &frame,
                             exit_id,
                             SystemTime::now(),
@@ -6539,6 +6558,11 @@ pub fn format_x25519_pubkey_hex(pub_key: &WarrenKemPublicKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by the test that asserts no replay reached the node-wide
+    /// counters and by the tests that replay frames on purpose: the block
+    /// is process-wide, so they must not overlap.
+    static REPLAY_COUNTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn the_destination_gate_admits_the_allocator_s_service_prefix() {
@@ -11782,6 +11806,152 @@ mod tests {
         ));
     }
 
+    /// An exit whose seed-derived keys are generation 0 of `[0x42; 32]` and
+    /// whose rotating ring holds `rotation`. Returns clients that seal to the
+    /// rotating set and to the seed-derived keys, post-quantum then
+    /// classical.
+    #[cfg(feature = "pq-hpke")]
+    fn spawn_exit_with_rotation(
+        rotation: SealRotation,
+    ) -> (
+        TerminatingExitPq,
+        TerminatingExit,
+        TerminatingExitPq,
+        TerminatingExit,
+    ) {
+        let exit_key = SigningKey::from_bytes(&[0x42; 32]);
+        let (seed_x25519, seed_pub) =
+            derive_x25519_keypair(&derive_classical_seal_ikm(&exit_key, 0)).expect("x25519");
+        let (seed_xwing, seed_ek) = derive_pq_seal_keys(&exit_key, 0).expect("xwing derive");
+        let rotating = rotation.current();
+        let hybrid = &rotating.public_keys()[0].public_key;
+        let classical: [u8; 32] = rotating.public_keys()[1]
+            .public_key
+            .as_slice()
+            .try_into()
+            .expect("an X25519 key");
+        let ctx = ExitTerminateCtx::new(
+            seed_x25519,
+            ExitId::from_bytes(ANTI_ORACLE_EXIT_ID),
+            warrenguard_transport_core::FakeTun::new(),
+            None,
+            None,
+            v4_alloc(),
+            None,
+            None,
+        )
+        .with_xwing_secret(Arc::new(seed_xwing))
+        .with_seal_rotation(Arc::new(rotation));
+        let ExitHarness {
+            addr,
+            sni,
+            endpoint,
+            accept_task,
+        } = spawn_exit_accept_loop(&exit_key, ctx);
+        let pq = |x25519: [u8; 32], ek: Vec<u8>| TerminatingExitPq {
+            addr,
+            sni: sni.clone(),
+            exit_x25519_pub: x25519,
+            mlkem_ek: ek,
+            _endpoint: endpoint.clone(),
+            accept_task: tokio::spawn(async {}),
+        };
+        let rotating_pq = pq(classical, hybrid[..hybrid.len() - classical.len()].to_vec());
+        let seed_pq = pq(pubkey_to_bytes(&seed_pub), seed_ek);
+        let rotating_classical = TerminatingExit {
+            addr,
+            sni: sni.clone(),
+            exit_pub: warrenguard_multihop::test_support::pubkey_from_bytes(&classical)
+                .expect("a point"),
+            _endpoint: endpoint.clone(),
+            accept_task: tokio::spawn(async {}),
+        };
+        let seed_classical = TerminatingExit {
+            addr,
+            sni,
+            exit_pub: seed_pub,
+            _endpoint: endpoint,
+            accept_task,
+        };
+        (rotating_pq, rotating_classical, seed_pq, seed_classical)
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs()
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exit_opens_setups_sealed_to_its_rotating_keys_and_still_to_its_seed_keys() {
+        let ring = SealRotation::new(RotatingSealSet::draw(unix_now()), None);
+        let (rotating_pq, rotating_classical, seed_pq, seed_classical) =
+            spawn_exit_with_rotation(ring);
+
+        for (exit, what) in [(&rotating_pq, "rotating"), (&seed_pq, "seed")] {
+            assert!(
+                matches!(
+                    client_setup_roundtrip_pq(exit, plain_ip_request()).await,
+                    Some(WarrenControlMessage::IpAssign { .. })
+                ),
+                "a post-quantum setup sealed to the {what} keys is served"
+            );
+        }
+        for (exit, what) in [(&rotating_classical, "rotating"), (&seed_classical, "seed")] {
+            let (detail, _) = client_setup_roundtrip(exit, |_| plain_ip_request()).await;
+            assert!(
+                matches!(detail, Some(WarrenControlMessage::IpAssign { .. })),
+                "a classical setup sealed to the {what} key is served, got {detail:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rotation_only_exit_refuses_what_is_sealed_to_its_seed_keys() {
+        let ring = SealRotation::new(RotatingSealSet::draw(unix_now()), None).rotation_only();
+        let (rotating_pq, rotating_classical, seed_pq, seed_classical) =
+            spawn_exit_with_rotation(ring);
+
+        assert_eq!(
+            client_setup_roundtrip_pq(&seed_pq, plain_ip_request()).await,
+            None,
+            "the node seed opens nothing once the exit opens only its rotating keys"
+        );
+        let (detail, _) = client_setup_roundtrip(&seed_classical, |_| plain_ip_request()).await;
+        assert_eq!(detail, None, "the classical seed key opens nothing either");
+        assert!(matches!(
+            client_setup_roundtrip_pq(&rotating_pq, plain_ip_request()).await,
+            Some(WarrenControlMessage::IpAssign { .. })
+        ));
+        let (detail, _) = client_setup_roundtrip(&rotating_classical, |_| plain_ip_request()).await;
+        assert!(matches!(
+            detail,
+            Some(WarrenControlMessage::IpAssign { .. })
+        ));
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rotating_set_past_its_deadline_opens_nothing() {
+        let window = warrenguard_multihop::seal_rotation::SEAL_ROTATION_MAX_WINDOW_SECS
+            + warrenguard_multihop::seal_rotation::SEAL_ROTATION_CLOCK_SKEW_SECS;
+        let ring = SealRotation::new(RotatingSealSet::draw(unix_now() - window), None);
+        let (rotating_pq, rotating_classical, _seed_pq, _seed_classical) =
+            spawn_exit_with_rotation(ring);
+
+        assert_eq!(
+            client_setup_roundtrip_pq(&rotating_pq, plain_ip_request()).await,
+            None,
+            "an erased set must open nothing, or the rotation gives no forward secrecy"
+        );
+        let (detail, _) = client_setup_roundtrip(&rotating_classical, |_| plain_ip_request()).await;
+        assert_eq!(detail, None);
+    }
+
     #[test]
     fn generation_zero_is_the_identity_derivation_and_later_ones_are_pinned() {
         let exit_key = SigningKey::from_bytes(&[0x42; 32]);
@@ -12281,6 +12451,7 @@ mod tests {
         // Deltas, and `>=`: the block is process-wide by design, so every
         // other test in this binary folds into it too. Only this session's
         // own contribution is asserted.
+        let _replays = REPLAY_COUNTER.lock().await;
         let before = crate::metrics::uplink_snapshot();
         let tun = warrenguard_transport_core::FakeTun::new();
         let exit = spawn_rate_limited_exit(None, tun.clone(), None);
@@ -13553,6 +13724,7 @@ mod tests {
     /// connection.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_bound_frame_replayed_after_the_cache_forgot_its_session_never_reaches_the_tun() {
+        let _replays = REPLAY_COUNTER.lock().await;
         let tun = warrenguard_transport_core::FakeTun::new();
         let exit = spawn_rate_limited_exit(None, tun.clone(), None);
         let client = data_client(&exit, |_| dated_wallet(warrenguard_config::unix_now())).await;
@@ -13586,6 +13758,15 @@ mod tests {
                 .is_empty(),
             "SECURITY: a replayed frame must never reach the TUN twice"
         );
+        end_pump_holding_the_counter(&client.conn).await;
+    }
+
+    /// Close `conn` and wait for its rx pump to end, which publishes its
+    /// replays to the node-wide block, so they land while the caller still
+    /// holds [`REPLAY_COUNTER`] rather than at the runtime's shutdown.
+    async fn end_pump_holding_the_counter(conn: &quinn::Connection) {
+        conn.close(0u32.into(), b"done");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     /// `/v2` counterpart, on the epoch a rekey left: a frame of the previous
@@ -13595,6 +13776,7 @@ mod tests {
     #[cfg(feature = "pq-hpke")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pq_an_old_epoch_frame_replayed_after_the_cache_forgot_it_never_reaches_the_tun() {
+        let _replays = REPLAY_COUNTER.lock().await;
         let tun = warrenguard_transport_core::FakeTun::new();
         let mut client = pq_data_client_with(
             tun.clone(),
@@ -13642,6 +13824,7 @@ mod tests {
                 .is_empty(),
             "SECURITY: a previous-epoch frame must never reach the TUN twice"
         );
+        end_pump_holding_the_counter(&client.conn).await;
         client.harness.accept_task.abort();
     }
 

@@ -19,7 +19,7 @@ publish.workspace = true
 # `BoxFuture`).
 warrenguard-server = { path = "../warrenguard-server" }
 # Multi-hop wire format + HPKE client/exit sessions terminated here.
-warrenguard-multihop = { path = "../warrenguard-multihop" }
+warrenguard-multihop = { path = "../warrenguard-multihop", features = ["signatures"] }
 warrenguard-wire = { path = "../warrenguard-wire" }
 # Inner-packet MTU adaptation (SYN MSS clamp, ICMP frag-needed reflection),
 # the packet device trait, the flow-hash and path-probe primitives.

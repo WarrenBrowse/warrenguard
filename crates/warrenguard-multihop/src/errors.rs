@@ -117,6 +117,11 @@ pub enum MultihopError {
     /// and cleanly refuse a PQ frame rather than misparse it).
     #[error("pq-hpke feature not compiled into this build")]
     PqDisabled,
+
+    /// The exit holds no seal key that opens frames at this time: it opens
+    /// only its rotating keys and every one of them is past its deadline.
+    #[error("no seal key opens frames now")]
+    NoSealKey,
 }
 
 impl From<SealError> for MultihopError {
