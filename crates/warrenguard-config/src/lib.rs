@@ -294,6 +294,15 @@ pub const QUIC_STREAM_RECV_WINDOW: u32 = 6_250_000;
 /// (control + RPC), hence 5×.
 pub const QUIC_RECV_WINDOW: u32 = 5 * QUIC_STREAM_RECV_WINDOW;
 
+/// Connection receive window a listener grants a peer it has not admitted to
+/// a stream workload, in bytes. A Warren tunnel carries its traffic in
+/// datagrams, which this window does not cover, and reads one small setup
+/// stream; any credit past that is memory a peer can park on the node by
+/// writing on a stream nobody reads (31 MB a connection at
+/// [`QUIC_RECV_WINDOW`]). A listener that admits a stream workload (an HTTP/3
+/// proxy connection) raises its connection to [`QUIC_RECV_WINDOW`] then.
+pub const QUIC_RECV_WINDOW_INBOUND: u32 = 256 * 1024;
+
 /// Send window (max unacknowledged volume). Must be ≥ `QUIC_RECV_WINDOW`
 /// otherwise the sender is bottlenecked before the receiver.
 pub const QUIC_SEND_WINDOW: u64 = QUIC_RECV_WINDOW as u64;

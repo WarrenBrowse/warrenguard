@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use quinn::{Connection, RecvStream, SendStream};
+use quinn::{Connection, RecvStream, SendStream, VarInt};
 use warrenguard_connect_proxy::{
     Authority, ConnectDialer, CredentialTunnel, CredentialTunnels, EgressPolicy, ProxyCredential,
     admit_credential, parse_proxy_authorization,
@@ -177,6 +177,12 @@ pub struct MasqueConfig {
     /// per-connection cap alone bounds nothing per client. A clone of the
     /// value a CONNECT ingress uses makes the two count together.
     pub credential_tunnels: CredentialTunnels,
+    /// The connection receive window an admission raises the connection to.
+    /// A listener that also serves a datagram tunnel grants every peer little
+    /// stream credit, so a peer that is never admitted cannot park memory on
+    /// unread streams; the tunnels of an admitted connection need the credit
+    /// of their bandwidth-delay product. `None` keeps the endpoint's window.
+    pub admitted_receive_window: Option<VarInt>,
 }
 
 impl Default for MasqueConfig {
@@ -190,6 +196,7 @@ impl Default for MasqueConfig {
             tunnel_idle_timeout: Duration::from_secs(600),
             other_response: Bytes::from(encode_response_headers(404, &[])),
             credential_tunnels: CredentialTunnels::default(),
+            admitted_receive_window: None,
         }
     }
 }
@@ -572,6 +579,9 @@ where
                             ttl_secs = ttl.as_secs(),
                             "masque: connection admitted"
                         );
+                        if let Some(window) = self.config.admitted_receive_window {
+                            state.connection().set_receive_window(window);
+                        }
                         Ok((ttl, serial))
                     }
                     // Challenge rather than refuse: a stale credential is the

@@ -1226,3 +1226,48 @@ fn spawn_fake_multihop_exit_with(
         _server_ep: server_ep,
     })
 }
+
+#[cfg(test)]
+mod inbound_credit {
+    use super::*;
+
+    /// Bytes a peer can write on a stream the listener never reads, before
+    /// flow control blocks it.
+    async fn parked_on_an_unread_stream(server: Arc<quinn::TransportConfig>) -> usize {
+        let (_client_ep, client, _exit, _server_ep) =
+            bare_rpk_loopback(0x5a, Some(server), false).await;
+        let (mut send, _recv) = client.open_bi().await.expect("open_bi");
+        let chunk = vec![0u8; 64 * 1024];
+        let mut written = 0;
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(300), send.write(&chunk)).await
+        {
+            written += n;
+            if written > 64 * 1024 * 1024 {
+                break;
+            }
+        }
+        written
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_parks_at_most_the_inbound_window_on_an_unread_stream() {
+        let exit =
+            warrenguard_transport_core::warren_transport_config_exit_multihop_with_gso(false);
+        let parked = parked_on_an_unread_stream(exit).await;
+        let window = warrenguard_config::QUIC_RECV_WINDOW_INBOUND as usize;
+        assert!(
+            parked <= window,
+            "a peer parked {parked} bytes on the exit, past its {window} byte window"
+        );
+        assert!(parked > 0, "the setup stream still gets its credit");
+
+        // The control: the window the exit granted before parks megabytes.
+        let client =
+            warrenguard_transport_core::warren_transport_config_client_multihop_with_gso(false);
+        assert!(
+            parked_on_an_unread_stream(client).await > 4 * window,
+            "the measure must see a large window when one is granted"
+        );
+    }
+}

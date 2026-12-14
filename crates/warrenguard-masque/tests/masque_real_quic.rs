@@ -266,17 +266,51 @@ fn spawn_server(ingress: Arc<Ingress>) -> (SocketAddr, Vec<u8>) {
     (addr, root_der)
 }
 
+/// [`spawn_server`] on an endpoint that grants each peer `receive_window` of
+/// connection credit, as an inbound tunnel listener does.
+fn spawn_server_with_window(ingress: Arc<Ingress>, receive_window: u32) -> (SocketAddr, Vec<u8>) {
+    let (chain, key_der, root_der) = mint_cover_cert();
+    let mut transport = quinn::TransportConfig::default();
+    transport.receive_window(VarInt::from_u32(receive_window));
+    let endpoint = server_endpoint_with(chain, key_der, Some(Arc::new(transport)));
+    let addr = endpoint.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let ingress = ingress.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = incoming.await {
+                    ingress
+                        .serve_connection(conn, Http3Handoff::default())
+                        .await;
+                }
+            });
+        }
+    });
+    (addr, root_der)
+}
+
 fn server_endpoint(chain: Vec<Vec<u8>>, key_der: Vec<u8>) -> Endpoint {
+    server_endpoint_with(chain, key_der, None)
+}
+
+fn server_endpoint_with(
+    chain: Vec<Vec<u8>>,
+    key_der: Vec<u8>,
+    transport: Option<Arc<quinn::TransportConfig>>,
+) -> Endpoint {
     use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let chain: Vec<CertificateDer<'static>> = chain.into_iter().map(CertificateDer::from).collect();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
-    let cfg = warrenguard_tls::make_server_config_x509(
+    let mut cfg = warrenguard_tls::make_server_config_x509(
         chain,
         key,
         warrenguard_tls::default_crypto_provider(),
         &[b"h3"],
     )
     .expect("x509 server config");
+    if let Some(transport) = transport {
+        cfg.transport_config(transport);
+    }
     Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).expect("server bind")
 }
 
@@ -992,6 +1026,42 @@ async fn an_unreachable_upstream_is_a_502() {
     let x = request(&conn, &connect_head("example.com:443", Some(&credential()))).await;
 
     assert_eq!(x.status, 502);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_connection_gets_the_stream_credit_its_tunnels_need() {
+    // The listener grants an unadmitted peer little unread stream credit; the
+    // admission raises it, which the peer learns from a MAX_DATA frame.
+    async fn max_data_frames_after_a_tunnel(raise: Option<VarInt>) -> u64 {
+        let (config, dialer) = tunnel_config().await;
+        let config = MasqueConfig {
+            admitted_receive_window: raise,
+            ..config
+        };
+        let (addr, root) = spawn_server_with_window(
+            ingress(StubAdmitter::admitting(), true, dialer, config),
+            64 * 1024,
+        );
+        let conn = connect(addr, &root).await;
+        let _ctrl = open_control(&conn, true).await;
+        let x = request(&conn, &connect_head("example.com:443", Some(&credential()))).await;
+        assert_eq!(x.status, 200);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while conn.stats().frame_rx.max_data == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        conn.stats().frame_rx.max_data
+    }
+
+    assert_eq!(
+        max_data_frames_after_a_tunnel(None).await,
+        0,
+        "the control: nothing raises the window by itself"
+    );
+    assert!(
+        max_data_frames_after_a_tunnel(Some(VarInt::from_u32(8 * 1024 * 1024))).await > 0,
+        "the admission must raise the connection's receive window"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

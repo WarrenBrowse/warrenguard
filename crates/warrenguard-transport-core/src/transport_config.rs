@@ -34,7 +34,8 @@ use warrenguard_config::{
     QUIC_DATAGRAM_SEND_BUFFER_EXIT, QUIC_KEEP_ALIVE_INTERVAL_SECS,
     QUIC_MAX_CONCURRENT_BIDI_STREAMS_CLIENT, QUIC_MAX_CONCURRENT_BIDI_STREAMS_EXIT,
     QUIC_MAX_CONCURRENT_UNI_STREAMS_EXIT, QUIC_MAX_IDLE_TIMEOUT_SECS, QUIC_RECV_WINDOW,
-    QUIC_SEND_WINDOW, QUIC_STREAM_RECV_WINDOW, TUNNEL_INITIAL_MTU, TUNNEL_MIN_MTU,
+    QUIC_RECV_WINDOW_INBOUND, QUIC_SEND_WINDOW, QUIC_STREAM_RECV_WINDOW, TUNNEL_INITIAL_MTU,
+    TUNNEL_MIN_MTU,
 };
 
 /// Common base for the client + exit transport configs. Applies BBR,
@@ -574,6 +575,7 @@ pub fn warren_transport_config_exit_full(
         // module-level doc.
         .initial_crypto_first_fragment_size(Some(64))
         .initial_datagram_min_size(PADDED_INITIAL_MIN_SIZE);
+    inbound_receive_window(&mut cfg);
     Arc::new(cfg)
 }
 
@@ -606,6 +608,7 @@ pub fn warren_transport_config_exit_multihop_with_gso(enable_gso: bool) -> Arc<T
         .max_concurrent_bidi_streams(VarInt::from_u32(QUIC_MAX_CONCURRENT_BIDI_STREAMS_EXIT))
         .max_concurrent_uni_streams(VarInt::from_u32(QUIC_MAX_CONCURRENT_UNI_STREAMS_EXIT));
     no_keep_alive_toward_clients(&mut cfg);
+    inbound_receive_window(&mut cfg);
     Arc::new(cfg)
 }
 
@@ -641,6 +644,7 @@ pub fn warren_transport_config_relay_inbound_with_gso(enable_gso: bool) -> Arc<T
         .initial_crypto_first_fragment_size(Some(64))
         .initial_datagram_min_size(PADDED_INITIAL_MIN_SIZE);
     no_keep_alive_toward_clients(&mut cfg);
+    inbound_receive_window(&mut cfg);
     Arc::new(cfg)
 }
 
@@ -661,6 +665,12 @@ pub fn warren_transport_config_relay_inbound_with_gso(enable_gso: bool) -> Arc<T
 /// otherwise silent connection.
 fn no_keep_alive_toward_clients(cfg: &mut TransportConfig) {
     cfg.keep_alive_interval(None);
+}
+
+/// Grants an inbound peer [`QUIC_RECV_WINDOW_INBOUND`] of unread stream credit.
+/// Datagrams, which carry the tunnel, are outside this window.
+fn inbound_receive_window(cfg: &mut TransportConfig) {
+    cfg.receive_window(VarInt::from_u32(QUIC_RECV_WINDOW_INBOUND));
 }
 
 /// Warren **multi-hop relay inbound** `TransportConfig`: identical to
@@ -687,6 +697,7 @@ pub fn warren_transport_config_relay_inbound_multihop_with_gso(
         .max_concurrent_bidi_streams(VarInt::from_u32(QUIC_MAX_CONCURRENT_BIDI_STREAMS_EXIT))
         .max_concurrent_uni_streams(VarInt::from_u32(QUIC_MAX_CONCURRENT_UNI_STREAMS_EXIT));
     no_keep_alive_toward_clients(&mut cfg);
+    inbound_receive_window(&mut cfg);
     Arc::new(cfg)
 }
 
@@ -962,6 +973,37 @@ mod tests {
         assert!(
             rendered.contains("initial_datagram_min_size: 1200"),
             "the exit Initial pad must be 1200, not 1280, got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn every_inbound_profile_grants_a_peer_little_unread_stream_credit() {
+        // The tunnel rides datagrams and reads one setup stream: credit past
+        // that is memory any peer can park on the node by writing on a stream
+        // nobody reads. A client profile keeps its large window.
+        let want = format!("receive_window: {QUIC_RECV_WINDOW_INBOUND}");
+        for (name, cfg) in [
+            ("exit", warren_transport_config_exit()),
+            (
+                "exit multihop",
+                warren_transport_config_exit_multihop_with_gso(false),
+            ),
+            (
+                "relay inbound",
+                warren_transport_config_relay_inbound_with_gso(false),
+            ),
+            (
+                "relay inbound multihop",
+                warren_transport_config_relay_inbound_multihop_with_gso(false),
+            ),
+        ] {
+            let rendered = format!("{cfg:?}");
+            assert!(rendered.contains(&want), "{name}: got {rendered}");
+        }
+        let client = format!("{:?}", warren_transport_config_client());
+        assert!(
+            client.contains(&format!("receive_window: {QUIC_RECV_WINDOW}")),
+            "got {client}"
         );
     }
 
