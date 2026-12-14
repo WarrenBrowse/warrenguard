@@ -47,6 +47,8 @@ pub mod dial;
 pub mod directory_chain_v3;
 mod errors;
 mod exit_descriptor;
+#[cfg(feature = "signatures")]
+pub mod seal_rotation;
 // The paste format of a self-hosted exit. It checks a hybrid seal key with
 // its decoder, so it needs the post-quantum seal compiled in.
 #[cfg(feature = "pq-hpke")]
