@@ -21,7 +21,7 @@ Licensed **AGPL-3.0-or-later**.
 - An RFC 9221 datagram tunnel plane (`10.66.0.0/16`), single- and multi-hop.
 - HPKE-sealed multi-hop sessions (a blind relay between client and exit).
 - DAITA traffic-analysis defenses tied to the QUIC datagram pump.
-- Cross-OS TUN, NAT-PMP port-forwarding, an OS killswitch, an eDNS proxy.
+- Cross-OS TUN, NAT-PMP port-forwarding, an OS killswitch.
 - The Warren obfuscation profile (Initial-packet split, padded first datagram).
 
 ## Prerequisites
@@ -92,7 +92,7 @@ teardown policy:
 ## Layout
 
 - `crates/warrenguard-*`: the engine crates (wire, identity, multihop, daita,
-  tls, transport, pump, server, relay, tun, natpmp, killswitch, eDNS, ...).
+  tls, transport, pump, server, relay, tun, natpmp, killswitch, ...).
 - `vectors/`: the golden-vector submodule shared with the sibling Warren SDKs.
 - The QUIC fork lives in its own repo, `WarrenBrowse/warren-quinn`, pinned by
   tag as a git dependency in the root `Cargo.toml` (no vendored tree here).
@@ -100,7 +100,7 @@ teardown policy:
 ## Genericity
 
 The engine carries no product policy. Warren-specific defaults a deployer
-overrides (not bugs): the obfuscation SNI suffix, the eDNS default upstream, and
+overrides (not bugs): the obfuscation SNI suffix and
 "subscription"-worded auth-rejection strings. The Warren product adds its
 account/subscription admission by implementing the engine's authorizer in its
 own backend, never by patching the engine.

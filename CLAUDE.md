@@ -24,8 +24,7 @@ outside this repo and MUST stay invisible to it.
   checkout present) is the enforcement.
 - No product policy in the engine. Warren-flavoured defaults a generic deployer
   overrides (documented, not bugs): the obfuscation SNI suffix
-  `.exits.warrenbrowse.com`, the eDNS default upstream, and "subscription"-worded
-  auth-rejection strings.
+  `.exits.warrenbrowse.com` and "subscription"-worded auth-rejection strings.
 
 ## 2. TDD specifics (in addition to the shared rule)
 

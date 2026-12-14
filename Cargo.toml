@@ -111,9 +111,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 
-# HTTP (the eDNS proxy admission surface)
-axum = "0.8"
-
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -129,9 +126,6 @@ parking_lot = "0.12"
 # Identity (BIP39 is a default-on feature of warrenguard-identity; a deployer
 # can drop it for raw-seed keys).
 bip39 = { version = "2", features = ["rand", "zeroize"] }
-
-# Global allocator on the release binaries.
-mimalloc = { version = "0.1", default-features = false }
 
 # DAITA (Defense Against AI-guided Traffic Analysis): the upstream
 # traffic-analysis-defense framework (Karlstad U / Mullvad), tied here to the
