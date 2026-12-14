@@ -63,6 +63,58 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// their frames) without bound.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 
+/// Maximum number of datagrams from one source address handled concurrently.
+///
+/// Every request of a tunnel client carries its one inner address, so this is
+/// the share of [`MAX_IN_FLIGHT_REQUESTS`] one client can hold: a client that
+/// floods slow requests is refused past it, and the slots left keep serving
+/// the others. It leaves room for a client that maps and renews several
+/// ports on both protocols at once.
+pub const MAX_IN_FLIGHT_PER_SOURCE: usize = 16;
+
+/// Requests in flight per source address.
+type PerSource = Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+
+/// One in-flight request of a source, counted until it drops.
+struct SourceSlot {
+    per_source: PerSource,
+    source: std::net::IpAddr,
+}
+
+impl SourceSlot {
+    /// Counts a request of `source`, or `None` when it already holds
+    /// [`MAX_IN_FLIGHT_PER_SOURCE`].
+    fn take(per_source: &PerSource, source: std::net::IpAddr) -> Option<Self> {
+        let mut map = per_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = map.entry(source).or_insert(0);
+        if *held >= MAX_IN_FLIGHT_PER_SOURCE {
+            return None;
+        }
+        *held += 1;
+        Some(Self {
+            per_source: Arc::clone(per_source),
+            source,
+        })
+    }
+}
+
+impl Drop for SourceSlot {
+    fn drop(&mut self) {
+        let mut map = self
+            .per_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Occupied(mut held) = map.entry(self.source) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+}
+
 // A timed-out allocation must finish its compensating release before another
 // request can refresh the same mapping and receive a port that cleanup removes.
 const MAX_BACKEND_OPERATIONS: usize = 1;
@@ -358,6 +410,7 @@ impl<B: PortForwardingBackend + 'static> Server<B> {
         let mut buf = [0u8; MAP_REQUEST_LEN + 4 + MAX_CREDENTIAL_LEN];
         let server = Arc::new(self);
         let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+        let per_source = PerSource::default();
         loop {
             let res = server.socket.recv_from(&mut buf).await;
             let (n, src) = match res {
@@ -384,6 +437,18 @@ impl<B: PortForwardingBackend + 'static> Server<B> {
             // task. One allocation per datagram is the price of handling
             // requests independently of one another.
             let frame = buf[..n].to_vec();
+            let Some(source_slot) = SourceSlot::take(&per_source, src.ip()) else {
+                let response =
+                    error_response(&frame, ResultCode::NetworkFailure, server.epoch_secs());
+                if let Err(e) = server
+                    .socket
+                    .send_to(&serialize_response(&response), src)
+                    .await
+                {
+                    tracing::warn!(error = %e, "send_to NAT-PMP response failed");
+                }
+                continue;
+            };
             // Backpressure: a permit is taken before the task is spawned, so
             // the receive loop parks here while `MAX_IN_FLIGHT_REQUESTS`
             // requests are still running.
@@ -396,6 +461,7 @@ impl<B: PortForwardingBackend + 'static> Server<B> {
                 // Held for the whole request; dropping it on task exit frees
                 // the slot for the next datagram.
                 let _permit = permit;
+                let _source_slot = source_slot;
                 server.handle_one(&frame, src).await;
             });
         }

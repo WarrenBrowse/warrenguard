@@ -190,6 +190,52 @@ async fn a_hanging_request_does_not_block_another_client() {
     );
 }
 
+#[tokio::test]
+async fn one_source_holds_at_most_its_share_of_the_in_flight_slots() {
+    use warrenguard_natpmp_server::server::MAX_IN_FLIGHT_PER_SOURCE;
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let authority: Arc<dyn CredentialAuthority> = Arc::new(SlowMarkerAuthority {
+        entered: entered_tx,
+    });
+    let server = spawn_server(authority, Duration::from_secs(10)).await;
+
+    // Every client socket here shares the source address 127.0.0.1, the way
+    // every request of one tunnel client shares its inner address.
+    let mut parked = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_PER_SOURCE {
+        let client = bind_client().await;
+        client
+            .send_to(&map_request(b"SLOW"), server)
+            .await
+            .expect("send");
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("each request within the share reaches the authority")
+            .expect("entry signal");
+        parked.push(client);
+    }
+
+    let over = bind_client().await;
+    over.send_to(&map_request(b"SLOW"), server)
+        .await
+        .expect("send");
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(Duration::from_millis(500), over.recv_from(&mut buf))
+        .await
+        .expect("a request past the source's share is answered at once")
+        .expect("recv_from");
+
+    assert_eq!(
+        result_code(&buf[..n]),
+        NETWORK_FAILURE,
+        "past its share a source is refused, never granted"
+    );
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "the request past the share must not reach the authority (no spend)"
+    );
+}
+
 struct DelayedBackend {
     inner: StubBackend,
     allocated: tokio::sync::Notify,
