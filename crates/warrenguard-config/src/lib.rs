@@ -109,29 +109,6 @@ pub const NATPMP_EXTERNAL_PORT_MIN: u16 = 49152;
 /// `warren-natpmp-server`.
 pub const NATPMP_EXTERNAL_PORT_MAX: u16 = 65535;
 
-/// Fleet-wide UDP port for the EdgeConnect browser tier, so a client reaches
-/// every edge without per-node config. This is a frozen deployer contract, not
-/// something this crate binds itself: no in-repo code opens a listener on it
-/// (the edge-server crate's bind functions take a caller-supplied address), so
-/// both a deployer's edge binary and its client/SDK are expected to use this
-/// constant verbatim as the default bind/dial target. Changing it is a
-/// wire-incompatible break across every already-deployed edge and client.
-/// MUST stay below [`NATPMP_EXTERNAL_PORT_MIN`] (asserted at compile time
-/// below): a port in the NAT-PMP range could collide with a user's forwarded
-/// port on the same exit.
-pub const WARREN_EDGE_PORT: u16 = 8443;
-
-// Compile-time invariant guards: the EdgeConnect port must never fall in
-// NAT-PMP's user port-forward range (else a user's forwarded port could
-// collide with the edge listener on the same exit), and must not clash with
-// the `:443` cover / `:53` DNS ports. Module scope (not inside a `#[test]`
-// body) so the guarantee holds at compile time for every build, not only
-// when the test happens to run.
-const _: () = assert!(WARREN_EDGE_PORT < NATPMP_EXTERNAL_PORT_MIN);
-const _: () = assert!(WARREN_EDGE_PORT != 443);
-const _: () = assert!(WARREN_EDGE_PORT != 53);
-const _: () = assert!(WARREN_EDGE_PORT != 0);
-
 /// Cooldown before a freed port can be reused.
 pub const NATPMP_PORT_COOLDOWN_SECS: u64 = 300;
 

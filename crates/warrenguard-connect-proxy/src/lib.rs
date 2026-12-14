@@ -7,10 +7,8 @@
 //! dialer for the upstream, and pipes bytes. Admission policy, egress policy and
 //! transport all live in the deployer.
 //!
-//! # Why this exists next to the WebTransport edge
+//! # Why a CONNECT ingress
 //!
-//! The edge (`warrenguard-edge-server`) carries a sealed Warren session inside
-//! a browser WebTransport session, which only the extension's own code can use.
 //! A CONNECT ingress is what a browser can be *configured* to send all of its
 //! traffic through, so it is the shape that turns a store-installed extension
 //! into a whole-browser VPN with nothing installed on the machine.
