@@ -29,7 +29,11 @@
 //!
 //! This design preserves:
 //! - Multi-message session (one KEM ECDH per session, amortized).
-//! - Forward secrecy via the HPKE setup (ephemeral KEM keypair).
+//! - A fresh sender keypair per session (the HPKE encapsulation). The
+//!   setup runs in base mode against the exit's recipient keys, which the
+//!   exit derives from its identity seed: whoever later holds that seed
+//!   opens every recorded session. There is no forward secrecy against the
+//!   exit's seed.
 //! - Packet-loss tolerance (per-packet keys are independent).
 //! - Anti-replay sliding window over `seq`.
 
