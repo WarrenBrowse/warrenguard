@@ -21,7 +21,7 @@ use warrenguard_edge::{
     encode_varint, read_frame, read_masque_datagram,
 };
 use warrenguard_masque::{
-    ConnectUdpDialer, Http3Handoff, MasqueConfig, MasqueIngress, PendingRequest,
+    ConnectUdpDialer, DialUnavailable, Http3Handoff, MasqueConfig, MasqueIngress, PendingRequest,
     SessionTokenAdmitter, TokenAdmission,
 };
 use warrenguard_server::{BoxFuture, TOKEN_SERIAL_LEN};
@@ -102,6 +102,8 @@ struct Dialer {
     dialed: Mutex<Vec<String>>,
     /// `Some`: a UDP dial announces itself and waits to be let through.
     udp_pause: Option<DialPause>,
+    /// A refused dial says the node is out of service rather than failing.
+    unavailable: bool,
 }
 
 /// Holds a UDP dial open so a test can act while it is in flight.
@@ -117,6 +119,7 @@ impl Dialer {
             target: Some(target),
             dialed: Mutex::new(Vec::new()),
             udp_pause: None,
+            unavailable: false,
         }
     }
     fn refusing() -> Self {
@@ -124,6 +127,23 @@ impl Dialer {
             target: None,
             dialed: Mutex::new(Vec::new()),
             udp_pause: None,
+            unavailable: false,
+        }
+    }
+    fn out_of_service() -> Self {
+        Self {
+            unavailable: true,
+            ..Self::refusing()
+        }
+    }
+    fn refusal(&self) -> std::io::Error {
+        if self.unavailable {
+            DialUnavailable::error(
+                "exit; error=proxy_internal_response; details=\"draining\"",
+                "300",
+            )
+        } else {
+            std::io::Error::other("refused")
         }
     }
     fn pausing_udp(target: SocketAddr) -> Self {
@@ -146,7 +166,7 @@ impl ConnectDialer for Dialer {
             .push(format!("{}:{}", target.host(), target.port()));
         match self.target {
             Some(addr) => TcpStream::connect(addr).await,
-            None => Err(std::io::Error::other("refused")),
+            None => Err(self.refusal()),
         }
     }
 }
@@ -167,7 +187,7 @@ impl ConnectUdpDialer for Dialer {
                 socket.connect(addr).await?;
                 Ok(socket)
             }
-            None => Err(std::io::Error::other("refused")),
+            None => Err(self.refusal()),
         }
     }
 }
@@ -972,6 +992,51 @@ async fn an_unreachable_upstream_is_a_502() {
     let x = request(&conn, &connect_head("example.com:443", Some(&credential()))).await;
 
     assert_eq!(x.status, 502);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dialer_out_of_service_answers_503_with_its_proxy_status_on_both_methods() {
+    let config = MasqueConfig {
+        other_response: decoy_response(),
+        ..MasqueConfig::default()
+    };
+    let (addr, root) = spawn_server(ingress(
+        StubAdmitter::admitting(),
+        true,
+        Arc::new(Dialer::out_of_service()),
+        config,
+    ));
+    let conn = connect(addr, &root).await;
+    let _ctrl = open_control(&conn, true).await;
+
+    let tcp = request(&conn, &connect_head("example.com:443", Some(&credential()))).await;
+    let udp = request(
+        &conn,
+        &connect_udp_head(
+            "/.well-known/masque/udp/example.com/443/",
+            Some(&credential()),
+        ),
+    )
+    .await;
+
+    for (what, x) in [("CONNECT", &tcp), ("CONNECT-UDP", &udp)] {
+        assert_eq!(
+            x.status, 503,
+            "{what}: a node out of service is not a dead destination"
+        );
+        let field = |name: &str| {
+            x.fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(
+            field("proxy-status"),
+            Some("exit; error=proxy_internal_response; details=\"draining\""),
+            "{what}"
+        );
+        assert_eq!(field("retry-after"), Some("300"), "{what}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

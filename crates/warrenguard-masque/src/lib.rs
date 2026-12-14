@@ -92,6 +92,57 @@ impl<T: ConnectUdpDialer> ConnectUdpDialer for Arc<T> {
     }
 }
 
+/// A dial the deployer refuses because this node is out of service (drained,
+/// shutting down), not because the destination failed. A dialer returns it
+/// inside an [`std::io::Error`] (see [`DialUnavailable::error`]) after the
+/// admission, and the ingress answers `503` with the two fields it carries,
+/// where any other dial error is a bare `502` a client cannot tell from a
+/// dead destination.
+#[derive(Debug, Clone, Copy)]
+pub struct DialUnavailable {
+    /// The `Proxy-Status` field value (RFC 9209), proxy name first.
+    pub proxy_status: &'static str,
+    /// The `Retry-After` field value, in seconds.
+    pub retry_after: &'static str,
+}
+
+impl DialUnavailable {
+    /// Wraps the refusal in the error a dialer returns.
+    #[must_use]
+    pub fn error(proxy_status: &'static str, retry_after: &'static str) -> std::io::Error {
+        std::io::Error::other(Self {
+            proxy_status,
+            retry_after,
+        })
+    }
+}
+
+impl std::fmt::Display for DialUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("node out of service")
+    }
+}
+
+impl std::error::Error for DialUnavailable {}
+
+/// The answer to a failed dial: `503` with the deployer's fields when it
+/// refused as out of service, a bare `502` otherwise.
+fn dial_refusal(e: &std::io::Error) -> Vec<u8> {
+    match e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<DialUnavailable>())
+    {
+        Some(u) => encode_response_headers(
+            503,
+            &[
+                (b"proxy-status", u.proxy_status.as_bytes()),
+                (b"retry-after", u.retry_after.as_bytes()),
+            ],
+        ),
+        None => encode_response_headers(502, &[]),
+    }
+}
+
 /// Knobs a deployer sets on the ingress.
 #[derive(Debug, Clone)]
 pub struct MasqueConfig {
@@ -403,9 +454,12 @@ where
                     let response = encode_response_headers(503, &[]);
                     return respond_and_close(&mut send, reader.recv_mut(), &response).await;
                 };
-                let Ok(upstream) = self.tcp.dial(&target).await else {
-                    let response = encode_response_headers(502, &[]);
-                    return respond_and_close(&mut send, reader.recv_mut(), &response).await;
+                let upstream = match self.tcp.dial(&target).await {
+                    Ok(upstream) => upstream,
+                    Err(e) => {
+                        let response = dial_refusal(&e);
+                        return respond_and_close(&mut send, reader.recv_mut(), &response).await;
+                    }
                 };
                 if send
                     .write_all(&connect_established_response())
@@ -460,10 +514,13 @@ where
                 };
                 let stream_id = u64::from(send.id());
                 let route = UdpRoute::open(&state, stream_id);
-                let Ok(socket) = self.udp.dial(&target).await else {
-                    drop(route);
-                    let response = encode_response_headers(502, &[]);
-                    return respond_and_close(&mut send, reader.recv_mut(), &response).await;
+                let socket = match self.udp.dial(&target).await {
+                    Ok(socket) => socket,
+                    Err(e) => {
+                        drop(route);
+                        let response = dial_refusal(&e);
+                        return respond_and_close(&mut send, reader.recv_mut(), &response).await;
+                    }
                 };
                 if send
                     .write_all(&connect_udp_established_response())
