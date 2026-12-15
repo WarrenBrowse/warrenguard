@@ -144,10 +144,10 @@ pub type SetupClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// [`CircuitTarget`] carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealKeys {
-    /// The X25519 recipient key, also the classical half of the X-Wing seal.
-    pub x25519: [u8; XWING_X25519_LEN],
-    /// The ML-KEM-768 encapsulation key, `None` for a classical seal.
-    pub mlkem768: Option<Vec<u8>>,
+    /// The classical recipient key, which the hybrid seal also carries.
+    pub classical: [u8; XWING_X25519_LEN],
+    /// The post-quantum encapsulation key, `None` for a classical seal.
+    pub encapsulation_key: Option<Vec<u8>>,
 }
 
 /// The seal keys a target is dialed with now, asked on every dial: the
@@ -1923,8 +1923,8 @@ impl MultiHopSupervisor {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         if let Some(keys) = self.seal_keys.as_ref().and_then(|source| source(&target)) {
-            target.exit_x25519_multihop_pubkey = keys.x25519;
-            target.exit_mlkem768_pubkey = keys.mlkem768;
+            target.exit_x25519_multihop_pubkey = keys.classical;
+            target.exit_mlkem768_pubkey = keys.encapsulation_key;
         }
         target
     }
@@ -4307,8 +4307,8 @@ mod tests {
             .with_seal_key_source(Arc::new(move |_| source.lock().expect("held lock").clone()));
 
         *held.lock().expect("held lock") = Some(SealKeys {
-            x25519: [0x71; 32],
-            mlkem768: None,
+            classical: [0x71; 32],
+            encapsulation_key: None,
         });
         assert_eq!(
             supervisor.current_target().exit_x25519_multihop_pubkey,
@@ -4317,8 +4317,8 @@ mod tests {
         );
 
         *held.lock().expect("held lock") = Some(SealKeys {
-            x25519: [0x72; 32],
-            mlkem768: Some(vec![0x5a; 8]),
+            classical: [0x72; 32],
+            encapsulation_key: Some(vec![0x5a; 8]),
         });
         let redial = supervisor.current_target();
         assert_eq!(
@@ -4343,8 +4343,8 @@ mod tests {
         let (supervisor, _rx) = MultiHopSupervisor::new(dummy_config());
         let supervisor = supervisor.with_seal_key_source(Arc::new(|target: &CircuitTarget| {
             (target.exit_id == ExitId::from_bytes([0xB2; 16])).then_some(SealKeys {
-                x25519: [0x73; 32],
-                mlkem768: None,
+                classical: [0x73; 32],
+                encapsulation_key: None,
             })
         }));
         let mut other = supervisor.current_target();
