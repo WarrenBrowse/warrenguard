@@ -37,7 +37,6 @@ use tokio::sync::{Notify, watch};
 use warrenguard_backoff::{Backoff, JitterBackoff};
 use warrenguard_multihop::{
     ExitId, KemSuite, RejectionReason, RelayDescriptorSigned, SealFloor, WarrenControlMessage,
-    XWING_X25519_LEN,
 };
 use warrenguard_socket_bypass::SocketBypass;
 use warrenguard_tls::KxFloor;
@@ -145,7 +144,7 @@ pub type SetupClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealKeys {
     /// The classical recipient key, which the hybrid seal also carries.
-    pub classical: [u8; XWING_X25519_LEN],
+    pub classical: [u8; KemSuite::FROZEN_CLASSICAL.public_key_len()],
     /// The post-quantum encapsulation key, `None` for a classical seal.
     pub encapsulation_key: Option<Vec<u8>>,
 }

@@ -154,6 +154,12 @@ jobs:
       # IpAssign reassign loop): otherwise only clippy ever sees them. The
       # client's read of the node proof `/v2` sits behind `node-proof`.
       - run: cargo nextest run --locked -p warrenguard-transport --features pq-hpke,system-vpn,node-proof --retries 2
+      # A consumer that builds the transport library alone, without `pq-hpke`,
+      # compiles a feature set no run above sees: warrenguard-cli turns on the
+      # multihop crate's `pq-hpke` for the whole workspace, and the transport's
+      # own dev-dependencies do the same for its test targets. An item only
+      # that feature exports then breaks the consumer and no job here.
+      - run: cargo check --locked -p warrenguard-transport
       # Every fleet exit build enables pq-hpke, which compiles the `/v2`
       # termination path in the exit datapath; without this run its tests
       # only ever pass clippy.
