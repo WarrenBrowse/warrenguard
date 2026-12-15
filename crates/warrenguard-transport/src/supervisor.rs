@@ -37,6 +37,7 @@ use tokio::sync::{Notify, watch};
 use warrenguard_backoff::{Backoff, JitterBackoff};
 use warrenguard_multihop::{
     ExitId, KemSuite, RejectionReason, RelayDescriptorSigned, SealFloor, WarrenControlMessage,
+    XWING_X25519_LEN,
 };
 use warrenguard_socket_bypass::SocketBypass;
 use warrenguard_tls::KxFloor;
@@ -138,6 +139,25 @@ pub type SessionTokenProvider = Arc<dyn Fn() -> Vec<SessionToken> + Send + Sync>
 /// raw device clock would turn a device a few minutes off, which the API
 /// accepts, into a refusal at every exit.
 pub type SetupClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The recipient keys a dial seals its setup to, in place of the ones its
+/// [`CircuitTarget`] carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealKeys {
+    /// The X25519 recipient key, also the classical half of the X-Wing seal.
+    pub x25519: [u8; XWING_X25519_LEN],
+    /// The ML-KEM-768 encapsulation key, `None` for a classical seal.
+    pub mlkem768: Option<Vec<u8>>,
+}
+
+/// The seal keys a target is dialed with now, asked on every dial: the
+/// primary, each overlap redial and every target a migration names (bonded
+/// secondaries share their primary's). An exit that draws its seal keys at
+/// random and certifies each set for a bounded window refuses a setup sealed
+/// to a set it erased, so a session outliving one window needs the keys the
+/// consumer holds at the redial, not the ones it held at the start. `None`
+/// from the source dials the target's own keys.
+pub type SealKeySource = Arc<dyn Fn(&CircuitTarget) -> Option<SealKeys> + Send + Sync>;
 
 /// How the supervisor's sessions are admitted at the exit. Set with
 /// [`MultiHopSupervisor::with_session_admission`].
@@ -857,6 +877,9 @@ pub struct MultiHopSupervisor {
     /// The identity each dialed node must prove in band, by relay id; empty
     /// unless `with_node_identities` (feature `node-proof`) filled it.
     node_identities: Arc<NodeIdentities>,
+    /// Asked for the seal keys of every target dialed; `None` dials the
+    /// target's own keys.
+    seal_keys: Option<SealKeySource>,
 }
 
 /// Consecutive watchdog-forced redials, each of a session whose ENTIRE life
@@ -994,8 +1017,17 @@ impl MultiHopSupervisor {
             exits_predating_dated_setup: parking_lot::Mutex::new(std::collections::HashSet::new()),
             exits_retried_dated_setup: parking_lot::Mutex::new(std::collections::HashSet::new()),
             node_identities: Arc::default(),
+            seal_keys: None,
         };
         (supervisor, rx)
+    }
+
+    /// Seal every dial to the keys `source` holds for its target at that
+    /// moment (see [`SealKeySource`]). Call before [`Self::run`].
+    #[must_use]
+    pub fn with_seal_key_source(mut self, source: SealKeySource) -> Self {
+        self.seal_keys = Some(source);
+        self
     }
 
     /// Require each node this supervisor dials to prove the identity
@@ -1882,12 +1914,19 @@ impl MultiHopSupervisor {
     }
 
     /// Snapshot the live circuit target (relay + exit), cloning out of the
-    /// mutex so no lock is held across the dial's awaits.
+    /// mutex so no lock is held across the dial's awaits. The seal key source
+    /// is asked here, so every dial of a long session seals to the keys the
+    /// exit certifies now rather than the ones read when the session began.
     fn current_target(&self) -> CircuitTarget {
-        match self.target.lock() {
+        let mut target = match self.target.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(keys) = self.seal_keys.as_ref().and_then(|source| source(&target)) {
+            target.exit_x25519_multihop_pubkey = keys.x25519;
+            target.exit_mlkem768_pubkey = keys.mlkem768;
         }
+        target
     }
 
     /// The Quinn transport config for a (re)dial, resolved from the same
@@ -4255,6 +4294,68 @@ mod tests {
             "exactly one report, for the refusal only, with the target identity"
         );
         drop(supervisor);
+    }
+
+    #[test]
+    fn each_dial_seals_to_the_keys_the_source_holds_at_that_dial() {
+        let held: Arc<std::sync::Mutex<Option<SealKeys>>> = Arc::default();
+        let source = Arc::clone(&held);
+        let mut config = dummy_config();
+        config.exit_x25519_multihop_pubkey = [0x0d; 32];
+        let (supervisor, _rx) = MultiHopSupervisor::new(config);
+        let supervisor = supervisor
+            .with_seal_key_source(Arc::new(move |_| source.lock().expect("held lock").clone()));
+
+        *held.lock().expect("held lock") = Some(SealKeys {
+            x25519: [0x71; 32],
+            mlkem768: None,
+        });
+        assert_eq!(
+            supervisor.current_target().exit_x25519_multihop_pubkey,
+            [0x71; 32],
+            "the first dial seals to the set the consumer holds"
+        );
+
+        *held.lock().expect("held lock") = Some(SealKeys {
+            x25519: [0x72; 32],
+            mlkem768: Some(vec![0x5a; 8]),
+        });
+        let redial = supervisor.current_target();
+        assert_eq!(
+            (
+                redial.exit_x25519_multihop_pubkey,
+                redial.exit_mlkem768_pubkey
+            ),
+            ([0x72; 32], Some(vec![0x5a; 8])),
+            "a redial after the exit rotated seals to the new set, or the exit refuses it"
+        );
+
+        *held.lock().expect("held lock") = None;
+        assert_eq!(
+            supervisor.current_target().exit_x25519_multihop_pubkey,
+            [0x0d; 32],
+            "without a set for the target the dial keeps the target's own keys"
+        );
+    }
+
+    #[test]
+    fn a_migration_target_is_sealed_to_the_keys_the_source_holds_for_it() {
+        let (supervisor, _rx) = MultiHopSupervisor::new(dummy_config());
+        let supervisor = supervisor.with_seal_key_source(Arc::new(|target: &CircuitTarget| {
+            (target.exit_id == ExitId::from_bytes([0xB2; 16])).then_some(SealKeys {
+                x25519: [0x73; 32],
+                mlkem768: None,
+            })
+        }));
+        let mut other = supervisor.current_target();
+        other.exit_id = ExitId::from_bytes([0xB2; 16]);
+        other.exit_x25519_multihop_pubkey = [0x0e; 32];
+
+        supervisor.handle().migrate_to(other);
+
+        let dialled = supervisor.current_target();
+        assert_eq!(dialled.exit_id, ExitId::from_bytes([0xB2; 16]));
+        assert_eq!(dialled.exit_x25519_multihop_pubkey, [0x73; 32]);
     }
 
     #[test]
