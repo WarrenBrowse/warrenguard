@@ -687,6 +687,23 @@ pub fn build_split_tunnel_fwmark_install_rule(fwmark: &str) -> Vec<String> {
     ]
 }
 
+/// `install`, a recipe that ends with the tunnel lookup rule, with the
+/// excluded traffic's `exclusion` rule in force before that lookup.
+///
+/// The commands run one by one. With the exclusion last, traffic carrying its
+/// mark falls into the tunnel table for the time of one `ip` call: the desktop
+/// daemon's offline monitor looks up its route with that very mark on every
+/// route change, read "no route but the tunnel's" in that window, and no later
+/// route change came to correct it, so the daemon took down a healthy tunnel.
+fn with_exclusion_rule(
+    mut install: Vec<Vec<String>>,
+    exclusion: Option<Vec<String>>,
+) -> Vec<Vec<String>> {
+    let lookup = install.len().saturating_sub(1);
+    install.splice(lookup..lookup, exclusion);
+    install
+}
+
 /// Reverse of [`build_split_tunnel_fwmark_install_rule`]: remove the fwmark
 /// bypass rule by its full `(fwmark, lookup main, pref)` selector.
 #[must_use]
@@ -1026,11 +1043,10 @@ impl DefaultRouteSplitV6Guard {
         ks_validate_tun_name(tun_name).context("invalid tun_name")?;
         check_scope_against_exclusion_mark(scope, split_tunnel_fwmark)?;
 
-        let mut cmds = build_install_commands_v6_scoped(exit_ip_v6, tun_name, scope);
-        if let Some(fwmark) = split_tunnel_fwmark {
-            cmds.push(build_split_tunnel_fwmark_install_rule_v6(fwmark));
-        }
-        for args in &cmds {
+        for args in &with_exclusion_rule(
+            build_install_commands_v6_scoped(exit_ip_v6, tun_name, scope),
+            split_tunnel_fwmark.map(build_split_tunnel_fwmark_install_rule_v6),
+        ) {
             run_ip_tolerant_exists(args)
                 .await
                 .with_context(|| format!("ip {}", args.join(" ")))?;
@@ -1167,11 +1183,10 @@ impl DefaultRouteSplitGuard {
         ks_validate_tun_name(tun_name).context("invalid tun_name")?;
         check_scope_against_exclusion_mark(scope, split_tunnel_fwmark)?;
 
-        let mut cmds = build_install_commands_scoped(tun_name, bypass_cidrs, scope);
-        if let Some(fwmark) = split_tunnel_fwmark {
-            cmds.push(build_split_tunnel_fwmark_install_rule(fwmark));
-        }
-        for args in &cmds {
+        for args in &with_exclusion_rule(
+            build_install_commands_scoped(tun_name, bypass_cidrs, scope),
+            split_tunnel_fwmark.map(build_split_tunnel_fwmark_install_rule),
+        ) {
             run_ip_tolerant_exists(args)
                 .await
                 .with_context(|| format!("ip {}", args.join(" ")))?;
@@ -1481,6 +1496,28 @@ mod tests {
                 "49"
             ]
         );
+    }
+
+    /// The commands run in order, each visible to the host at once: a lookup
+    /// in force before an exception to it captures the excepted traffic.
+    #[test]
+    fn the_tunnel_lookup_comes_into_force_after_every_exception_to_it() {
+        let mark = "0x6d6f6c65";
+        let cidr = "192.0.2.0/24".parse::<BypassCidr>().unwrap();
+        let scope = TunLookupScope::AllTraffic;
+        let v4 = with_exclusion_rule(
+            build_install_commands_scoped("tun0", &[cidr], scope),
+            Some(build_split_tunnel_fwmark_install_rule(mark)),
+        );
+        let v6 = with_exclusion_rule(
+            build_install_commands_v6_scoped(None, "tun0", scope),
+            Some(build_split_tunnel_fwmark_install_rule_v6(mark)),
+        );
+
+        assert_eq!(v4.last(), Some(&build_tun_lookup_rule("add", scope)));
+        assert_eq!(v6.last(), Some(&build_tun_lookup_rule_v6("add", scope)));
+        assert!(v4.contains(&build_split_tunnel_fwmark_install_rule(mark)));
+        assert!(v6.contains(&build_split_tunnel_fwmark_install_rule_v6(mark)));
     }
 
     #[test]
